@@ -71,6 +71,9 @@ def test_delivery_script_passes_build_flag_to_pyinstaller(monkeypatch, args, exp
     monkeypatch.setattr(module.shutil, "which", lambda _name: "uv")
     monkeypatch.setattr(module.os.path, "isfile", lambda _path: True)
     monkeypatch.setattr(module, "_rodar", lambda name, command, env=None: calls.append((name, command, env)))
+    # Os recursos offline do LanguageTool tem os proprios testes de empacotamento.
+    monkeypatch.setattr(module, "validate_bundle", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "validate_distribution", lambda *_a, **_k: None)
     assert module.main(args) == 0
     assert calls[0][2]["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] == expected
 
@@ -81,6 +84,9 @@ def test_spec_embeds_selected_policy_in_package(tmp_path, monkeypatch, flag, ena
     monkeypatch.chdir(tmp_path)
     (tmp_path / "tradutor_pgn").mkdir()
     (tmp_path / "tradutor_pgn" / "__init__.py").write_text('__version__ = "1.2.3"', encoding="utf-8")
+    (tmp_path / "ferramentas").mkdir()
+    (tmp_path / "ferramentas" / "preparar_languagetool.py").write_text(
+        "def bundle_datas(_vendor):\n    return []\n", encoding="utf-8")
     monkeypatch.setenv("PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE", flag)
     hooks = ModuleType("PyInstaller.utils.hooks")
     hooks.collect_all = lambda _package: ([], [], [])

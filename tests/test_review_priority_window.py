@@ -34,7 +34,7 @@ class ReviewPriorityWindowTests(EditorWindowTestCase):
 
     def test_palette_navigates_to_most_frequent_other_pending_warning(self):
         self.assertEqual(self.editor.current["id"], self.ids["alpha"])
-        self.assertTrue(self.editor.win.bind("<Shift-F7>"))
+        self.assertTrue(self.editor.win.bind("<Control-F7>"))
         with self.inline():
             self.assertIsNone(run_review_command(self.editor, "frequent_warning"))
         self.assertEqual(self.editor.current["id"], self.ids["beta"])

@@ -68,8 +68,17 @@ def _normalize(text):
 
 
 def filter_commands(commands, query):
+    """Termos sem acento em rotulo, palavras-chave e atalho. Um termo com `+`
+    e um atalho e casa o atalho INTEIRO: `ctrl+f` nao traz o `Ctrl+F7`."""
     terms = _normalize(query).split()
-    return [item for item in commands if all(term in _normalize(item.label + " " + item.keywords + " " + item.shortcut) for term in terms)]
+
+    def casa(item, term):
+        texto = _normalize(item.label + " " + item.keywords)
+        if "+" in term:
+            return term == _normalize(item.shortcut) or term in texto
+        return term in texto + " " + _normalize(item.shortcut)
+
+    return [item for item in commands if all(casa(item, term) for term in terms)]
 
 
 def glossary_commands(editor=None):
@@ -180,7 +189,7 @@ def review_commands(editor=None):
         Command("verify", "Salvar e verificar", "aprovar traducao", "verify_shortcut", row_reason, shortcut="Ctrl+Enter"),
         Command("history", "Abrir histórico", "edicoes anteriores", "open_history_window", row_reason, shortcut="Ctrl+H"),
         Command("qa", "Próximo aviso de qualidade", "revisar alerta qa", "next_quality_warning_shortcut", shortcut="F7"),
-        Command("frequent_warning", "Outro aviso QA pendente mais frequente", "revisar alerta ocorrências", "go_to_frequent_warning", shortcut="Shift+F7"),
+        Command("frequent_warning", "Outro aviso QA pendente mais frequente", "revisar alerta ocorrências", "go_to_frequent_warning", shortcut="Ctrl+F7"),
         Command("shortcuts", "Lista de atalhos", "ajuda teclado", "open_shortcuts_window", shortcut="F1"),
         Command("previous", "Linha anterior", "navegar voltar revisão", "previous_shortcut", row_reason, shortcut="Alt+←"),
         Command("next", "Próxima linha", "navegar avançar revisão", "next_shortcut", row_reason, shortcut="Alt+→"),
@@ -259,8 +268,10 @@ def settings_commands(window):
         Command("section_2", "Ir para tabuleiro", "fen posição", "section"),
         Command("section_3", "Ir para modelos de linguagem", "provedores chaves", "section"),
         Command("section_4", "Ir para pasta de dados", "diretório arquivos", "section"),
+        Command("section_5", "Ir para revisão linguística", "corretor ortografia concordância", "section"),
         Command("section_6", "Ir para limites Google", "cota requisições", "section"),
         Command("section_7", "Ir para LibreTranslate", "servidor endereço", "section"),
+        Command("section_8", "Ir para Google Cloud Translation", "oficial chave api", "section"),
     )
 
 

@@ -26,6 +26,7 @@ Python 3, e o `uv` tem de estar no PATH.
 """
 import os
 import hashlib
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,7 @@ from tradutor_pgn import __version__  # noqa: E402
 from tradutor_pgn.delivery_hashes import (  # noqa: E402
     build_provenance, export_runtime_sbom, write_checksums, write_provenance,
 )
+from ferramentas.preparar_languagetool import validate_bundle, validate_distribution  # noqa: E402
 
 AMBIENTE = os.path.join(RAIZ, "build", "venv-exe")
 SAIDA = os.path.join(RAIZ, "instalador", "saida")
@@ -76,6 +78,12 @@ def _assinatura(caminho):
 
 def main(argv):
     inicio = time.time()
+    try:
+        validate_bundle(Path(RAIZ) / "build/vendor", allow_jdk=True)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"ERRO: recursos offline indisponiveis: {exc}")
+        print("Prepare com: python ferramentas/preparar_languagetool.py fetch e runtime.")
+        return 1
     uv = shutil.which("uv")
     if not uv:
         print("ERRO: `uv` nao esta no PATH (https://docs.astral.sh/uv/).")
@@ -95,6 +103,7 @@ def main(argv):
     )
     if not os.path.isfile(EXE):
         raise SystemExit(f"\nFALHOU: o PyInstaller terminou sem gerar {EXE}")
+    validate_distribution(Path(EXE).parent)
     if "--so-exe" in argv:
         print(f"\nPronto: {os.path.dirname(EXE)}")
         return 0

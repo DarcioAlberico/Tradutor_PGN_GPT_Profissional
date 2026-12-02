@@ -17,6 +17,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      self_contained_release:
+        description: Preparar release autocontido (exige auditoria aprovada)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   suite:
@@ -32,6 +42,19 @@ jobs:
 
       - name: Dependencias (com o extra do tabuleiro, para os testes dele rodarem)
         run: uv sync --locked --extra tabuleiro --extra llm
+
+      - name: Instalacao pip em ambiente limpo
+        shell: pwsh
+        run: |
+          uv run --locked python -m venv "$env:RUNNER_TEMP\pgn-pip-smoke"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pipPython = "$env:RUNNER_TEMP\pgn-pip-smoke\Scripts\python.exe"
+          & $pipPython -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pipPython -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pipPython -W error -c 'import requests,chardet,customtkinter,deep_translator,spylls;import tradutor_pgn.app'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Instalacao pip em ambiente limpo
         shell: pwsh
@@ -75,14 +98,49 @@ jobs:
           exit $LASTEXITCODE
 
   build:
+    name: Release autocontido (manual)
+    # Ordinary verification is the suite above; it never publishes an
+    # incomplete executable. The product's release remains self-contained,
+    # and this explicit release path cannot bypass redistribution approval.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.self_contained_release }}
     runs-on: windows-latest
     timeout-minutes: 30
     needs: suite
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+
+      # Unit tests use tiny archives/fakes. Only this Windows job obtains Java
+      # and runs the real owned-loopback smoke; the JVM subprocess has PATH="".
+      - name: Fontes fixas (LanguageTool e Temurin)
+        run: uv run --locked python ferramentas/preparar_languagetool.py fetch
+
+      - name: jdeps, jlink e medidas do prototipo
+        run: uv run --locked python ferramentas/preparar_languagetool.py runtime
+
+      - name: Smoke real sem Java do sistema
+        run: uv run --locked python ferramentas/preparar_languagetool.py smoke
+
+      - name: Gate de recursos, checksums e licencas para entrega
+        run: uv run --locked python ferramentas/preparar_languagetool.py validate
+
+      - name: Evidencias do sidecar (inclusive quando o gate bloquear)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: LanguageTool-prototype-evidence
+          path: |
+            build/vendor/sbom.json
+            build/vendor/license-audit.json
+            build/vendor/measurements.json
+            build/vendor/modules.txt
+            build/languagetool-prototype-measurements.json
+            build/languagetool-prototype-evidence/
+            recursos/languagetool-lock.json
+          if-no-files-found: warn
+          retention-days: 14
 
       # O MESMO roteiro do build local (ROADMAP 29): ambiente so de execucao
       # (`--no-dev`) com o extra `llm`. Ate 2026-09-24 era `uv sync` + PyInstaller

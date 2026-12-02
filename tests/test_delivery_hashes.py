@@ -36,6 +36,8 @@ def test_build_hashes_only_the_installer_and_portable_after_packaging(tmp_path, 
     spec = importlib.util.spec_from_file_location("delivery_script", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "validate_bundle", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "validate_distribution", lambda *_a, **_k: None)
     executable = tmp_path / "program.exe"
     executable.write_bytes(b"built")
     monkeypatch.setattr(module, "EXE", str(executable))
@@ -73,6 +75,8 @@ def test_build_refuses_stale_deliveries_if_packaging_does_not_update_them(tmp_pa
     spec = importlib.util.spec_from_file_location("delivery_script_stale", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "validate_bundle", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "validate_distribution", lambda *_a, **_k: None)
     executable = tmp_path / "program.exe"
     executable.write_bytes(b"built")
     prefix = f"PGN-Tradutor-Pro-{module.__version__}"
@@ -93,6 +97,8 @@ def test_build_keeps_previous_metadata_when_sbom_export_fails(tmp_path, monkeypa
     spec = importlib.util.spec_from_file_location("delivery_script_bad_sbom", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "validate_bundle", lambda *_a, **_k: None)
+    monkeypatch.setattr(module, "validate_distribution", lambda *_a, **_k: None)
     executable = tmp_path / "program.exe"
     executable.write_bytes(b"built")
     prefix = f"PGN-Tradutor-Pro-{module.__version__}"
