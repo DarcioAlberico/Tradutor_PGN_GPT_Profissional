@@ -1087,6 +1087,18 @@ class BuildRecipeTests(unittest.TestCase):
 
         self.assertIn("instalador/gerar-entregas.py --so-exe", build)
 
+    def test_every_action_is_pinned_by_commit_sha(self):
+        """RG-052: uma tag (`@v4`) pode ser movida pelo dono da action; o SHA
+        do commit nao. O Dependabot atualiza o SHA e o comentario juntos."""
+        import re
+
+        for nome in ("testes.yml", "auditoria-dependencias.yml"):
+            texto = self._ler(".github", "workflows", nome)
+            usos = re.findall(r"uses:\s*(\S+)", texto)
+            self.assertTrue(usos, nome)
+            for uso in usos:
+                self.assertRegex(uso, r"@[0-9a-f]{40}$", f"{nome}: {uso}")
+
 
 class DeliverableContentsTests(unittest.TestCase):
     """Garantia I11: nenhuma chave de API — nem dado nenhum de quem construiu —

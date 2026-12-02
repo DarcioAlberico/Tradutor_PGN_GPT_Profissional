@@ -6,6 +6,23 @@ SQLite e glossario de substituicoes.
 O comportamento esperado do sistema e as garantias que os testes protegem estao
 em [SPEC.md](SPEC.md). O [ROADMAP.md](ROADMAP.md) registra as melhorias, feitas e
 pendentes, com o motivo de cada decisao e as medicoes que a sustentam.
+A [Revisão Geral](REVISAO_GERAL.md) consolida esse historico num roadmap
+executivo atual, com prioridades de produto, engenharia, glossario, interface,
+desempenho, rede e seguranca.
+A especificacao normativa do estado-alvo esta em
+[REVISAO_GERAL_SPEC.md](REVISAO_GERAL_SPEC.md), incluindo o corretor de
+portugues com sugestoes ortograficas e de concordancia.
+
+## Regerar um PGN após corrigir traduções
+
+Salve as correções no editor, abra **Biblioteca** e escolha **Regerar PGN** no
+pacote desejado. O programa usa as traduções salvas no banco e cria uma nova
+pasta em **Minhas Traduções**, preservando a versão anterior e sem chamar o
+tradutor. Se algum comentário não tiver tradução salva, a geração é interrompida
+e a quantidade de comentários distintos ausentes é informada. Em pacotes antigos,
+uma correspondência compatível precisa ser confirmada antes da geração.
+Comentários no formato `;` ainda não são traduzidos pelo programa; se o original
+os contiver, a regeneração é interrompida e o motivo é informado.
 
 ## Requisitos
 
@@ -94,6 +111,39 @@ qualquer — ele leva tudo o que o interpretador tiver e a analise alcancar, e o
 `--so-exe` ele para depois do executavel. A receita do PyInstaller esta em
 [PGN_Tradutor_Pro.spec](PGN_Tradutor_Pro.spec), com o motivo de cada decisao.
 
+Para gerar a distribuição com os dois motores Google não oficiais desabilitados,
+adicione `--sem-google-experimental` ao comando de geração. A opção vale para o
+executável produzido; outras opções de provedor continuam disponíveis conforme
+suas próprias configurações.
+
+O build completo também grava, em `instalador\saida`, um arquivo
+`*-sbom-lock.json` com o inventário do lock, um arquivo `*-SHA256SUMS.txt`
+com os hashes do instalador, do portátil e do inventário e um arquivo
+`*-proveniencia.json` com o commit, estado do repositório antes do build e hash
+do `uv.lock`. Para conferir cópias colocadas na mesma pasta do manifesto:
+
+```powershell
+python .\instalador\verificar-entregas.py 'C:\pasta\PGN-Tradutor-Pro-0.4.0-SHA256SUMS.txt'
+```
+
+Para conferir também o vínculo do manifesto e do inventário com a proveniência,
+acrescente `--proveniencia 'C:\pasta\PGN-Tradutor-Pro-0.4.0-proveniencia.json'`
+e `--sbom 'C:\pasta\PGN-Tradutor-Pro-0.4.0-sbom-lock.json'`. Isso detecta
+inconsistências entre os arquivos, mas não impede alterações coordenadas em
+todos eles.
+
+Obtenha o manifesto por um canal confiável: hashes detectam alterações, mas não
+autenticam a origem. A proveniência não substitui assinatura e não comprova que
+os arquivos de código permaneceram iguais durante o build. O comando abaixo
+gera um inventário CycloneDX do lock de execução, incluindo o extra LLM:
+
+```powershell
+python .\instalador\gerar-sbom.py 'C:\pasta\dependencias-lock.json'
+```
+
+Esse inventário não é inspeção do executável: inclui dependências condicionais
+de outras plataformas e não cobre todos os binários nativos ou recursos.
+
 Sai em `dist\PGN_Tradutor_Pro\` (~79 MB), e **a pasta esta completa** — nao copie
 nada para dentro dela. O glossario, o dicionario de grafias, a semente e a lista
 de termos suspeitos ja vao embutidos em `_internal\`.
@@ -149,6 +199,10 @@ explica onde os dados ficam e como atualizar sem perder o acervo.
 
 ### Onde ficam os seus dados
 
+Para verificar o acervo, use **Ferramentas → Verificar meus dados**. O [guia de
+backup e recuperação](docs/RECUPERACAO_DADOS.md) explica como copiar e testar
+uma restauração, incluindo arquivos SQLite WAL e chaves de API.
+
 **Nao e mais ao lado do `.exe`.** Quem decide e como o programa foi iniciado:
 
 | inicio | pasta de dados |
@@ -168,6 +222,33 @@ Quem ja usava a versao distribuida como pasta nao precisa fazer nada: na primeir
 execucao o programa **copia** o que encontrar ao lado do `.exe` para a pasta de
 dados. Copia, e nao move — voltar para a versao antiga continua funcionando.
 `backups\` e `logs\` ficam onde estao (podem ter centenas de MB) e o log diz onde.
+
+O Google não oficial e o `deep-translator` compartilham uma pausa após sinais
+de limite quando usam a mesma pasta de dados. Por padrão, o programa permite
+até 60 tentativas por minuto e 3.000 em 24 horas; ajuste esses valores em
+**Configurações → Limites dos motores Google não oficiais** e clique em
+**Salvar limites Google**. Cada reserva conta, mesmo se a tentativa falhar ou
+for cancelada logo antes do envio.
+O arquivo `google-cooldown.db` guarda limites, prazos e registros de tentativas
+usados na contagem, sem comentários ou chaves. A espera pode ser cancelada;
+outras pastas de dados têm controles próprios. A proteção reduz tentativas, mas
+não garante que o serviço deixe de limitar o acesso.
+Após reinício ou ajuste significativo do relógio, o programa pode prolongar a
+espera por segurança. Instâncias de versões antigas não respeitam esses limites.
+As tentativas são reservadas antes do envio; uma suspensão do computador nesse
+intervalo pode deslocar o horário em que o serviço recebe a requisição.
+Antes do primeiro uso de cada um desses motores não oficiais, o programa pede
+consentimento para enviar os comentários e idiomas ao Google. Recusar impede
+o início da tradução; a escolha aceita é registrada para aquele motor.
+
+Para Anthropic, OpenAI, DeepSeek e LibreTranslate, o programa mostra o destino
+e os dados enviados antes da tradução. Você pode recusar, permitir uma execução
+ou lembrar a autorização para a versão do aviso. No LibreTranslate, uma URL
+diferente exige nova autorização, e HTTP é indicado como não criptografado. Em
+**Configurações**, a opção **Esquecer consentimentos de provedores** faz os
+avisos voltarem a aparecer, sem apagar chaves nem interromper uma execução já
+iniciada. Versões antigas abertas ao mesmo tempo não participam da proteção
+contra uma confirmação concorrente após a revogação.
 
 ### Instalador
 
@@ -271,6 +352,12 @@ nova e substituir o arquivo; carrega-lo custa ~1,1 s, uma vez por uso do botao.
 
 ## Glossario
 
+Se aparecer aviso de arquivo legado divergente, abra **Glossario > Importar
+CSV**, escolha `Substituicoes.txt`, revise a previa e confirme as novas entradas.
+Em seguida, confirme a sincronizacao para preservar uma copia `.revisao-*.bak`
+do arquivo externo e publicar o catalogo atualizado. Entradas conflitantes ou
+invalidas continuam na copia de seguranca para revisao manual.
+
 `glossario-v2.db` e a fonte autoritativa do glossario. `Substituicoes.txt` e
 um espelho legivel, exportado apos cada transacao confirmada, e um formato de
 importacao explicita. O antigo `glossario.db` pertence ao fluxo legado; nunca
@@ -366,8 +453,11 @@ reconciliar o espelho. Apagar o espelho divergente nao resolve o hash pendente.
 Nunca apague o V2 para forcar uma reconstrucao a partir do texto.
 
 **Deduplicar** usa identidade completa e revisao global em uma transacao.
-As acoes em massa **Excluir duplicadas exibidas** e **Manter esta regra**
-continuam desabilitadas enquanto nao houver operacao atomica correspondente.
+**Manter esta** (barra de conflito) e **Excluir regras marcadas** (paleta,
+`Ctrl+K`) apagam varias regras numa unica transacao, com backup criado antes da
+confirmacao; se o catalogo mudou em outra janela, nada e excluido. **Excluir
+duplicadas exibidas** nao aparece no V2: o indice unico da identidade completa
+impede duplicatas exatas.
 
 O `@casa@` no padrao vale pelas **64 casas do tabuleiro**: a linha acima e uma
 no arquivo e 64 regras na aplicacao (`a1-torre`, ... `h8-torre`). As regras que
@@ -649,9 +739,11 @@ Custa dinheiro — da ordem de US$ 25 por livro de 7.500 comentarios com o
    uma execucao para descobrir.
 2. Para o Claude e preciso o SDK: `uv sync --extra llm`. ChatGPT e DeepSeek
    nao precisam de nada.
-3. Com pelo menos uma chave gravada, **Iniciar tradução** (e **Reprocessar
-   falhas**) pergunta qual motor usar — Google ou um dos modelos —, com o da
-   execucao anterior pre-selecionado. Sem chave nenhuma, nao pergunta.
+3. **Iniciar traducao** e **Reprocessar falhas** perguntam qual motor usar.
+   Estao disponiveis Google direto, Google via `deep-translator` e os modelos
+   com chave configurada; a escolha anterior fica pre-selecionada. Os dois
+   modos Google usam lotes, intervalos adaptativos e interrupcao apos falhas.
+   Limites de requisicao ainda podem ocorrer e nao ha garantia contra bloqueios.
 4. Com um modelo, o programa carrega o cache, conta o que vai mesmo para a
    API e mostra a **estimativa** — comentarios, tokens e dolares, pela tabela
    de precos datada de `tradutor_pgn/llm_costs.py` — antes da primeira
@@ -755,3 +847,24 @@ preenchida e diz a taxa de "aceito sem editar" de cada motor. A barra e 80 %.
 - `glossario.db`: indice SQLite legado, conservado para compatibilidade e backup pre-migracao; o V2 nao o usa como autoridade.
 - `traducoes.db`: cache local de traducoes, uma linha por (comentario, idioma de origem, idioma de destino). Ao lado dela, a tabela `occurrences` guarda onde cada comentario foi lido — arquivo, partida, indice e numero do lance —, que e o que da ordem de leitura da obra ao editor e progresso por livro as estatisticas. As traducoes gravadas antes desta versao nao tem essa procedencia e a ganham ao reprocessar o PGN.
 - `backups/`, `logs/`: gerados em tempo de execucao, nao versionados.
+
+### LibreTranslate
+
+Em Configurações, **Testar conexão e idiomas** consulta a disponibilidade
+da instância e do par selecionado sem enviar comentários nem a chave. O teste
+não valida a chave e não garante que uma tradução posterior funcionará.
+
+
+O LibreTranslate é uma opção independente dos motores Google. Instale e execute
+uma instância separadamente, com os modelos dos idiomas de origem e destino.
+Em **Configurações → LibreTranslate**, informe o endereço da instância (por
+padrão `http://127.0.0.1:5000`) e, se necessário, a chave de API. Salve e
+escolha **LibreTranslate** ao iniciar a tradução. A variável de ambiente
+`LIBRETRANSLATE_API_KEY` também é aceita e tem precedência sobre a chave salva.
+
+O programa não instala nem inicia o servidor ou seus modelos. Uma instância
+local mantém as requisições na própria máquina; ao configurar um servidor
+remoto, os comentários são enviados a esse servidor. Servidores hospedados
+podem exigir chave e cobrar pelo uso; confira as condições do seu provedor.
+A configuração e instalação do servidor são explicadas na
+[documentação oficial do LibreTranslate](https://docs.libretranslate.com/).

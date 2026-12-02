@@ -1283,6 +1283,20 @@ em regra, de modo que uma mudanca na ordem em que as regras disputam o texto
 muda o que a janela diz na mesma edicao. Enquanto eram dois codigos, o que
 mantinha os dois juntos era so um teste comparando os resultados.
 
+**Garantia S23 — a regra longa anulada por uma curta priorizada e anunciada.**
+Com prioridade (S10), uma regra curta roda antes de uma longa que a contem e
+congela o trecho (S4): `('Black', 'as pretas')` com prioridade 1 anulava
+`('de Black', 'das pretas')` e mais cinco regras do glossario real, sem aviso,
+porque o agrupamento so via padroes iguais. A longa passa a ser anunciada como
+perdedora, nomeando o padrao da vencedora, e so quando a aplicacao das
+candidatas ao padrao dela produz outra coisa (a redundancia de S12 continua sem
+aviso). So a perdedora e marcada. "Manter esta" nao apaga a curta, que vale para
+todos os outros textos, e orienta a usar "Priorizar esta", que poe a longa acima
+dela. Custo medido: 19 ms no glossario real (16 ms antes); 0,79 s no pior caso
+sintetico de 6.000 regras com metade priorizada. Coberto por
+`tests/test_glossary_properties.py`, que confere o anuncio contra a aplicacao
+para toda regra de glossarios sorteados.
+
 **Garantia S5 — falha de carga e visivel.** Se o `Substituicoes.txt` estiver
 malformado, o usuario e avisado no log da janela e num dialogo. O sistema nunca
 opera em silencio com o glossario vazio, e um arquivo quebrado nunca impede o
@@ -2402,6 +2416,7 @@ o intervalo e exatamente `TRANSLATION_REQUEST_DELAY_SECONDS`, como antes.
 | S9 | A interface diz qual regra do conflito vence, pelo mesmo criterio que a aplica | Bug: regras iguais lado a lado, sem dizer qual dispara |
 | S10 | Prioridade explicita decide antes do comprimento | Limite: adiantar uma regra exigia alongar o padrao |
 | S12 | Conflito por diferenca de caixa e anunciado, e so quando a vencedora produz outra coisa | Bug: 210 regras nunca disparavam, e o detector era cego a todas |
+| S23 | Regra longa anulada por uma curta priorizada que ela contem e anunciada, sem que "Manter esta" apague a curta | Bug: `Black` (prioridade 1) anulava seis regras como `de Black`, e o detector so via padroes iguais |
 | S13 | Tipo de regra desconhecido avisa em vez de degradar em silencio | Bug: `'automático'` virava sugestao e deixava de rodar depois da API |
 | S14 | Exportar e reimportar o glossario preserva as regras de delecao | Bug: o round-trip pelo CSV descartava as 50 em silencio |
 | S11 | Regra com escopo de idioma so e aplicada no seu par | Bug: `('movimento','lance')` corrompia `il movimento` numa traducao para o italiano |

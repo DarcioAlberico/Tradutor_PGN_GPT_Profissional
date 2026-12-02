@@ -3,7 +3,11 @@
 import tkinter as tk
 import unittest
 
+import pytest
+
 from gui_harness import DISPLAY, GuiTestCase, cancel_pending_after
+
+pytestmark = pytest.mark.gui
 
 
 def force_destroy(root):

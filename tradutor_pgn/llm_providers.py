@@ -46,8 +46,9 @@ from .llm_prompt import (
     sugestoes_para_o_lote,
     validar_lote,
 )
-from .pgn_utils import BATCH_SEPARATOR
-from .settings import LLM_DEFAULTS, TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_IDS
+from .provider_privacy import PROVIDER_ENDPOINTS
+from .settings import (LLM_DEFAULTS, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
+                       TRANSLATION_PROVIDER_IDS, TRANSLATION_PROVIDER_LIBRE)
 from .translation_api import RETRYABLE_STATUS, CancelFlag, LogMessage, retry_delay_seconds
 
 GOOGLE_PROVIDER = TRANSLATION_PROVIDER_GOOGLE
@@ -94,6 +95,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         env_var="ANTHROPIC_API_KEY",
         default_model=LLM_DEFAULTS["anthropic_model"],
         kind="anthropic",
+        base_url=PROVIDER_ENDPOINTS["anthropic"],
         console_url="https://console.anthropic.com/",
     ),
     "openai": ProviderSpec(
@@ -102,7 +104,7 @@ PROVIDERS: dict[str, ProviderSpec] = {
         env_var="OPENAI_API_KEY",
         default_model=LLM_DEFAULTS["openai_model"],
         kind="openai",
-        base_url="https://api.openai.com/v1",
+        base_url=PROVIDER_ENDPOINTS["openai"],
         max_tokens_field="max_completion_tokens",
         console_url="https://platform.openai.com/",
     ),
@@ -112,14 +114,15 @@ PROVIDERS: dict[str, ProviderSpec] = {
         env_var="DEEPSEEK_API_KEY",
         default_model=LLM_DEFAULTS["deepseek_model"],
         kind="openai",
-        base_url="https://api.deepseek.com/v1",
+        base_url=PROVIDER_ENDPOINTS["deepseek"],
         console_url="https://platform.deepseek.com/",
     ),
 }
 PROVIDER_ORDER = tuple(PROVIDERS)
 # O arquivo de configuracoes valida o motor gravado sem importar este modulo;
 # as duas listas tem de dizer o mesmo.
-assert (GOOGLE_PROVIDER, *PROVIDER_ORDER) == TRANSLATION_PROVIDER_IDS
+assert (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
+        *PROVIDER_ORDER) == TRANSLATION_PROVIDER_IDS
 
 
 def model_setting_key(provider_id: str) -> str:
@@ -131,12 +134,21 @@ def provider_label(provider_id: str) -> str:
     """O nome de exibicao; "Google" para o motor de sempre."""
     if provider_id in PROVIDERS:
         return PROVIDERS[provider_id].label
+    if provider_id == TRANSLATION_PROVIDER_GOOGLE_CLOUD:
+        return "Google Cloud Translation (oficial)"
     return "Google (gratuito)"
 
 
 def configured_providers() -> list[str]:
-    """Os provedores com chave em uso (ambiente ou arquivo), na ordem da tela."""
-    return [
+    """Os provedores com chave em uso (ambiente ou arquivo), na ordem da tela.
+
+    Inclui o Google Cloud Translation oficial (RG-001), que tambem so existe
+    com a chave do usuario."""
+    from .google_cloud_translation import ENV_VAR as GOOGLE_CLOUD_ENV
+
+    google_cloud = [TRANSLATION_PROVIDER_GOOGLE_CLOUD] if load_api_key(
+        TRANSLATION_PROVIDER_GOOGLE_CLOUD, GOOGLE_CLOUD_ENV) else []
+    return google_cloud + [
         spec.id
         for spec in PROVIDERS.values()
         if load_api_key(spec.id, spec.env_var)
@@ -251,23 +263,38 @@ class LLMTranslator:
         contexts: Sequence[tuple[str, str]] | None = None,
         **_ignored: Any,
     ) -> str | None:
-        """O texto traduzido (com ` ||| ` entre as partes, como veio) ou `None`.
+        """UM comentario traduzido, ou `None`.
 
-        `contexts` e o lance anterior e o seguinte de cada parte, na ordem
-        delas (ROADMAP 28.7): e o contexto que o piloto tinha e que o worker
-        agora manda; sem ele os campos vao vazios, como o prompt admite.
+        RG-028: o texto e sempre um item so — um `|||` legitimo dentro do
+        comentario nao o reparte mais. Lotes vao por `translate_batch`, como
+        lista estruturada. `contexts` e o lance anterior e o seguinte (uma
+        tupla na lista); sem ele os campos vao vazios, como o prompt admite.
         """
-        if self.fatal_error is not None:
+        traduzidas = self.translate_batch([text], target_language, log_message, cancel_flag, contexts)
+        if not traduzidas:
+            return None
+        return traduzidas[0] or None
+
+    def translate_batch(
+        self,
+        parts: Sequence[str],
+        target_language: str,
+        log_message: LogMessage | None = None,
+        cancel_flag: CancelFlag | None = None,
+        contexts: Sequence[tuple[str, str]] | None = None,
+    ) -> list[str] | None:
+        """Traduz comentarios individualizados, preservando separadores literais."""
+        if not parts or self.fatal_error is not None:
             return None
         if cancel_flag is not None and cancel_flag.is_set():
             return None
-        partes = text.split(BATCH_SEPARATOR) if BATCH_SEPARATOR in text else [text]
+        partes = list(parts)
         contextos = list(contexts or [])
         if len(contextos) != len(partes):
             contextos = [("", "")] * len(partes)
         if len(partes) == 1 and partes[0] in self._divided:
             # Ja saiu certo de uma das metades do ultimo lote dividido.
-            return self._divided[partes[0]]
+            return [self._divided[partes[0]]]
         if len(partes) > 1:
             self._divided = {}
         traduzidas = self._translate_parts(partes, contextos, log_message, cancel_flag)
@@ -275,7 +302,7 @@ class LLMTranslator:
             return None
         # O que faltou volta vazio: o worker ve o vazio como parte deslocada e
         # reenvia o comentario sozinho — o mesmo caminho do lote desalinhado.
-        return BATCH_SEPARATOR.join(t or "" for t in traduzidas)
+        return [t or "" for t in traduzidas]
 
     def _translate_parts(
         self,
@@ -351,7 +378,10 @@ class LLMTranslator:
             import anthropic
 
             # O SDK ja tenta de novo 429 e 5xx (duas vezes, com espera crescente).
-            self._client = anthropic.Anthropic(api_key=self.api_key, timeout=REQUEST_TIMEOUT)
+            self._client = anthropic.Anthropic(
+                api_key=self.api_key, timeout=REQUEST_TIMEOUT, base_url=self.spec.base_url,
+                http_client=anthropic.DefaultHttpxClient(follow_redirects=False),
+            )
         return self._client
 
     def _call_anthropic(
@@ -385,10 +415,10 @@ class LLMTranslator:
             self._failure("limite de requisicoes da Anthropic (429) esgotou as tentativas", log_message)
             return None, REASON_ERROR
         except anthropic.APIStatusError as exc:
-            self._failure(f"erro {exc.status_code} da Anthropic: {exc.message}", log_message)
+            self._failure(f"erro {exc.status_code} da Anthropic", log_message)
             return None, REASON_ERROR
-        except anthropic.APIConnectionError as exc:
-            self._failure(f"sem conexao com a Anthropic: {exc}", log_message)
+        except anthropic.APIConnectionError:
+            self._failure("sem conexao com a Anthropic", log_message)
             return None, REASON_ERROR
         uso = getattr(resposta, "usage", None)
         if uso is not None:
@@ -435,13 +465,13 @@ class LLMTranslator:
             self.usage.requests += 1
             try:
                 resposta = self._http().post(
-                    url, json=corpo, headers=cabecalhos, timeout=REQUEST_TIMEOUT
+                    url, json=corpo, headers=cabecalhos, timeout=REQUEST_TIMEOUT, allow_redirects=False
                 )
-            except requests.RequestException as exc:
+            except requests.RequestException:
                 if tentativa < MAX_ATTEMPTS:
                     time.sleep(retry_delay_seconds(tentativa))
                     continue
-                self._failure(f"sem conexao com {self.spec.label}: {exc}", log_message)
+                self._failure(f"sem conexao com {self.spec.label}", log_message)
                 return None, REASON_ERROR
             status = resposta.status_code
             if status in (401, 403):
@@ -455,7 +485,7 @@ class LLMTranslator:
                 continue
             if status != 200:
                 self._failure(
-                    f"erro {status} de {self.spec.label}: {resposta.text[:200]}", log_message
+                    f"erro {status} de {self.spec.label}", log_message
                 )
                 return None, REASON_ERROR
             return self._parse_chat_completion(resposta, log_message)
@@ -553,7 +583,10 @@ def _check_anthropic(spec: ProviderSpec, modelo: str, chave: str, client: Any) -
     import anthropic
 
     if client is None:
-        client = anthropic.Anthropic(api_key=chave, timeout=CHECK_TIMEOUT)
+        client = anthropic.Anthropic(
+            api_key=chave, timeout=CHECK_TIMEOUT, base_url=spec.base_url,
+            http_client=anthropic.DefaultHttpxClient(follow_redirects=False),
+        )
     try:
         resposta = client.models.retrieve(modelo)
     except anthropic.AuthenticationError:
@@ -562,10 +595,10 @@ def _check_anthropic(spec: ProviderSpec, modelo: str, chave: str, client: Any) -
         return False, "chave sem permissão (403)"
     except anthropic.NotFoundError:
         return False, f"modelo '{modelo}' não existe"
-    except anthropic.APIConnectionError as exc:
-        return False, f"sem conexão: {exc}"
+    except anthropic.APIConnectionError:
+        return False, "sem conexão com a Anthropic"
     except anthropic.APIStatusError as exc:
-        return False, f"erro {exc.status_code}: {exc.message}"
+        return False, f"erro {exc.status_code} da Anthropic"
     nome = getattr(resposta, "display_name", "") or ""
     detalhe = f" ({nome})" if nome and nome != modelo else ""
     return True, f"chave aceita; modelo {modelo}{detalhe} existe"
@@ -576,20 +609,20 @@ def _check_chat_completions(
 ) -> tuple[bool, str]:
     cabecalhos = {"Authorization": f"Bearer {chave}"}
     try:
-        resposta = session.get(f"{spec.base_url}/models/{modelo}", headers=cabecalhos, timeout=CHECK_TIMEOUT)
-    except requests.RequestException as exc:
-        return False, f"sem conexão: {exc}"
+        resposta = session.get(f"{spec.base_url}/models/{modelo}", headers=cabecalhos, timeout=CHECK_TIMEOUT, allow_redirects=False)
+    except requests.RequestException:
+        return False, "sem conexão com o provedor"
     status = resposta.status_code
     if status == 200:
         return True, f"chave aceita; modelo {modelo} existe"
     if status in (401, 403):
         return False, f"chave recusada ({status})"
     if status != 404:
-        return False, f"erro {status}: {resposta.text[:120]}"
+        return False, f"erro {status} do provedor"
     # 404: o modelo nao existe — ou o provedor nao tem o endpoint do id (a
     # DeepSeek documenta so a lista). A lista decide.
     try:
-        lista = session.get(f"{spec.base_url}/models", headers=cabecalhos, timeout=CHECK_TIMEOUT)
+        lista = session.get(f"{spec.base_url}/models", headers=cabecalhos, timeout=CHECK_TIMEOUT, allow_redirects=False)
         ids = [str(item.get("id", "")) for item in (lista.json().get("data") or [])] if lista.status_code == 200 else []
     except (requests.RequestException, ValueError, AttributeError):
         ids = []

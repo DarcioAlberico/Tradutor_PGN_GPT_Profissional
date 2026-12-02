@@ -1,4 +1,4 @@
-"""Testes que abrem a JANELA PRINCIPAL de verdade e clicam nos botoes dela.
+﻿"""Testes que abrem a JANELA PRINCIPAL de verdade e clicam nos botoes dela.
 
 `app_actions.py` era o modulo menos coberto do projeto. Instrumentando as 25
 funcoes e rodando a suite inteira, **cinco** eram alcancadas — e as outras vinte
@@ -83,6 +83,8 @@ class MainWindowTestCase(GuiTestCase):
         # quem desenvolve pode ter `ANTHROPIC_API_KEY` no ambiente — a suite
         # pararia num `wait_window`. Quem quer o dialogo o pede (ProviderDialogTests).
         self.patch(app_actions, "configured_providers", lambda: [])
+        self.patch(app_actions, "ask_translation_provider", lambda *_args: "google")
+        self.patch(app_actions, "confirm_unofficial_google", lambda *_args: True)
 
         self.app = app_module.PGNTranslatorApp(self.root)
         self.root.withdraw()
@@ -102,6 +104,27 @@ class MainWindowTestCase(GuiTestCase):
         except OSError:
             pass
         self.app._log_file_handle = None
+
+    def test_library_button_opens_library_without_replacing_open_folder(self):
+        calls = []
+        self.patch(app_actions, "open_translation_library", lambda app: calls.append(app))
+        self.button("Biblioteca").invoke()
+        self.assertEqual(calls, [self.app])
+        self.assertIsNotNone(self.button("Abrir Traduzidos"))
+
+    def test_library_review_does_not_leave_editor_open_if_source_filter_disappears(self):
+        from tradutor_pgn.translation_library_links import ReviewLink
+        class Editor:
+            closed = False
+            lang = "pt"
+            def selected_source_file(self): return None
+            def selected_source_language(self): return "en"
+            def close_editor(self): self.closed = True
+        editor = Editor()
+        self.patch(app_actions, "open_translation_editor", lambda *_a, **_k: editor)
+        app_actions.open_library_review(self.app, ReviewLink("source.pgn", "en", "pt"))
+        self.assertTrue(editor.closed)
+        self.assertEqual(len(self.dialogs.messages("error")), 1)
 
     def patch(self, modulo, nome, valor):
         """Troca um atributo de modulo e agenda a restauracao."""
@@ -166,6 +189,7 @@ class MainWindowTestCase(GuiTestCase):
             only_files=None,
             source_language="",
             provider="google",
+            on_event=None,
         ):
             chamadas.append(
                 {
@@ -335,6 +359,41 @@ class RunLifecycleTests(MainWindowTestCase):
 
 
 class StartTranslationTests(MainWindowTestCase):
+    def test_canceling_provider_selection_preserves_previous_metrics(self):
+        from tradutor_pgn.translation_metrics import TranslationMetrics
+        previous = TranslationMetrics()
+        self.app._translation_metrics = previous
+        self.app.source_path.set(self.escreve_pgn("partida.pgn"))
+        self.patch(app_actions, "ask_translation_provider", lambda *_args: None)
+        self.app.start_translation()
+        self.assertIs(self.app._translation_metrics, previous)
+
+    def test_export_aggregated_metrics_from_translation_without_overwrite(self):
+        import json
+        from tradutor_pgn.command_palette import run_command
+        from tradutor_pgn.translation_events import BatchStarted, CommentsFailed
+        path = Path(self.base) / "metricas.json"
+        self.assertTrue(run_command(self.app, "export_metrics"))
+        ready = threading.Event()
+        def worker(*_args, on_event=None, **_kwargs):
+            on_event(BatchStarted(1, 1, 1, 1, 3))
+            on_event(CommentsFailed(1, 1, 1, "rejected"))
+            ready.set()
+        self.patch(app_actions, "run_translation", worker)
+        self.app.source_path.set(self.escreve_pgn("secret-name.pgn"))
+        self.app.start_translation()
+        self.assertTrue(ready.wait(5))
+        self.file_dialogs.answer = str(path)
+        self.assertIsNone(run_command(self.app, "export_metrics"))
+        report = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(report["lotes_iniciados"], 1)
+        self.assertEqual(report["falhas_por_motivo"]["rejected"], 1)
+        self.assertTrue(report["em_andamento"])
+        self.assertNotIn("secret-name", path.read_text(encoding="utf-8"))
+        before = path.read_bytes()
+        self.assertIsNone(run_command(self.app, "export_metrics"))
+        self.assertEqual(path.read_bytes(), before)
+
     """O botao "Iniciar Tradução": guardas e o que chega ao worker."""
 
     def test_starting_without_a_path_complains_and_starts_nothing(self):
@@ -345,6 +404,17 @@ class StartTranslationTests(MainWindowTestCase):
         self.assertEqual(chamadas, [])
         self.assertFalse(self.app.is_processing)
         self.assertIn("Erro", self.dialogs.titles("error"))
+
+    def test_libre_worker_receives_the_approved_endpoint(self):
+        captured = []
+        ready = threading.Event()
+        self.patch(app_actions, "ask_translation_provider", lambda *_args: "libretranslate")
+        self.patch(app_actions, "confirm_provider_privacy", lambda *_args: True)
+        self.patch(app_actions, "run_translation", lambda *args, **kwargs: (captured.append(kwargs), ready.set()))
+        self.app.source_path.set(self.escreve_pgn("partida.pgn"))
+        self.click_start()
+        self.assertTrue(ready.wait(10))
+        self.assertEqual(captured[0]["approved_libre_url"], "http://127.0.0.1:5000")
 
     def test_starting_with_a_path_that_does_not_exist_complains(self):
         chamadas, _pronto = self.worker_falso()
@@ -398,6 +468,20 @@ class StartTranslationTests(MainWindowTestCase):
         self.pump()
 
 
+class OpenTranslationsFolderTests(MainWindowTestCase):
+    def test_button_creates_and_opens_the_translations_folder(self):
+        abertas = []
+        self.patch(app_actions, "open_path_in_explorer", abertas.append)
+        pasta = Path(app_paths.translations_dir())
+        self.assertFalse(pasta.exists())
+
+        self.button("Abrir Traduzidos").invoke()
+        self.pump()
+
+        self.assertTrue(pasta.is_dir())
+        self.assertEqual(abertas, [str(pasta)])
+
+
 class RetryFailedTranslationTests(MainWindowTestCase):
     """O dialogo do item 7.3: reprocessar so o que ficou devendo."""
 
@@ -423,6 +507,36 @@ class RetryFailedTranslationTests(MainWindowTestCase):
 
         self.assertEqual(chamadas, [])
         self.assertIn("Reprocessar falhas", self.dialogs.titles("info"))
+
+    def test_retry_passes_approved_libre_endpoint_to_worker(self):
+        captured = []
+        ready = threading.Event()
+        self.patch(app_actions, "ask_translation_provider", lambda *_args: "libretranslate")
+        self.patch(app_actions, "confirm_provider_privacy", lambda *_args: True)
+        self.patch(app_actions, "run_translation", lambda *args, **kwargs: (captured.append(kwargs), ready.set()))
+        self.registra([self.escreve_pgn("falhou.pgn")])
+        self.clicar()
+        self.assertTrue(ready.wait(10))
+        self.assertEqual(captured[0]["approved_libre_url"], "http://127.0.0.1:5000")
+
+    def test_retry_receives_new_local_metrics_collector(self):
+        from tradutor_pgn.translation_events import RateLimited
+        from tradutor_pgn.translation_metrics import TranslationMetrics
+        previous = TranslationMetrics()
+        previous.record(RateLimited("google", "http_429"))
+        self.app._translation_metrics = previous
+        ready = threading.Event()
+        def worker(*_args, on_event=None, **_kwargs):
+            on_event(RateLimited("google", "http_429"))
+            on_event(RateLimited("google", "http_429"))
+            ready.set()
+        self.patch(app_actions, "run_translation", worker)
+        self.registra([self.escreve_pgn("falhou.pgn")])
+        self.clicar()
+        self.assertTrue(ready.wait(5))
+        self.assertIsNot(self.app._translation_metrics, previous)
+        self.assertEqual(self.app._translation_metrics.snapshot(in_progress=True)["limites_http_429"], 2)
+        self.assertEqual(previous.snapshot(in_progress=False)["limites_http_429"], 1)
 
     def test_it_uses_the_language_of_the_failed_run_and_not_the_selector(self):
         """A lista foi montada traduzindo aquele PAR de idiomas.
@@ -518,6 +632,109 @@ class ToolButtonTests(MainWindowTestCase):
         "Backup BD": "backup_database_file",
         "Restaurar BD": "restore_database_file",
     }
+
+    def test_verify_data_button_reaches_its_action(self):
+        received = []
+        self.patch(app_actions, "verify_user_data", lambda app: received.append(app))
+        self.button("Verificar meus dados").invoke()
+        self.assertEqual(received, [self.app])
+
+    def test_verify_data_runs_off_tk_and_displays_only_summary(self):
+        import threading
+        import time
+
+        owner = threading.get_ident()
+        calls, dialogs = [], []
+        def verify(path):
+            calls.append((path, threading.get_ident()))
+            return {"database": "ok", "glossary": "missing", "settings": "ok",
+                    "backups": {"valid": 2, "invalid": 1, "inaccessible": 0},
+                    "translations": 3, "warnings": ["Atenção ao WAL."]}
+        self.patch(app_actions, "_verify_data", verify)
+        self.patch(app_actions.messagebox, "showinfo",
+                   lambda title, body, **kwargs: dialogs.append((threading.get_ident(), body)))
+        self.button("Verificar meus dados").invoke()
+        deadline = time.monotonic() + 5
+        while not dialogs and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(.02)
+        self.assertEqual(calls[0][0], app_paths.data_dir())
+        self.assertNotEqual(calls[0][1], owner)
+        self.assertEqual(dialogs[0][0], owner)
+        self.assertIn("Atenção ao WAL", dialogs[0][1])
+        self.assertIn("2", dialogs[0][1])
+        self.assertIn("3", dialogs[0][1])
+
+    def test_verify_data_hides_exception_details(self):
+        import time
+
+        dialogs = []
+        def fail(_path):
+            raise ValueError("texto secreto do usuário")
+        self.patch(app_actions, "_verify_data", fail)
+        self.patch(app_actions.messagebox, "showerror",
+                   lambda title, body, **kwargs: dialogs.append(body))
+        self.button("Verificar meus dados").invoke()
+        deadline = time.monotonic() + 5
+        while not dialogs and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(.02)
+        self.assertTrue(dialogs)
+        self.assertNotIn("texto secreto", dialogs[0])
+
+    def test_verify_data_disables_button_until_result_is_received(self):
+        import threading
+        import time
+
+        release = threading.Event()
+        entered = threading.Event()
+        dialogs = []
+        def verify(_path):
+            entered.set()
+            release.wait(5)
+            return {"database": "ok", "glossary": "ok", "settings": "ok",
+                    "backups": {"valid": 0, "invalid": 0, "inaccessible": 0},
+                    "translations": 0, "warnings": []}
+        self.addCleanup(release.set)
+        self.patch(app_actions, "_verify_data", verify)
+        self.patch(app_actions.messagebox, "showinfo", lambda *args, **kwargs: dialogs.append(args))
+        self.button("Verificar meus dados").invoke()
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(self.app.verify_data_button.cget("state"), "disabled")
+        release.set()
+        deadline = time.monotonic() + 5
+        while not dialogs and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(.02)
+        self.assertTrue(dialogs)
+        self.assertEqual(self.app.verify_data_button.cget("state"), "normal")
+
+    def test_verify_data_summary_lists_backup_candidates(self):
+        summary = app_actions._format_data_verification({
+            "database": "ok", "glossary": "ok", "settings": "ok",
+            "backups": {"valid": 1, "invalid": 0, "inaccessible": 0,
+                        "candidates": ["traducoes-backup-20261106-120000.db"]},
+            "translations": 0, "warnings": [],
+        })
+        self.assertIn("Candidatos para restauração", summary)
+        self.assertIn("traducoes-backup-20261106-120000.db", summary)
+        self.assertIn("glossário", summary.lower())
+
+    def test_verify_data_header_reserves_space_for_title(self):
+        button = self.app.verify_data_button
+        labels = [widget for widget in button.master.winfo_children()
+                  if isinstance(widget, ctk.CTkLabel) and widget.cget("text") == "Ferramentas"]
+        self.assertEqual(len(labels), 1)
+        self.assertEqual(button.winfo_manager(), "pack")
+        self.assertEqual(labels[0].winfo_manager(), "pack")
+        self.root.deiconify()
+        label = labels[0]
+        self.addCleanup(ctk.set_widget_scaling, 1.0)
+        for scale in (1.0, 1.5, 2.0):
+            ctk.set_widget_scaling(scale)
+            self.pump()
+            self.assertLessEqual(label.winfo_rootx() + label.winfo_width(), button.winfo_rootx(),
+                                 f"sobreposição na escala {scale}")
 
     def test_each_tool_button_reaches_its_own_operation(self):
         """Sao delegacoes de uma linha, e e por isso que trocam de lugar facil.
@@ -1808,6 +2025,12 @@ class ClosingTheMainWindowTests(MainWindowTestCase):
     def test_the_x_is_wired(self):
         self.assertTrue(self.app.root.protocol("WM_DELETE_WINDOW"))
 
+    def test_closing_waits_for_data_verification_and_temporary_cleanup(self):
+        self.app._data_verification_active = True
+        self.assertFalse(self.app.close_main_window())
+        self.assertEqual(self.destruida, [])
+        self.assertTrue(self.dialogs.messages("info"))
+
     def test_with_nothing_running_it_just_closes(self):
         self.assertTrue(self.app.close_main_window())
         self.assertEqual(len(self.destruida), 1)
@@ -1987,6 +2210,32 @@ class SettingsWindowTests(MainWindowTestCase):
     opcao nova nao nascer sem lugar na tela.
     """
 
+    def test_settings_command_palette_opens_and_finds_data_action(self):
+        janela = self.abre()
+        self.assertTrue(janela.win.bind("<Control-k>"))
+        janela.btn_commands.invoke()
+        self.pump()
+        palette = janela.command_palette
+        palette.query.set("pasta dados")
+        self.pump()
+        self.assertEqual([item.id for item in palette.items], ["data", "section_4"])
+        palette.win.destroy()
+
+    def test_settings_palette_scrolls_to_sections(self):
+        janela = self.abre()
+        janela.open_command_palette()
+        self.pump()
+        palette = janela.command_palette
+        palette.query.set("ir para libretranslate")
+        self.pump()
+        palette.execute()
+        self.pump()
+        canvas = janela.body._parent_canvas
+        self.assertGreater(canvas.yview()[0], 0.5)
+        janela.show_section(0)
+        self.pump()
+        self.assertLess(canvas.yview()[0], 0.02)
+
     def setUp(self):
         super().setUp()
         # O tema e estado de CLASSE do CustomTkinter: um teste que o troque de
@@ -2012,6 +2261,47 @@ class SettingsWindowTests(MainWindowTestCase):
             janela.win.destroy()
         except tk.TclError:
             pass
+
+    def test_google_request_limits_are_saved_and_reloaded(self):
+        from tradutor_pgn.google_cooldown import GoogleCooldown
+        janela = self.abre()
+        janela.google_minute_var.set('12')
+        janela.google_day_var.set('345')
+        self.assertTrue(janela.save_google_limits())
+        self.assertEqual(GoogleCooldown(app_paths.data_path('google-cooldown.db')).get_limits(), (12, 345))
+        nova = self.abre()
+        self.assertEqual((nova.google_minute_var.get(), nova.google_day_var.get()), ('12', '345'))
+
+    def test_forgetting_provider_consents_requires_confirmation(self):
+        from tradutor_pgn.provider_consent import ConsentStore
+        store = ConsentStore(app_paths.data_path("provider-consent.db"))
+        store.accept("privacy-v1:openai", 1)
+        janela = self.abre()
+        self.dialogs.askyesno_result = False
+        janela.forget_consents_button.invoke()
+        self.assertTrue(store.accepted("privacy-v1:openai", 1))
+        self.dialogs.askyesno_result = True
+        janela.forget_consents_button.invoke()
+        self.assertFalse(store.accepted("privacy-v1:openai", 1))
+
+    def test_invalid_google_limits_are_refused_without_modifying_previous_values(self):
+        from tradutor_pgn.google_cooldown import GoogleCooldown
+        controle = GoogleCooldown(app_paths.data_path('google-cooldown.db'))
+        controle.configure_limits(20, 200)
+        janela = self.abre()
+        for invalid in ('0', '-1', 'abc', '601'):
+            janela.google_minute_var.set(invalid)
+            janela.google_day_var.set('200')
+            self.assertFalse(janela.save_google_limits())
+            self.assertEqual(controle.get_limits(), (20, 200))
+            self.assertTrue(janela.google_quota_status.cget('text'))
+
+    def test_google_limit_controls_report_inaccessible_store(self):
+        from pathlib import Path
+        Path(app_paths.data_path('google-cooldown.db')).write_bytes(b'not sqlite')
+        janela = self.abre()
+        self.assertEqual(janela.google_quota_save_button.cget('state'), 'disabled')
+        self.assertTrue(janela.google_quota_status.cget('text'))
 
     def test_the_button_opens_the_window(self):
         antes = len(self.toplevels())
@@ -2123,7 +2413,7 @@ class SettingsWindowTests(MainWindowTestCase):
 
         self.assertFalse(janela.save())
         self.assertEqual(self.aplicados, [], "aplicou um tema que o arquivo nao tem")
-        self.assertIn("continuam como estavam", janela.status_label.cget("text"))
+        self.assertIn("gravação parcial", janela.status_label.cget("text"))
 
     def test_the_saved_theme_is_applied_when_the_program_opens(self):
         """A escolha vale na proxima abertura, sem passar pela tela de novo."""
@@ -2323,7 +2613,10 @@ class ProviderDialogTests(MainWindowTestCase):
 
     def test_it_lists_google_and_every_provider_and_disables_the_keyless(self):
         d = self.dialogo(["deepseek"])
-        self.assertEqual(set(d.radios), {"google", *llm_providers.PROVIDER_ORDER})
+        self.assertEqual(set(d.radios), {"google", "deep-translator", "libretranslate", "google-cloud",
+                                         *llm_providers.PROVIDER_ORDER})
+        self.assertEqual(d.radios["google-cloud"].cget("state"), "disabled", "RG-001: sem chave, desligado")
+        self.assertEqual(self.dialogo(["google-cloud"]).radios["google-cloud"].cget("state"), "normal")
         self.assertEqual(d.radios["deepseek"].cget("state"), "normal")
         self.assertEqual(d.radios["anthropic"].cget("state"), "disabled")
         self.assertEqual(d.radios["google"].cget("state"), "normal")
@@ -2332,7 +2625,17 @@ class ProviderDialogTests(MainWindowTestCase):
 
     def test_the_remembered_provider_is_preselected_only_with_a_key(self):
         self.assertEqual(self.dialogo(["openai"], "openai").choice_var.get(), "openai")
-        self.assertEqual(self.dialogo(["deepseek"], "openai").choice_var.get(), "google")
+        self.assertEqual(self.dialogo(["deepseek"], "openai").choice_var.get(), "")
+
+    def test_disabled_google_is_not_preselected_and_cannot_be_forced(self):
+        self.patch(provider_dialog, "provider_enabled", lambda provider: provider not in ("google", "deep-translator"))
+        d = self.dialogo([], "google")
+        self.assertEqual(d.choice_var.get(), "")
+        self.assertEqual(d.radios["google"].cget("state"), "disabled")
+        self.assertEqual(d.radios["deep-translator"].cget("state"), "disabled")
+        d.choice_var.set("google")
+        d.confirm()
+        self.assertIsNone(d.result)
 
     def test_confirm_returns_the_choice_and_cancel_returns_none(self):
         d = self.dialogo(["openai"], "openai")
@@ -2345,19 +2648,29 @@ class ProviderDialogTests(MainWindowTestCase):
         d = self.dialogo(["openai"])
         d.choice_var.set("anthropic")
         d.confirm()
-        self.assertEqual(d.result, "google")
+        self.assertIsNone(d.result)
+        self.assertIn("Selecione", d.prompt_label.cget("text"))
+
+    def test_declined_unofficial_provider_does_not_start_worker(self):
+        chamadas, pronto = self.worker_falso()
+        self.app.source_path.set(self.escreve_pgn("sem-consentimento.pgn"))
+        self.patch(app_actions, "confirm_unofficial_google", lambda *_args: False)
+        self.app.start_translation()
+        self.assertFalse(pronto.is_set())
+        self.assertEqual(chamadas, [])
+        self.assertFalse(self.app.is_processing)
 
     def test_start_asks_only_with_a_key_and_passes_the_choice_to_the_worker(self):
         chamadas, pronto = self.worker_falso()
         self.app.source_path.set(self.escreve_pgn("a.pgn"))
         perguntas = []
-        self.patch(app_actions, "ask_translation_provider", lambda *a: perguntas.append(a) or "openai")
+        self.patch(app_actions, "ask_translation_provider", lambda *a: perguntas.append(a) or ("openai" if a[1] else "deep-translator"))
 
-        # Sem chave: sem pergunta, Google.
+        # Sem chave: tambem e possivel escolher entre os dois motores Google.
         self.app.start_translation()
         self.assertTrue(pronto.wait(5))
-        self.assertEqual(perguntas, [])
-        self.assertEqual(chamadas[-1]["provider"], "google")
+        self.assertEqual(len(perguntas), 1)
+        self.assertEqual(chamadas[-1]["provider"], "deep-translator")
         self.app.is_processing = False  # o worker falso nao faz o `finally`
         self.app._reset_buttons()
         self.pump()
@@ -2367,8 +2680,8 @@ class ProviderDialogTests(MainWindowTestCase):
         pronto.clear()
         self.app.start_translation()
         self.assertTrue(pronto.wait(5))
-        self.assertEqual(len(perguntas), 1)
-        self.assertEqual(perguntas[0][1], ["openai"])
+        self.assertEqual(len(perguntas), 2)
+        self.assertEqual(perguntas[1][1], ["openai"])
         self.assertEqual(chamadas[-1]["provider"], "openai")
         self.assertEqual(self.app.translation_provider, "openai")
         self.assertEqual(

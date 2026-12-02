@@ -1,9 +1,7 @@
 """O dialogo do "Iniciar tradução": Google ou um modelo de linguagem? (ROADMAP 28.7)
 
-Aparece so quando ha pelo menos uma chave configurada — sem chave nenhuma o
-Google e o unico motor, e perguntar seria um clique a mais por nada. Com
-chave, a pergunta e feita SEMPRE, e o motor nunca troca em silencio (a licao
-de M1): o que a execucao anterior usou vem pre-selecionado, e so isso.
+Oferece os dois modos Google e, quando configurados, modelos de linguagem.
+O motor anterior vem pre-selecionado sem troca silenciosa.
 
 Um provedor sem chave aparece desligado, com "sem chave — Configurações" ao
 lado, em vez de sumir: a lista inteira e o que diz ao usuario que os outros
@@ -18,7 +16,9 @@ from typing import Any
 import customtkinter as ctk
 
 from .editor_common import MUTED_TEXT_COLOR
+from .build_provider_policy import provider_enabled
 from .llm_providers import GOOGLE_PROVIDER, PROVIDERS, model_setting_key
+from .settings import TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE_CLOUD, TRANSLATION_PROVIDER_LIBRE
 from .window_utils import bring_window_to_front
 
 
@@ -36,8 +36,9 @@ class ProviderChoiceDialog:
         self.configured = set(configured)
         self.models = models
         self.result: str | None = None
-        if preselected not in self.configured and preselected != GOOGLE_PROVIDER:
-            preselected = GOOGLE_PROVIDER
+        if (not provider_enabled(preselected) or
+                preselected not in self.configured and preselected not in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE)):
+            preselected = ""
         self.choice_var = tk.StringVar(value=preselected)
         self.radios: dict[str, ctk.CTkRadioButton] = {}
         self.build()
@@ -50,23 +51,51 @@ class ProviderChoiceDialog:
         bring_window_to_front(self.win, self.app.root, maximize=False)
         self.win.protocol("WM_DELETE_WINDOW", self.cancel)
 
-        ctk.CTkLabel(
+        self.prompt_label = ctk.CTkLabel(
             self.win,
-            text="Usar um modelo de linguagem nesta tradução?",
+            text="Qual motor usar nesta tradução?",
             font=ctk.CTkFont(weight="bold"),
             anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
+        )
+        self.prompt_label.grid(row=0, column=0, sticky="w", padx=16, pady=(14, 6))
 
         opcoes = ctk.CTkFrame(self.win, fg_color="transparent")
         opcoes.grid(row=1, column=0, sticky="ew", padx=16)
         linha = 0
         self.radios[GOOGLE_PROVIDER] = ctk.CTkRadioButton(
             opcoes,
-            text="Google (gratuito, o motor de sempre)",
+            text="Google gtx (não oficial, experimental)",
             variable=self.choice_var,
             value=GOOGLE_PROVIDER,
         )
         self.radios[GOOGLE_PROVIDER].grid(row=linha, column=0, sticky="w", pady=3)
+        linha += 1
+        self.radios[TRANSLATION_PROVIDER_DEEP] = ctk.CTkRadioButton(
+            opcoes, text="Google via deep-translator (não oficial, experimental)",
+            variable=self.choice_var, value=TRANSLATION_PROVIDER_DEEP,
+        )
+        self.radios[TRANSLATION_PROVIDER_DEEP].grid(row=linha, column=0, sticky="w", pady=3)
+        for provider in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP):
+            if not provider_enabled(provider):
+                radio = self.radios[provider]
+                radio.configure(state="disabled", text=radio.cget("text") + " — desabilitado nesta distribuição")
+        linha += 1
+        self.radios[TRANSLATION_PROVIDER_LIBRE] = ctk.CTkRadioButton(
+            opcoes, text="LibreTranslate (instância configurável)",
+            variable=self.choice_var, value=TRANSLATION_PROVIDER_LIBRE,
+        )
+        self.radios[TRANSLATION_PROVIDER_LIBRE].grid(row=linha, column=0, sticky="w", pady=3)
+        linha += 1
+        self.radios[TRANSLATION_PROVIDER_GOOGLE_CLOUD] = ctk.CTkRadioButton(
+            opcoes, text="Google Cloud Translation (oficial, cobrado)",
+            variable=self.choice_var, value=TRANSLATION_PROVIDER_GOOGLE_CLOUD,
+        )
+        self.radios[TRANSLATION_PROVIDER_GOOGLE_CLOUD].grid(row=linha, column=0, sticky="w", pady=3)
+        if TRANSLATION_PROVIDER_GOOGLE_CLOUD not in self.configured:
+            self.radios[TRANSLATION_PROVIDER_GOOGLE_CLOUD].configure(state="disabled")
+            ctk.CTkLabel(
+                opcoes, text="sem chave — Configurações", text_color=MUTED_TEXT_COLOR,
+            ).grid(row=linha, column=1, sticky="w", padx=(10, 0))
         for spec in PROVIDERS.values():
             linha += 1
             modelo = self.models.get(model_setting_key(spec.id), spec.default_model)
@@ -112,10 +141,14 @@ class ProviderChoiceDialog:
 
     def confirm(self) -> None:
         escolhido = self.choice_var.get()
-        if escolhido != GOOGLE_PROVIDER and escolhido not in self.configured:
+        if not provider_enabled(escolhido):
+            self.prompt_label.configure(text="Selecione um motor disponível para continuar.")
+            return
+        if escolhido not in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE) and escolhido not in self.configured:
             # Nao deveria acontecer (o radio esta desligado), mas a guarda e o
             # que impede um motor sem chave de sair daqui como escolha.
-            escolhido = GOOGLE_PROVIDER
+            self.prompt_label.configure(text="Selecione um motor disponível para continuar.")
+            return
         self.result = escolhido
         self.close()
 

@@ -1,11 +1,14 @@
 from datetime import datetime
 import os
 import queue
+import sqlite3
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from . import app_log, app_paths
+from .build_provider_policy import provider_enabled
+from .translation_metrics import TranslationMetrics, write_metrics_report
 from .backup_retention import (
     prune_database_backups,
     prune_glossary_backups,
@@ -41,7 +44,16 @@ from .llm_providers import (
     configured_providers,
 )
 from .provider_dialog import ask_translation_provider
-from .settings import load_settings, read_llm_settings, write_main_window_settings
+from .provider_consent import ConsentChanged, ConsentStore
+from .provider_privacy import NOTICE_VERSION, notice_for
+from .libre_translation import DEFAULT_URL
+from .settings import (
+    TRANSLATION_PROVIDER_DEEP,
+    TRANSLATION_PROVIDER_LIBRE,
+    load_settings,
+    read_llm_settings,
+    write_main_window_settings,
+)
 from .settings_window import open_settings_window as open_settings_editor
 from .translation_worker import run_translation
 
@@ -229,6 +241,58 @@ def select_directory(app):
         app.source_path.set(dir_path)
 
 
+def open_translations_folder(app):
+    """Cria e abre a pasta permanente onde ficam os pacotes traduzidos."""
+    try:
+        pasta = app_paths.translations_dir(create=True)
+        open_path_in_explorer(pasta)
+    except OSError as exc:
+        messagebox.showerror(
+            "Abrir Traduzidos",
+            f"Não foi possível abrir a pasta de traduções:\n{exc}",
+        )
+        return None
+    return pasta
+
+
+def open_translation_library(app):
+    from .translation_library_window import TranslationLibraryWindow
+    from .translation_library_links import bundle_review_progress, resolve_bundle_review
+    from .regenerate_pgn import regenerate_bundle
+    from .settings import read_output_settings
+
+    def regenerate(path, task, confirmed_link=None):
+        options = read_output_settings(load_settings())
+        return regenerate_bundle(app.output_db, path, app_paths.translations_dir(),
+                                 should_cancel=task.cancelado, use_bom=options["utf8_bom"],
+                                 wrap_columns=options["wrap_columns"], confirmed_link=confirmed_link)
+
+    return TranslationLibraryWindow(
+        app.root, app_paths.translations_dir(), open_path_in_explorer,
+        review_resolver=lambda path: resolve_bundle_review(app.output_db, path),
+        on_review=lambda link: open_library_review(app, link),
+        progress_resolver=lambda path, should_cancel=None: bundle_review_progress(
+            app.output_db, path, should_cancel=should_cancel),
+        progress_resolver_cancellable=True,
+        regenerator=regenerate,
+    )
+
+
+def open_library_review(app, link):
+    editor = open_translation_editor(
+        app, source_file=link.source_file, source_language=link.source_language,
+        target_language=link.target_language, status_filter="Pendentes")
+    if (editor.lang != link.target_language or editor.selected_source_file() != link.source_file or
+            editor.selected_source_language() != link.source_language):
+        editor.close_editor()
+        messagebox.showerror(
+            "Revisão indisponível",
+            "O arquivo ou idioma deixou de estar disponível no banco. Atualize a biblioteca e tente novamente.",
+        )
+        return None
+    return editor
+
+
 def log_message(app, message: str):
     """A porta do log: pelo `logging` (ROADMAP 28.11), que leva a mensagem a
     fila do widget e ao arquivo da execucao do `app` instalado — este."""
@@ -309,30 +373,104 @@ def start_translation(app):
     threading.Thread(
         target=run_translation,
         args=(app, source_path, target_language, process_subdirs),
-        kwargs={"source_language": app.source_language.get(), "provider": provider},
+        kwargs={"source_language": app.source_language.get(), "provider": provider,
+                "on_event": app._translation_metrics.record,
+                **({"approved_libre_url": app._consented_libre_url} if provider == TRANSLATION_PROVIDER_LIBRE else {})},
         daemon=True,
     ).start()
+
+
+UNOFFICIAL_GOOGLE_CONSENT_VERSION = 1
+
+
+def confirm_unofficial_google(app, provider):
+    """Pede consentimento por motor e grava a versão aceita antes do envio."""
+    store = ConsentStore(app_paths.data_path("provider-consent.db"))
+    try:
+        accepted, generation = store.snapshot(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION)
+        if accepted:
+            return True
+    except (OSError, sqlite3.Error, ValueError):
+        messagebox.showerror(
+            "Serviço Google não oficial",
+            "Não foi possível consultar sua escolha. A tradução não foi iniciada.",
+        )
+        return False
+    label = "Google via deep-translator" if provider == TRANSLATION_PROVIDER_DEEP else "Google gtx"
+    if not messagebox.askyesno(
+        "Serviço Google não oficial",
+        f"O motor {label} usa um serviço Google não oficial, sem garantia de disponibilidade.\n\n"
+        "Os comentários a traduzir e os idiomas escolhidos serão enviados ao Google. "
+        "O serviço pode limitar ou bloquear temporariamente o acesso.\n\n"
+        "Você aceita usar este motor para a tradução?",
+        parent=app.root if hasattr(app, "root") else None,
+    ):
+        return False
+
+    try:
+        store.accept_if_unchanged(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION, generation)
+    except (OSError, sqlite3.Error, ValueError, ConsentChanged):
+        messagebox.showerror(
+            "Serviço Google não oficial",
+            "Não foi possível salvar sua escolha. A tradução não foi iniciada.",
+        )
+        return False
+    return True
+
+
+def confirm_provider_privacy(app, notice):
+    """Confirma uma execução ou lembra a escolha para a versão do aviso."""
+    store = ConsentStore(app_paths.data_path("provider-consent.db"))
+    try:
+        accepted, generation = store.snapshot(notice.key, NOTICE_VERSION)
+        if accepted:
+            return True
+    except (OSError, sqlite3.Error, ValueError):
+        messagebox.showerror("Privacidade", "Não foi possível consultar o consentimento. A tradução não foi iniciada.")
+        return False
+    approved = messagebox.askyesno(
+        "Dados enviados ao provedor",
+        notice.message + "\n\nVocê permite o envio destes dados nesta execução?",
+        parent=app.root if hasattr(app, "root") else None,
+    )
+    if not approved:
+        return False
+    remember = messagebox.askyesno(
+        "Lembrar escolha",
+        "Deseja lembrar sua autorização para esta versão do aviso? "
+        "Se escolher Não, o aplicativo voltará a perguntar na próxima execução.",
+        parent=app.root if hasattr(app, "root") else None,
+    )
+    if not remember:
+        return True
+    try:
+        store.accept_if_unchanged(notice.key, NOTICE_VERSION, generation)
+    except (OSError, sqlite3.Error, ValueError, ConsentChanged):
+        messagebox.showerror("Privacidade", "Não foi possível salvar o consentimento. A tradução não foi iniciada.")
+        return False
+    return True
 
 
 def choose_translation_provider(app):
     """Google ou um modelo de linguagem? `None` quando o usuario cancelou.
 
-    Sem chave configurada nao ha pergunta: o Google e o unico motor. Com
-    chave, o dialogo aparece SEMPRE (ROADMAP 28.7) — o motor da ultima
-    execucao vem pre-selecionado, e a escolha e lembrada em `main_window`.
+    O dialogo oferece ambos os motores Google e lembra a ultima escolha.
     Um provedor escolhido cujo SDK falta e recusado ANTES de a execucao
     comecar, com a instrucao de instalar: nunca trocar de motor em silencio
     (garantia M1).
     """
     configurados = configured_providers()
-    if not configurados:
-        return GOOGLE_PROVIDER
     settings = load_settings()
     lembrado = getattr(app, "translation_provider", GOOGLE_PROVIDER)
     escolhido = ask_translation_provider(
         app, configurados, read_llm_settings(settings), lembrado
     )
     if escolhido is None:
+        return None
+    if not provider_enabled(escolhido):
+        messagebox.showerror("Motor de tradução", "Este motor está desabilitado nesta distribuição.")
+        return None
+    if escolhido not in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE) and escolhido not in configurados:
         return None
     spec = PROVIDERS.get(escolhido)
     if spec is not None and spec.kind == "anthropic" and not anthropic_sdk_available():
@@ -343,6 +481,22 @@ def choose_translation_provider(app):
             f"A tradução não foi iniciada.",
         )
         return None
+    if escolhido in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP):
+        if not confirm_unofficial_google(app, escolhido):
+            return None
+    else:
+        config = settings.get("libretranslate", {})
+        if not isinstance(config, dict):
+            config = {}
+        try:
+            notice = notice_for(escolhido, config.get("url", DEFAULT_URL))
+        except (ValueError, TypeError):
+            messagebox.showerror("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")
+            return None
+        if not confirm_provider_privacy(app, notice):
+            return None
+        if escolhido == TRANSLATION_PROVIDER_LIBRE:
+            app._consented_libre_url = notice.endpoint
     if escolhido != lembrado:
         app.translation_provider = escolhido
         try:
@@ -359,6 +513,7 @@ def _begin_translation_run(app):
     passo aqui — o `cancel_flag`, por exemplo — daria uma execucao que ja comeca
     querendo parar.
     """
+    app._translation_metrics = TranslationMetrics()
     app.log_text.configure(state="normal")
     app.log_text.delete("1.0", tk.END)
     app.log_text.configure(state="disabled")
@@ -456,9 +611,29 @@ def retry_failed_translation(app):
     threading.Thread(
         target=run_translation,
         args=(app, presentes[0], idioma, False),
-        kwargs={"only_files": presentes, "source_language": origem, "provider": provider},
+        kwargs={"only_files": presentes, "source_language": origem, "provider": provider,
+                "on_event": app._translation_metrics.record,
+                **({"approved_libre_url": app._consented_libre_url} if provider == TRANSLATION_PROVIDER_LIBRE else {})},
         daemon=True,
     ).start()
+
+
+def export_translation_metrics(app):
+    metrics = getattr(app, "_translation_metrics", None)
+    if metrics is None:
+        messagebox.showinfo("Métricas locais", "Nenhuma execução nesta janela para exportar.", parent=app.root)
+        return
+    path = filedialog.asksaveasfilename(title="Exportar métricas locais", parent=app.root,
+                                        defaultextension=".json", filetypes=[("JSON", "*.json")])
+    if not path:
+        return
+    snapshot = metrics.snapshot(in_progress=app.is_processing)
+    try:
+        write_metrics_report(path, snapshot)
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("Métricas locais", f"Não foi possível criar o relatório:\n{exc}", parent=app.root)
+        return
+    messagebox.showinfo("Métricas locais", "Relatório criado. As contagens cobrem apenas eventos disponíveis.", parent=app.root)
 
 
 def pause_translation(app):
@@ -505,6 +680,13 @@ def close_main_window(app):
     pergunta — e o worker precisa de tempo para fechar o arquivo que esta
     escrevendo.
     """
+    if getattr(app, "_data_verification_active", False):
+        messagebox.showinfo(
+            "Verificar meus dados",
+            "Aguarde a verificação terminar e limpar as cópias temporárias antes de fechar.",
+            parent=app.root,
+        )
+        return False
     if app.is_processing:
         if not messagebox.askyesno(
             "Fechar",
@@ -631,9 +813,9 @@ def revert_last_run(app):
 def open_last_run_folder(app):
     """Abre no Explorer a pasta do PGN gerado (ou do de origem, se nada saiu).
 
-    O PGN traduzido nasce ao lado do original (`translated_output_path`), entao
-    as duas pastas sao quase sempre a mesma; a do gerado vem primeiro porque e
-    ele que o usuario vai abrir no ChessBase.
+    O PGN traduzido nasce no seu pacote dentro de "Minhas Traducoes"; a pasta
+    dele vem primeiro porque e o arquivo que o usuario vai abrir no ChessBase.
+    Se nada foi gerado, ainda e util abrir a pasta do original.
     """
     ultima = getattr(app, "last_run", None)
     if not ultima or not ultima.get("files"):
@@ -691,6 +873,94 @@ def backup_database(app):
     # banco logico). Recusar aqui seria negar a copia justamente a quem quer
     # guardar o estado de uma execucao longa.
     backup_database_file(app)
+
+
+def _verify_data(path):
+    from .data_verification import verify_data
+    return verify_data(path)
+
+
+def _format_data_verification(result):
+    labels = {"ok": "íntegro", "missing": "não encontrado",
+              "invalid": "inválido ou incompatível", "inaccessible": "não acessível"}
+    def status(key):
+        return labels.get(result[key], "resultado desconhecido")
+
+    backups = result["backups"]
+    lines = [
+        f"Banco de traduções: {status('database')}",
+        f"Glossário: {status('glossary')}",
+        f"Configurações: {status('settings')}",
+        f"Backups de traduções e glossário: {backups['valid']} íntegros, "
+        f"{backups['invalid']} inválidos ou incompatíveis, {backups['inaccessible']} inacessíveis"
+        + (" (listagem incompleta)" if result.get("backup_directory") == "inaccessible" else ""),
+        f"Arquivos PGN encontrados: {result['translations']}"
+        + (" (listagem incompleta)" if result.get("translations_directory") == "inaccessible" else ""),
+        "",
+        "A verificação de integridade não garante restauração completa ou compatibilidade.",
+    ]
+    for key, label in (("backup_directory", "Pasta de backups"),
+                       ("translations_directory", "Pasta de traduções")):
+        if result.get(key) == "missing":
+            lines.append(f"{label}: não encontrada.")
+        elif result.get(key) == "inaccessible":
+            lines.append(f"{label}: não foi possível concluir a listagem.")
+    by_type = backups.get("by_type")
+    if by_type:
+        for key, label in (("translations", "Backups de traduções"), ("glossary", "Backups de glossário")):
+            counts = by_type[key]
+            lines.append(f"{label}: {counts['valid']} íntegros, {counts['invalid']} inválidos, {counts['inaccessible']} inacessíveis.")
+    packages = result.get("packages")
+    if packages is not None:
+        lines.append(f"Pacotes: {packages['ready']} com manifesto, {packages['legacy']} antigos, "
+                     f"{packages['incomplete']} incompletos ou inacessíveis e "
+                     f"{packages['invalid']} com manifesto inválido ou inacessível.")
+        lines.append("A listagem confere metadados e arquivos presentes; não verifica hashes dos PGNs.")
+    if backups.get("candidates"):
+        lines.extend(["", "Candidatos para restauração (confira em cópia separada):",
+                      *backups["candidates"]])
+        if backups.get("candidates_omitted"):
+            lines.append(f"Mais {backups['candidates_omitted']} candidato(s) não exibidos.")
+    if result["warnings"]:
+        lines.extend(["", *result["warnings"]])
+    return "\n".join(lines)
+
+
+def verify_user_data(app):
+    """Confere os dados fora do Tk e entrega somente um resumo à interface."""
+    if getattr(app, "_data_verification_active", False):
+        messagebox.showinfo("Verificar meus dados", "A verificação já está em andamento.")
+        return
+    app._data_verification_active = True
+    app.verify_data_button.configure(text="Verificando...", state="disabled")
+    results = queue.SimpleQueue()
+    data_dir = app_paths.data_dir()
+
+    def work():
+        try:
+            results.put((True, _verify_data(data_dir)))
+        except Exception:
+            # Exceções podem conter caminhos ou conteúdo privado do acervo.
+            results.put((False, None))
+
+    def poll():
+        try:
+            ok, result = results.get_nowait()
+        except queue.Empty:
+            app.root.after(50, poll)
+            return
+        app._data_verification_active = False
+        app.verify_data_button.configure(text="Verificar meus dados", state="normal")
+        if ok:
+            messagebox.showinfo("Verificar meus dados", _format_data_verification(result))
+        else:
+            messagebox.showerror("Verificar meus dados", "Não foi possível concluir a verificação.")
+
+    app.root.after(50, poll)
+    try:
+        threading.Thread(target=work, daemon=True).start()
+    except RuntimeError:
+        results.put((False, None))
 
 
 def restore_database(app):

@@ -27,6 +27,7 @@ de dados quando ainda nao ha nenhum la.
 """
 
 import os
+import json
 import re
 import shutil
 
@@ -72,6 +73,17 @@ from PyInstaller.utils.hooks import collect_all
 # O customtkinter carrega temas (`.json`) e assets em tempo de execucao, entao
 # nao basta trazer o modulo: sem os dados a janela abre sem estilo, ou nem abre.
 datas, binaries, hiddenimports = collect_all("customtkinter")
+
+# Política é fixada no build, não lida da variável de ambiente em execução.
+_disable_google = os.environ.get("PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE", "0")
+if _disable_google not in ("0", "1"):
+    raise ValueError("PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE deve ser 0 ou 1")
+os.makedirs("build", exist_ok=True)
+_policy_file = os.path.join("build", "_build_policy.json")
+with open(_policy_file, "w", encoding="utf-8") as policy_file:
+    json.dump({"version": 1, "experimental_google": _disable_google == "0"}, policy_file)
+datas.append((_policy_file, "tradutor_pgn"))
+print("Google experimental " + ("desabilitado" if _disable_google == "1" else "habilitado") + " neste build")
 
 # O dicionario do "Normalizar PGN" (~29 MB), embutido para o botao funcionar sem
 # preparo nenhum na maquina de destino.

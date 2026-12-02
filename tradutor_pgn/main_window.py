@@ -12,6 +12,7 @@ from .app_config import (
 # O vermelho das acoes destrutivas vive na paleta central: o editor de traducoes
 # tem uma acao dessas tambem ("Descartar nao revisadas"), e as duas sao a mesma cor.
 from .editor_common import DESTRUCTIVE_COLOR, DESTRUCTIVE_HOVER_COLOR
+from .command_palette import open_command_palette
 
 
 def grid_button_row(parent, button_specs, columns=3):
@@ -25,10 +26,19 @@ def grid_button_row(parent, button_specs, columns=3):
         parent.columnconfigure(column, weight=1)
 
 
-def create_section(parent, title):
+def create_section(parent, title, action=None):
     section = ctk.CTkFrame(parent, corner_radius=8)
-    title_label = ctk.CTkLabel(section, text=title, font=ctk.CTkFont(weight="bold"))
-    title_label.pack(anchor="w", padx=12, pady=(10, 2))
+    if action is None:
+        title_label = ctk.CTkLabel(section, text=title, font=ctk.CTkFont(weight="bold"))
+        title_label.pack(anchor="w", padx=12, pady=(10, 2))
+    else:
+        header = ctk.CTkFrame(section, fg_color="transparent")
+        header.pack(fill=tk.X, padx=12, pady=(6, 2))
+        section.header_action = ctk.CTkButton(
+            header, text="Verificar meus dados", command=action, width=170, height=26
+        )
+        section.header_action.pack(side=tk.RIGHT)
+        ctk.CTkLabel(header, text=title, font=ctk.CTkFont(weight="bold")).pack(side=tk.LEFT)
 
     content = ctk.CTkFrame(section, fg_color="transparent")
     content.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 12))
@@ -101,6 +111,14 @@ def setup_main_ui(app):
         side=tk.LEFT, padx=(0, 6)
     )
     ctk.CTkButton(btn_frame, text="Pasta", width=82, command=app.select_directory).pack(
+        side=tk.LEFT, padx=(0, 6)
+    )
+    ctk.CTkButton(
+        btn_frame,
+        text="Abrir Traduzidos",
+        width=125,
+        command=app.open_translations_folder,
+    ).pack(
         side=tk.LEFT
     )
 
@@ -108,7 +126,19 @@ def setup_main_ui(app):
         input_frame,
         text="Processar subdiretórios",
         variable=app.process_subdirs,
-    ).grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=(6, 0))
+    ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(6, 0))
+
+    quick_actions = ctk.CTkFrame(input_frame, fg_color="transparent")
+    quick_actions.grid(row=1, column=2, sticky=tk.E, pady=(6, 0))
+    app.command_palette_button = ctk.CTkButton(
+        quick_actions, text="Comandos (Ctrl+K)", width=155,
+        command=lambda: open_command_palette(app),
+    )
+    app.command_palette_button.pack(side=tk.LEFT, padx=(0, 8))
+    ctk.CTkButton(quick_actions, text="Biblioteca", width=125,
+                  command=app.open_translation_library).pack(side=tk.LEFT)
+    app.root.bind("<Control-k>", lambda event: open_command_palette(app, event))
+    app.root.bind("<Control-K>", lambda event: open_command_palette(app, event))
 
     input_frame.columnconfigure(1, weight=1)
 
@@ -248,8 +278,9 @@ def setup_main_ui(app):
     app.progress_label = ctk.CTkLabel(btns_line, text="", anchor="e")
     app.progress_label.pack(side=tk.RIGHT, padx=(8, 0))
 
-    tools_section, tools_frame = create_section(main_frame, "Ferramentas")
+    tools_section, tools_frame = create_section(main_frame, "Ferramentas", app.verify_user_data)
     tools_section.pack(fill=tk.X, pady=(0, 8))
+    app.verify_data_button = tools_section.header_action
 
     grid_button_row(
         tools_frame,

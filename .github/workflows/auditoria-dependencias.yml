@@ -1,0 +1,33 @@
+name: auditoria de dependências
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '20 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+      - name: Exportar versões do lock
+        shell: pwsh
+        run: |
+          $auditFile = Join-Path $env:RUNNER_TEMP 'pgn-audit-requirements.txt'
+          uv export --locked --all-extras --all-groups --no-hashes --no-header --no-emit-project --output-file $auditFile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Consultar avisos conhecidos
+        shell: pwsh
+        run: |
+          $auditFile = Join-Path $env:RUNNER_TEMP 'pgn-audit-requirements.txt'
+          uvx --from pip-audit==2.10.1 pip-audit --no-deps --disable-pip -r $auditFile
+          exit $LASTEXITCODE

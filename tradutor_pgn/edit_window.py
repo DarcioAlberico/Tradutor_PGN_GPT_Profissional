@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import os
 import sqlite3
 import threading
@@ -7,12 +8,17 @@ from contextlib import closing
 from datetime import datetime
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
 
 from .app_config import LANGUAGE_NAMES, LANGUAGES, UNKNOWN_SOURCE_LABEL, language_label
+from .background_task import run_with_progress
+from .review_session import ReviewSession
+from .review_session_identity import session_identity_hashes
+from .occurrence_context import summarize_occurrence_contexts, format_occurrence_context_summary
 from .board_widget import BoardCanvas
+from .pgn_positions import describe_fen
 from .database import (
     ORDER_BY_ID,
     ORDER_BY_OCCURRENCE,
@@ -26,6 +32,7 @@ from .database import (
     count_review_rows,
     fetch_comment_occurrences,
     fetch_occurrence_fen,
+    find_frequent_pending_warning,
     find_similar_translations,
     open_database_readonly,
     fetch_exact_translation_match_candidates,
@@ -278,7 +285,9 @@ KEYBOARD_SHORTCUTS = (
             ("Ctrl+PageUp", "<Control-Prior>", "Página anterior da lista"),
             ("Ctrl+PageDown", "<Control-Next>", "Próxima página da lista"),
             ("Alt+Backspace", "<Alt-BackSpace>", "Voltar ao ponto anterior"),
+            ("F8", "<F8>", "Descrição textual da posição de xadrez"),
             ("F7", "<F7>", "Próximo aviso de qualidade (pula as verificadas, salvo no filtro Verificadas)"),
+            ("Shift+F7", "<Shift-F7>", "Outro aviso QA pendente mais frequente"),
         ),
     ),
     (
@@ -324,6 +333,7 @@ KEYBOARD_SHORTCUTS = (
         "Janelas",
         (
             ("Ctrl+H", "<Control-h>", "Histórico da tradução aberta"),
+            ("Ctrl+K", "<Control-k>", "Abrir a paleta de comandos"),
             ("F1", "<F1>", "Esta lista de atalhos"),
         ),
     ),
@@ -647,19 +657,24 @@ class TranslationEditor:
     e o que tornou este passo viavel.
     """
 
-    def __init__(self, app, source_file=None, status_filter=None, target_language=None):
+    def __init__(self, app, source_file=None, status_filter=None, target_language=None, source_language=None):
         """`source_file`/`status_filter`/`target_language` abrem a janela ja
         filtrada — o "Revisar as pendentes desta execucao" da janela principal
         (ROADMAP 28.10). Sem eles, a janela abre como da ultima vez, que e o que
         sempre fez."""
         self.app = app
         self.initial_target_language = target_language
+        self.initial_source_language = source_language
         self.initial_status_filter = status_filter
         self.build_state()
         self.build_list_pane()
         self.build_editor_pane()
         self.build_suggestion_pane()
         self.build_status_bar()
+        self.suggestions_collapsed = self.editor_settings.get("suggestions_collapsed") is True
+        if self.suggestions_collapsed:
+            self.bottom_pane.forget(self.sugg_frame)
+        self.update_suggestion_toggle()
         self.connect_events()
         # Depois de `build_list_pane`, que cria os seletores de origem e destino:
         # o recorte do glossario depende dos dois (garantia S11).
@@ -838,6 +853,7 @@ class TranslationEditor:
         if not isinstance(saved_font_size, int):
             saved_font_size = 12
         self.state = EditorState(font_size=max(9, min(24, saved_font_size)))
+        self.review_session = ReviewSession()
         self.current = {
             "id": None,
             "orig": "",
@@ -1148,6 +1164,9 @@ class TranslationEditor:
             command=lambda _value: self.change_language_filter(),
         )
         saved_source = self.editor_settings.get("source_filter", SOURCE_FILTER_ALL)
+        if self.initial_source_language is not None:
+            saved_source = (LANGUAGE_NAMES.get(self.initial_source_language, SOURCE_FILTER_ALL)
+                            if self.initial_source_language else UNKNOWN_SOURCE_LABEL)
         if saved_source not in source_filter_labels():
             saved_source = SOURCE_FILTER_ALL
         self.source_menu.set(saved_source)
@@ -1663,18 +1682,109 @@ class TranslationEditor:
         self.board_toggle.grid(row=0, column=0, sticky="w", padx=(10, 4), pady=(0, 2))
         self.board_label = ctk.CTkLabel(self.board_row, text="Posição", anchor="w")
         self.board_label.grid(row=0, column=1, sticky="w", pady=(0, 2))
+        self.board_description_button = ctk.CTkButton(
+            self.board_row, text="Descrição (F8)", width=120, command=self.show_board_description
+        )
+        self.board_description_button.grid(row=0, column=2, padx=(4, 10), pady=(0, 2))
         self.board_canvas = BoardCanvas(self.board_row, mode=ctk.get_appearance_mode())
         # Margens curtas de proposito: na altura MINIMA da janela, com o quadro
         # aberto, o painel tem 387 px e o quadro terminava em 388 — um pixel
         # cortado (medido depois de a segunda fileira do rodape ganhar o
         # separador). Seis pixels a menos aqui e ele cabe inteiro.
-        self.board_canvas.grid(row=1, column=0, columnspan=2, padx=10, pady=(0, 6))
+        self.board_canvas.grid(row=1, column=0, columnspan=3, padx=10, pady=(0, 6))
         self.board_fen = None
+        self.board_fit_pending = False
+        self.sugg_frame.bind("<Configure>", self.schedule_board_fit, add="+")
         self.update_board_row()
+
+    # Altura minima que a lista de sugestoes conserva quando o quadro aperta o
+    # painel: uma sugestao e meia, como no lugar de sempre.
+    BOARD_FIT_LIST_MIN = 40
+
+    def schedule_board_fit(self, _event=None):
+        if self.board_fit_pending:
+            return
+        self.board_fit_pending = True
+        try:
+            self.win.after_idle(self.fit_board)
+        except tk.TclError:
+            self.board_fit_pending = False
+
+    def fit_board(self):
+        """RG-034: o quadro aberto encolhe para caber no painel.
+
+        Medido no tamanho minimo: painel de 357 px, cabecalho e botoes 152,
+        quadro aberto 230 e semelhantes 32 — o fim do quadro passava do
+        painel. Em vez de esconder uma das secoes, o lado do quadro e a
+        altura que sobra depois das outras linhas (com a lista de sugestoes
+        reduzida a `BOARD_FIT_LIST_MIN`), entre `MIN_SQUARE` e `SQUARE` px
+        por casa. Com espaco, volta ao tamanho cheio.
+        """
+        self.board_fit_pending = False
+        try:
+            if not self.sugg_frame.winfo_exists():
+                return
+            if self.board_collapsed or not self.board_fen:
+                return
+            altura = self.sugg_frame.winfo_height()
+            if altura <= 1:
+                return
+            self.sugg_frame.update_idletasks()
+            canvas_req = self.board_canvas.winfo_reqheight()
+            borda = canvas_req - int(self.board_canvas.cget("height"))
+            # O `CTkScrollableFrame` e gradeado pela moldura externa dele: a
+            # altura pedida que conta e a do widget que ocupa a linha 1.
+            lista = self.sugg_frame.grid_slaves(row=1, column=0)
+            lista_req = lista[0].winfo_reqheight() if lista else 0
+            outras = (
+                self.sugg_frame.winfo_reqheight()
+                - canvas_req
+                - lista_req
+                + self.BOARD_FIT_LIST_MIN
+            )
+            livre = altura - outras - borda
+            if self.board_canvas.set_square(livre // 8):
+                self.sugg_frame.update_idletasks()
+        except tk.TclError:
+            return
 
     def toggle_board(self):
         self.board_collapsed = not self.board_collapsed
         self.update_board_row()
+
+    def show_board_description(self, _event=None):
+        if not self.board_fen:
+            self.show_message("Não há posição disponível para esta linha.")
+            return "break"
+        previous = getattr(self, "board_description_window", None)
+        if previous is not None and previous.winfo_exists():
+            previous.destroy()
+        dialog = ctk.CTkToplevel(self.win)
+        self.board_description_window = dialog
+        dialog.title("Descrição textual da posição")
+        dialog.geometry("640x480")
+        dialog.transient(self.win)
+        dialog.grid_columnconfigure(0, weight=1)
+        dialog.grid_rowconfigure(1, weight=1)
+        ctk.CTkLabel(dialog, text="Posição ao abrir esta janela", anchor="w").grid(row=0, column=0, sticky="ew", padx=12, pady=8)
+        text = tk.Text(dialog, wrap=tk.WORD, takefocus=True)
+        self.board_description_text = text
+        text.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 8))
+        text.insert("1.0", describe_fen(self.board_fen))
+        text.configure(state="disabled")
+        controls = ctk.CTkFrame(dialog, fg_color="transparent")
+        controls.grid(row=2, column=0, sticky="e", padx=12, pady=(0, 12))
+        ctk.CTkButton(controls, text="Copiar descrição", command=self.copy_board_description).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(controls, text="Fechar", command=dialog.destroy).pack(side="left")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        bring_window_to_front(dialog, self.win, maximize=False)
+        text.focus_set()
+        return "break"
+
+    def copy_board_description(self):
+        dialog = self.board_description_window
+        dialog.clipboard_clear()
+        dialog.clipboard_append(self.board_description_text.get("1.0", "end-1c"))
 
     def show_board(self, fen):
         """A FEN da linha aberta, ou `None`: decide se a linha do quadro existe."""
@@ -1695,6 +1805,7 @@ class TranslationEditor:
         else:
             self.board_toggle.configure(text="▾")
             self.board_canvas.grid()
+            self.fit_board()
 
 
     def build_status_bar(self):
@@ -1729,7 +1840,6 @@ class TranslationEditor:
         self.btn_shortcuts = ctk.CTkButton(self.status_info, text="?", width=32)
         attach_tooltip(self.btn_shortcuts, "Atalhos de teclado (F1)")
         self.btn_shortcuts.pack(side=tk.RIGHT)
-
         self.dirty_label = ctk.CTkLabel(self.status_info, text="Salvo", text_color=OK_TEXT_COLOR)
         self.dirty_label.pack(side=tk.LEFT, padx=(0, 12))
 
@@ -1753,6 +1863,17 @@ class TranslationEditor:
         )
         self.selection_label.pack(side=tk.RIGHT, padx=(12, 0))
 
+        self.command_palette_button = ctk.CTkButton(
+            self.status_info, text="Comandos (Ctrl+K)", width=145,
+            command=self.open_command_palette,
+        )
+        self.command_palette_button.pack(side=tk.RIGHT, padx=(0, 6))
+
+        self.btn_toggle_suggestions = ctk.CTkButton(
+            self.status_info, text="Sugestões", width=120, command=self.toggle_suggestions
+        )
+        self.btn_toggle_suggestions.pack(side=tk.RIGHT, padx=(0, 6))
+
         self.msg_label = ctk.CTkLabel(self.status_info, text="", text_color=OK_TEXT_COLOR)
         self.msg_label.pack(side=tk.LEFT)
 
@@ -1763,6 +1884,15 @@ class TranslationEditor:
         self.primary_actions.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 4))
         self.secondary_actions = ctk.CTkFrame(self.status_frame, fg_color="transparent")
         self.secondary_actions.grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 8))
+
+        self.save_and_advance_var = tk.BooleanVar(
+            master=self.win, value=self.editor_settings.get("save_and_advance") is True
+        )
+        self.save_and_advance_checkbox = ctk.CTkCheckBox(
+            self.status_frame, text="Avançar ao salvar", variable=self.save_and_advance_var,
+            command=self.save_editor_settings,
+        )
+        self.save_and_advance_checkbox.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
 
         self.btn_save_verify = ctk.CTkButton(
             self.primary_actions,
@@ -1845,7 +1975,7 @@ class TranslationEditor:
         self.btn_restore.configure(command=self.restore_saved_translation)
         self.btn_undo.configure(command=self.undo_translation)
         self.btn_redo.configure(command=self.redo_translation)
-        self.btn_save_plain.configure(command=lambda: self.save_changes(False))
+        self.btn_save_plain.configure(command=self.save_with_optional_advance)
         self.btn_save_verify.configure(command=lambda: self.save_changes(False, mark_verified=True))
         self.btn_font_down.configure(command=lambda: self.adjust_font(-1))
         self.btn_font_up.configure(command=lambda: self.adjust_font(1))
@@ -1922,6 +2052,8 @@ class TranslationEditor:
         # `Ctrl+F` no TEXTO e `Ctrl+L` na LISTA (ROADMAP 19, item 2).
         self.win.bind("<Control-f>", self.focus_editor_find)
         self.win.bind("<Control-F>", self.focus_editor_find)
+        self.win.bind("<Control-k>", self.open_command_palette)
+        self.win.bind("<Control-K>", self.open_command_palette)
         self.win.bind("<Control-l>", self.focus_search)
         self.win.bind("<Control-L>", self.focus_search)
         # Voltar de onde a busca tirou o revisor (ROADMAP 19, item 3).
@@ -1972,6 +2104,7 @@ class TranslationEditor:
         self.win.bind("<Alt-Right>", self.next_shortcut)
         self.win.bind("<F3>", self.find_next_in_translation)
         self.win.bind("<F7>", self.next_quality_warning_shortcut)
+        self.win.bind("<Shift-F7>", lambda _event: (self.go_to_frequent_warning(), "break")[1])
         # `Alt+1..9` e `Ctrl+M` (ROADMAP 28.9, itens 1 e 3). O `Text` do Tk
         # liga `<Alt-KeyPress>` e `<Control-KeyPress>` a nada, entao os dois
         # chegam a janela sem inserir caractere — conferido em `text.tcl`.
@@ -1985,6 +2118,7 @@ class TranslationEditor:
         # F1 e o "?" do rodape: os dois unicos caminhos de descoberta dos treze
         # atalhos (garantia F18, ROADMAP 22.8).
         self.win.bind("<F1>", self.open_shortcuts_window)
+        self.win.bind("<F8>", self.show_board_description)
         self.btn_shortcuts.configure(command=self.open_shortcuts_window)
         self.win.bind(
             "<Destroy>",
@@ -2055,11 +2189,13 @@ class TranslationEditor:
                 # O quadro do tabuleiro fechado ou aberto (ROADMAP 28.8).
                 "board_collapsed": self.board_collapsed,
                 "similar_collapsed": self.similar_collapsed,
+                "suggestions_collapsed": self.suggestions_collapsed,
+                "save_and_advance": bool(self.save_and_advance_var.get()),
             },
             window=self.win,
             sashes=(
                 ("main_sash_y", self.main_pane, 0),
-                ("bottom_sash_x", self.bottom_pane, 0),
+                *((("bottom_sash_x", self.bottom_pane, 0),) if not self.suggestions_collapsed else ()),
                 # O divisor dos textos grava sob a chave da orientacao ATIVA, e no
                 # eixo dela: as duas posicoes convivem no arquivo, e trocar de
                 # orientacao devolve a proporcao que o usuario escolheu para
@@ -2072,6 +2208,24 @@ class TranslationEditor:
                 ),
             ),
         )
+
+    def update_suggestion_toggle(self):
+        self.btn_toggle_suggestions.configure(
+            text="Mostrar sugestões" if self.suggestions_collapsed else "Ocultar sugestões"
+        )
+
+    def toggle_suggestions(self):
+        if self.suggestions_collapsed:
+            self.bottom_pane.add(self.sugg_frame, minsize=SUGGESTION_PANE_MIN)
+            self.suggestions_collapsed = False
+            self.win.update_idletasks()
+            restore_sash(self.bottom_pane, self.editor_settings.get("bottom_sash_x"), EDITOR_PANE_MIN)
+        else:
+            self.save_editor_settings()
+            self.bottom_pane.forget(self.sugg_frame)
+            self.suggestions_collapsed = True
+        self.update_suggestion_toggle()
+        self.save_editor_settings()
 
     def restore_pane_positions(self):
         """Recoloca os divisores nas posicoes gravadas.
@@ -2360,6 +2514,44 @@ class TranslationEditor:
             row=2, column=0, columnspan=2, sticky="e", padx=12, pady=(0, 12)
         )
         return janela
+
+    def show_occurrence_contexts(self):
+        """Compara as posições registradas sem alterar tradução ou memória."""
+        if getattr(self, "context_diagnostic_pending", False) or not self.current.get("id"):
+            return
+        identity = tuple(self.current.get(key) for key in ("id", "orig", "source_language", "target_language"))
+        db_path = self.app.output_db
+        self.context_diagnostic_pending = True
+
+        def work(task):
+            task.raise_if_canceled()
+            with closing(open_database_readonly(db_path)) as conn:
+                conn.set_progress_handler(lambda: 1 if task.cancelado() else 0, 1000)
+                try:
+                    return summarize_occurrence_contexts(conn.cursor(), identity[0],
+                                                         check_canceled=task.raise_if_canceled)
+                except sqlite3.OperationalError:
+                    task.raise_if_canceled()
+                    raise
+
+        def done(result):
+            self.context_diagnostic_pending = False
+            now = tuple(self.current.get(key) for key in ("id", "orig", "source_language", "target_language"))
+            if now != identity:
+                self.show_message("A linha mudou durante a consulta; tente novamente")
+                return
+            messagebox.showinfo("Contextos registrados", format_occurrence_context_summary(result), parent=self.win)
+
+        def failed(exc):
+            self.context_diagnostic_pending = False
+            self.show_message(f"Não foi possível consultar contextos: {exc}")
+
+        def canceled(_value):
+            self.context_diagnostic_pending = False
+            self.show_message("Consulta de contextos cancelada")
+
+        run_with_progress(self.win, "Consultar contextos", work, on_success=done, on_error=failed,
+                          on_cancel=canceled, message="Comparando posições registradas...")
 
     def current_pair(self):
         """O par de idiomas da linha carregada, como `Inglês -> pt`.
@@ -3100,7 +3292,7 @@ class TranslationEditor:
         self.glossary = self.load_scoped_interactive_glossary()
         self.automatic_glossary = self.load_scoped_automatic_glossary()
 
-    def restore_view(self, retrato):
+    def restore_view(self, retrato, *, bookmark_file=None):
         """Repoe os filtros do retrato e seleciona a linha dele.
 
         Devolve `True` se a linha foi encontrada. Os seletores sao repostos ANTES
@@ -3132,10 +3324,133 @@ class TranslationEditor:
             self.state.selected_ids.clear()
 
         self.refresh_file_filter()
+        if bookmark_file is not None:
+            if bookmark_file:
+                labels = [label for label, path in self.file_options.items() if path == bookmark_file]
+                if not labels:
+                    return False
+                retrato = dict(retrato, file=labels[0])
+            else:
+                retrato = dict(retrato, file=FILE_FILTER_ALL)
         if retrato["file"] in self.file_menu.cget("values"):
             self.file_menu.set(retrato["file"])
         self.state.page_index = retrato["page"]
         return self.jump_to_id(retrato["id"])
+
+    def save_review_bookmark(self):
+        if not self.current.get("id"):
+            self.show_message("Selecione uma tradução")
+            return False
+        self.save_changes()
+        if not self.current.get("id"):
+            self.show_message("A linha saiu do filtro; selecione uma tradução")
+            return False
+        view = self.current_view()
+        identity = "\0".join((self.current.get("orig") or "", self.current.get("source_language") or "",
+                               self.current.get("target_language") or ""))
+        session = self.review_session.snapshot()
+        try:
+            with closing(open_database_readonly(self.app.output_db)) as conn:
+                conn.execute("BEGIN")
+                hashes = session_identity_hashes(conn.cursor(), session["verified_ids"])
+        except (sqlite3.Error, ValueError):
+            self.show_message("Não foi possível conferir os itens contados; ponto anterior preservado")
+            return False
+        bookmark = {"view": view, "file": self.selected_source_file() or "",
+                    "db": os.path.normcase(os.path.abspath(str(self.app.output_db))),
+                    "identity": hashlib.sha256(identity.encode("utf-8")).hexdigest(),
+                    "session": session,
+                    "session_identities": {"version": 1, "hashes": hashes}}
+        try:
+            update_settings(lambda data: data.__setitem__("review_bookmark", bookmark))
+        except (OSError, ValueError):
+            self.show_message("Não foi possível guardar o ponto de revisão")
+            return False
+        self.show_message("Ponto de revisão guardado")
+        return True
+
+    def clear_review_bookmark(self):
+        try:
+            update_settings(lambda data: data.pop("review_bookmark", None))
+        except (OSError, ValueError):
+            self.show_message("Não foi possível apagar o ponto de revisão")
+            return False
+        self.show_message("Ponto de revisão apagado")
+        return True
+
+    def restore_review_bookmark(self):
+        bookmark = load_settings().get("review_bookmark")
+        if not isinstance(bookmark, dict) or not isinstance(bookmark.get("view"), dict):
+            self.show_message("Não há ponto de revisão guardado")
+            return False
+        view = bookmark["view"]
+        valid = (bookmark.get("db") == os.path.normcase(os.path.abspath(str(self.app.output_db))) and
+                 isinstance(bookmark.get("file"), str) and isinstance(bookmark.get("identity"), str) and
+                 type(view.get("id")) is int and view["id"] > 0 and
+                 type(view.get("page")) is int and view["page"] >= 0 and
+                 isinstance(view.get("search"), str) and isinstance(view.get("file"), str) and
+                 view.get("mode") in self.search_mode_segment.cget("values") and
+                 view.get("status") in self.status_segment.cget("values") and
+                 view.get("source") in self.source_menu.cget("values") and
+                 isinstance(view.get("target"), str) and view["target"] in LANGUAGE_NAMES)
+        if not valid:
+            self.show_message("Ponto de revisão incompatível com este banco")
+            return False
+        restored_session = None
+        if "session" in bookmark:
+            try:
+                restored_session = ReviewSession.from_snapshot(bookmark["session"])
+            except ValueError:
+                self.show_message("A sessão guardada é inválida; ponto não retomado")
+                return False
+        anchors = bookmark.get("session_identities")
+        if restored_session is not None and "session_identities" in bookmark:
+            hashes = anchors.get("hashes") if isinstance(anchors, dict) else None
+            if (not isinstance(anchors, dict) or type(anchors.get("version")) is not int or
+                    anchors["version"] != 1 or not isinstance(hashes, list) or
+                    len(hashes) != restored_session.count or
+                    any(not isinstance(item, str) or len(item) != 64 or
+                        any(char not in "0123456789abcdef" for char in item) for item in hashes)):
+                self.show_message("Identidades da sessão inválidas; ponto não retomado")
+                return False
+        try:
+            with closing(open_database_readonly(self.app.output_db)) as conn:
+                conn.execute("BEGIN")
+                row = fetch_translation_by_id(conn.cursor(), view["id"])
+                if restored_session is not None and "session_identities" in bookmark:
+                    actual = session_identity_hashes(conn.cursor(), restored_session.snapshot()["verified_ids"])
+                    if actual != hashes:
+                        self.show_message("Itens contados mudaram no banco; ponto não retomado")
+                        return False
+        except (sqlite3.Error, ValueError):
+            self.show_message("Não foi possível conferir os itens contados; ponto não retomado")
+            return False
+        identity = "\0".join(((row[0] or ""), (row[5] or ""), (row[6] or ""))) if row else ""
+        if not row or hashlib.sha256(identity.encode("utf-8")).hexdigest() != bookmark["identity"]:
+            self.show_message("A tradução guardada não está mais disponível")
+            return False
+        if (restored_session is not None and restored_session.count and
+                "session_identities" not in bookmark and
+                not messagebox.askyesno("Ponto antigo",
+                    "Este ponto não registra a identidade dos itens já contados. "
+                    "Eles podem ter mudado ou sido reutilizados. Retomar mesmo assim?", parent=self.win)):
+            return False
+        if (restored_session is not None and self.review_session.goal is not None and
+                restored_session.snapshot() != self.review_session.snapshot() and
+                not messagebox.askyesno("Retomar sessão de revisão",
+                    "Substituir a meta e o progresso desta janela pelos do ponto guardado?",
+                    parent=self.win)):
+            return False
+        self.save_changes()
+        previous = self.current_view()
+        if not self.restore_view(view, bookmark_file=bookmark["file"]):
+            self.restore_view(previous)
+            self.show_message("O ponto guardado não está mais no filtro")
+            return False
+        if restored_session is not None:
+            self.review_session = restored_session
+        self.show_message("Ponto de revisão retomado")
+        return True
 
     def go_back(self):
         """Volta ao ultimo retrato empilhado (`Alt+Backspace`).
@@ -3825,6 +4140,9 @@ class TranslationEditor:
             updated_row = fetch_translation_by_id(cur, self.current["id"])
             conn.commit()
 
+        if mark_verified and updated_row is not None:
+            self.review_session.record_verification(self.current["id"])
+
         # A pergunta vem com a conexao JA fechada e a transacao comitada
         # (garantia C3): um dialogo modal aberto sobre uma transacao de escrita
         # seguraria o banco enquanto ninguem clica, e o "Salvar" do worker
@@ -4116,6 +4434,76 @@ class TranslationEditor:
                 offset = page_start + len(page_rows)
 
         return None
+
+    def go_to_frequent_warning(self):
+        """Busca outro aviso pendente pela frequência de ocorrências registradas."""
+        if getattr(self, "frequent_warning_pending", False):
+            return
+        self.save_changes()
+        current_id = self.current["id"]
+        filters = self.list_filters()
+        status = self.selected_status_filter()
+        language = self.lang
+        initial_text = self.trans_text.get("1.0", tk.END)
+        initial_note = self.reviewer_note_text.get()
+        db_path = self.app.output_db
+        self.frequent_warning_pending = True
+
+        def work(task):
+            task.raise_if_canceled()
+            with closing(open_database_readonly(db_path)) as conn:
+                conn.set_progress_handler(lambda: 1 if task.cancelado() else 0, 1000)
+                try:
+                    result = find_frequent_pending_warning(
+                        conn.cursor(), language, exclude_id=current_id, status_filter=status, **filters
+                    )
+                except sqlite3.OperationalError:
+                    task.raise_if_canceled()
+                    raise
+            task.raise_if_canceled()
+            return result
+
+        def canceled(_value):
+            self.frequent_warning_pending = False
+            self.show_message("Busca de avisos cancelada")
+
+        def failed(exc):
+            self.frequent_warning_pending = False
+            self.show_message(f"Não foi possível buscar avisos: {exc}")
+
+        def done(result):
+            self.frequent_warning_pending = False
+            if (self.current["id"] != current_id or self.lang != language or
+                    self.list_filters() != filters or self.selected_status_filter() != status or
+                    self.state.dirty or self.trans_text.get("1.0", tk.END) != initial_text or
+                    self.reviewer_note_text.get() != initial_note):
+                self.show_message("A revisão mudou durante a busca; tente novamente")
+                return
+            if result is None:
+                self.show_message("Nenhum outro aviso QA pendente nos filtros atuais")
+                return
+            target_id, frequency = result
+            try:
+                with closing(open_database_readonly(db_path)) as conn:
+                    eligible = conn.execute(
+                        "SELECT 1 FROM comments WHERE id = ? AND verified <> 1 AND quality_warning = 1",
+                        (target_id,),
+                    ).fetchone()
+            except sqlite3.Error as exc:
+                self.show_message(f"Não foi possível conferir o aviso: {exc}")
+                return
+            if not eligible:
+                self.show_message("O aviso mudou durante a busca; tente novamente")
+                return
+            self.remember_position()
+            if not self.jump_to_id(target_id):
+                self.show_message("O aviso não está mais nos filtros atuais")
+                return
+            detail = f"{frequency} ocorrência(s) registrada(s)" if frequency is not None else "frequência desconhecida"
+            self.show_message(f"Aviso QA pendente: {detail} na consulta")
+
+        run_with_progress(self.win, "Buscar aviso frequente", work, on_success=done,
+                          on_error=failed, on_cancel=canceled, message="Consultando avisos e ocorrências...")
 
     def go_to_next_quality_warning(self):
         # Capturados antes da gravacao, como em `navigate`: e aqui que pular uma
@@ -5319,6 +5707,40 @@ class TranslationEditor:
         self.search_entry.select_range(0, tk.END)
         return "break"
 
+    def open_command_palette(self, event=None):
+        from .command_palette import open_review_command_palette
+        return open_review_command_palette(self, event)
+
+    def set_review_session_goal(self):
+        goal = simpledialog.askinteger(
+            "Meta de revisão", "Itens a verificar individualmente nesta janela:",
+            parent=self.win, minvalue=1, maxvalue=10000,
+            initialvalue=self.review_session.goal or 20,
+        )
+        if goal is not None:
+            self.review_session.set_goal(goal)
+            self.show_message(self.review_session.summary())
+
+    def show_review_session(self):
+        messagebox.showinfo("Sessão de revisão", self.review_session.summary(), parent=self.win)
+
+    def copy_review_session(self):
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(self.review_session.summary())
+        except tk.TclError:
+            self.show_message("Não foi possível copiar o progresso da sessão")
+            return
+        self.show_message("Progresso da sessão copiado")
+
+    def reset_review_session(self):
+        if self.review_session.goal is None:
+            self.show_message("Nenhuma meta de revisão definida nesta janela")
+            return
+        if messagebox.askyesno("Reiniciar sessão", "Apagar a meta e a contagem desta janela?", parent=self.win):
+            self.review_session.reset()
+            self.show_message("Sessão de revisão reiniciada")
+
     def focus_editor_find(self, _event=None):
         """`Ctrl+F`: busca dentro da traducao aberta."""
         self.editor_find_entry.focus_set()
@@ -5330,8 +5752,29 @@ class TranslationEditor:
         return "break"
 
     def save_shortcut(self, _event=None):
-        self.save_changes(False)
+        self.save_with_optional_advance()
         return "break"
+
+    def save_with_optional_advance(self):
+        if not self.current["id"]:
+            return
+        if not self.save_and_advance_var.get():
+            self.save_changes(False)
+            return
+        current_id, index = self.current["id"], self.get_index()
+        self.save_changes(False)
+        next_index = self.index_after_save(current_id, index, 1)
+        if next_index is None:
+            return
+        if 0 <= next_index < len(self.state.rows):
+            self.select_index(next_index)
+        elif next_index >= len(self.state.rows) and self.state.page_index + 1 < self.page_count():
+            self.state.page_index += 1
+            self.reload_rows()
+            if self.state.rows:
+                self.select_index(0)
+        else:
+            self.show_message("Fim da lista")
 
     def verify_shortcut(self, _event=None):
         self.save_changes(False, mark_verified=True)
@@ -5401,7 +5844,7 @@ class TranslationEditor:
         self.win.destroy()
 
 
-def open_translation_editor(app, source_file=None, status_filter=None, target_language=None):
+def open_translation_editor(app, source_file=None, status_filter=None, target_language=None, source_language=None):
     """Abre a janela de edicao de traducoes.
 
     Continua sendo uma funcao porque e assim que o resto do programa chama, e
@@ -5414,4 +5857,5 @@ def open_translation_editor(app, source_file=None, status_filter=None, target_la
         source_file=source_file,
         status_filter=status_filter,
         target_language=target_language,
+        source_language=source_language,
     )

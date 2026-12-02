@@ -16,6 +16,9 @@ from .pgn_positions import PIECE_GLYPHS, fen_board_rows, side_to_move
 
 SQUARE = 24
 BOARD_SIDE = SQUARE * 8
+# O menor lado aceito quando o painel aperta (RG-034): 12 px por casa ainda
+# deixa os glifos legiveis; abaixo disso e melhor o usuario arrastar o divisor.
+MIN_SQUARE = 12
 
 # (claro, escuro) como as cores do `editor_common`: casas claras e escuras do
 # tabuleiro, e a cor das pecas — os glifos brancos e pretos do Unicode ja se
@@ -49,6 +52,19 @@ class BoardCanvas(tk.Canvas):
         self.mode = mode
         self.font = ("Segoe UI Symbol", int(square * 0.72))
         self.apply_theme(mode)
+
+    def set_square(self, square):
+        """Redimensiona o quadro para `square` px por casa (entre `MIN_SQUARE`
+        e `SQUARE`). Devolve True se o tamanho mudou."""
+        square = max(MIN_SQUARE, min(SQUARE, int(square)))
+        if square == self.square:
+            return False
+        self.square = square
+        lado = square * 8
+        self.font = ("Segoe UI Symbol", int(square * 0.72))
+        self.configure(width=lado, height=lado)
+        self.redraw()
+        return True
 
     def apply_theme(self, mode):
         self.mode = mode

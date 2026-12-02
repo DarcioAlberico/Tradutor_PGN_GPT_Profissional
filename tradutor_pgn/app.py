@@ -130,7 +130,12 @@ class PGNTranslatorApp:
         try:
             glossary_initialization = initialize_catalog_glossary()
             if glossary_initialization.warning:
-                report_glossary_error(glossary_initialization.warning)
+                warning = glossary_initialization.warning
+                if "divergente" in warning:
+                    warning = ("O arquivo Substituicoes.txt contém alterações externas que foram "
+                               "preservadas. Abra o Glossário, selecione Importar CSV e escolha "
+                               "Substituicoes.txt para revisar as entradas e concluir a sincronização.")
+                report_glossary_error(warning)
         except Exception as exc:
             report_glossary_error(f"Erro ao inicializar o catálogo do glossário: {exc}")
 
@@ -227,6 +232,12 @@ class PGNTranslatorApp:
     def select_directory(self):
         app_actions.select_directory(self)
 
+    def open_translations_folder(self):
+        return app_actions.open_translations_folder(self)
+
+    def open_translation_library(self):
+        return app_actions.open_translation_library(self)
+
     # ============================
     #     SISTEMA DE LOG
     # ============================
@@ -244,6 +255,9 @@ class PGNTranslatorApp:
 
     def retry_failed_translation(self):
         app_actions.retry_failed_translation(self)
+
+    def export_translation_metrics(self):
+        app_actions.export_translation_metrics(self)
 
     # ============================
     #   PAUSAR / CONTINUAR
@@ -289,6 +303,9 @@ class PGNTranslatorApp:
 
     def restore_database(self):
         app_actions.restore_database(self)
+
+    def verify_user_data(self):
+        app_actions.verify_user_data(self)
 
     def apply_automatic_rules(self):
         app_actions.apply_automatic_rules(self)

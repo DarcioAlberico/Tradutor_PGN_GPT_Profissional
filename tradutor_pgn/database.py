@@ -2087,6 +2087,34 @@ def count_review_rows(
     """, params).fetchone()[0]
 
 
+def find_frequent_pending_warning(
+    cursor: sqlite3.Cursor, target_language: str, *, exclude_id: int | None = None,
+    search_text: str | None = "", status_filter: str | None = None,
+    search_mode: str = SEARCH_MODE_SUBSTRING, source_language: str | None = None,
+    source_file: str | None = None,
+) -> tuple[int, int | None] | None:
+    """Encontra outro aviso pendente pela frequência registrada, respeitando os filtros."""
+    where_sql, params = _review_where(
+        target_language, search_text=search_text, status_filter=status_filter,
+        search_mode=search_mode, cursor=cursor, source_language=source_language,
+        source_file=source_file,
+    )
+    frequency_filter = " AND o.source_file = ?" if source_file else ""
+    frequency_params: list[object] = [source_file] if source_file else []
+    exclude_sql = " AND id <> ?" if exclude_id is not None else ""
+    exclude_params = [exclude_id] if exclude_id is not None else []
+    row = cursor.execute(f"""
+        SELECT id, (SELECT COUNT(*) FROM {OCCURRENCES_TABLE} o
+                    WHERE o.comment_id = comments.id{frequency_filter}) AS frequency
+        FROM comments
+        WHERE {where_sql} AND verified <> 1 AND quality_warning = 1{exclude_sql}
+        ORDER BY frequency DESC, id ASC LIMIT 1
+    """, frequency_params + params + exclude_params).fetchone()
+    if row is None:
+        return None
+    return row[0], row[1] or None
+
+
 def review_status_counts_query(
     target_language: str,
     search_text: str | None = "",

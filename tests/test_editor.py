@@ -3,10 +3,13 @@
 Parte da divisao de `test_core.py` (ROADMAP 28.11); ver `tests/helpers.py`."""
 
 import io
+import ast
+import inspect
 import sqlite3
 import sys
 import types
 import tempfile
+import textwrap
 import unittest
 import unittest.mock
 from contextlib import redirect_stdout
@@ -948,17 +951,24 @@ class RestoreOrMaximizeTests(unittest.TestCase):
         )
 
     def test_the_editors_do_not_ask_for_both(self):
-        """A prova de que a escolha ficou num lugar so: nenhum dos dois editores
-        chama `bring_window_to_front` com `maximize=True` na construcao."""
-        for modulo in ("edit_window.py", "glossary_editor.py"):
-            with self.subTest(modulo=modulo):
-                fonte = (
-                    Path(__file__).resolve().parent.parent / "tradutor_pgn" / modulo
-                ).read_text(encoding="utf-8")
-                self.assertNotIn(
-                    "bring_window_to_front(self.win", fonte,
-                    "a janela principal do editor deve passar por restore_or_maximize",
-                )
+        """A geometria da janela principal tem uma única decisão de abertura."""
+        from tradutor_pgn.glossary_editor import GlossaryEditor
+        for editor in (edit_window.TranslationEditor, GlossaryEditor):
+            with self.subTest(editor=editor.__name__):
+                self.assertIn("restore_or_maximize(self.win", inspect.getsource(editor.build_state))
+                arvore = ast.parse(textwrap.dedent(inspect.getsource(editor.__init__)))
+                metodos = {node.func.attr for node in ast.walk(arvore)
+                           if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                           and isinstance(node.func.value, ast.Name) and node.func.value.id == "self"}
+                for nome in metodos:
+                    metodo = getattr(editor, nome, None)
+                    if not inspect.isfunction(metodo):
+                        continue
+                    with self.subTest(metodo=nome):
+                        self.assertNotIn(
+                            "bring_window_to_front(self.win", inspect.getsource(metodo),
+                            "a janela principal do editor deve passar por restore_or_maximize",
+                        )
 
 
 class DiffSpansTests(unittest.TestCase):

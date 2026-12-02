@@ -26,6 +26,7 @@ import time
 import tkinter as tk
 
 import customtkinter as ctk
+import pytest
 import types
 import unittest
 import unittest.mock
@@ -40,6 +41,7 @@ from tradutor_pgn import (
     editor_common,
     editor_widgets,
     glossario,
+    glossary_catalog,
     glossary_editor,
     history_window,
     repeated_edits_window,
@@ -438,6 +440,23 @@ class GlossaryEditorTests(EditorWindowTestCase):
         clicados = self.click_every_button()
         self.assertGreater(len(clicados), 15, f"clicou pouca coisa: {clicados}")
 
+    def test_structured_search_filters_real_glossary_without_discarding_draft(self):
+        self.win.destroy()
+        self.editor = glossary_editor.open_glossary_editor(self.app)
+        self.win = self.editor.win
+        self.pump()
+        self.editor.select_entry(1)
+        self.editor.set_text(self.editor.new_text, "rascunho")
+        self.editor.search_text.set('tipo:automatica original:pawn prioridade:>=0')
+        self.editor.apply_search()
+        self.pump()
+        self.assertEqual(self.editor.state.filtered_indices, [2])
+        self.assertEqual(self.editor.new_text.get("1.0", "end-1c"), "rascunho")
+        self.editor.search_text.set('original:"pawn')
+        self.editor.apply_search()
+        self.assertEqual(self.editor.state.filtered_indices, [])
+        self.assertEqual(self.editor.new_text.get("1.0", "end-1c"), "rascunho")
+
     def test_saving_edits_the_selected_entry(self):
         self.click(self.row_for("queen"))
         self.set_text(self.texts()[1], "rainha")
@@ -778,7 +797,12 @@ class GlossaryConflictEditorTests(EditorWindowTestCase):
         super().setUp()
         self.glossary_path = glossario._default_substitutions_path()
         save_glossary_entries(self.ENTRIES, self.glossary_path, create_backup=False)
-        self.open_window(glossary_editor.open_glossary_editor)
+        self.editor = None
+
+        def opener(app):
+            self.editor = glossary_editor.open_glossary_editor(app)
+
+        self.open_window(opener)
 
     def entries_on_disk(self):
         return load_glossary_entry_details(self.glossary_path, deduplicate=False)
@@ -820,12 +844,33 @@ class GlossaryConflictEditorTests(EditorWindowTestCase):
         self.click(self.row_for("queen"))
         self.assertEqual(self.conflict_text(), "")
 
-    def test_bulk_resolution_waits_for_an_atomic_catalog_operation(self):
+    def test_keep_this_removes_the_competitors_after_backup_and_confirmation(self):
         self.click(self.row_for("castle"))
+        self.assertEqual(self.button("Manter esta").cget("state"), "normal")
         before = self.entries_on_disk()
-        self.assertEqual(self.button("Manter esta").cget("state"), "disabled")
-        self.click(self.button("Manter esta"))
+        with unittest.mock.patch.object(glossary_editor.messagebox, "askyesno", return_value=False) as ask:
+            self.click(self.button("Manter esta"))
+        self.assertIn("rook", ask.call_args.args[1])
+        self.assertIn("Backup", ask.call_args.args[1])
         self.assertEqual(self.entries_on_disk(), before)
+
+        with unittest.mock.patch.object(glossary_editor.messagebox, "askyesno", return_value=True):
+            self.click(self.button("Manter esta"))
+        pairs = [tuple(e[:2]) for e in self.entries_on_disk()]
+        self.assertEqual(pairs, [("dama", "queen"), ("torre", "castle")])
+        kept = self.editor.state.snapshot.entries[self.editor.state.selected_index]
+        self.assertEqual(kept.replacement_text, "castle")
+
+    def test_keep_this_refuses_a_catalog_changed_elsewhere(self):
+        self.click(self.row_for("castle"))
+        catalog = self.editor.catalog
+        catalog.add(glossary_catalog.GlossaryEntryDraft("rei", "king"),
+                    catalog.list_entries().catalog_revision)
+        before = catalog.list_entries()
+        with unittest.mock.patch.object(glossary_editor.messagebox, "askyesno", return_value=True),              unittest.mock.patch.object(glossary_editor.messagebox, "showerror") as error:
+            self.click(self.button("Manter esta"))
+        error.assert_called_once()
+        self.assertEqual(catalog.list_entries(), before)
 
 
 class GlossaryPriorityEditorTests(EditorWindowTestCase):
@@ -1678,6 +1723,7 @@ class SharedEditorWidgetTkTests(EditorWindowTestCase):
 
 
 @unittest.skipUnless(DISPLAY, "sem display para o Tk")
+@pytest.mark.gui
 class CallbackErrorHookTests(unittest.TestCase):
     """Roadmap 6.2: o gancho do Tk dispara mesmo, e chega ate os `Toplevel`.
 
@@ -6323,6 +6369,47 @@ class GlossaryPreviewUsesTheRealPipelineTests(EditorWindowTestCase):
     def previa(self):
         return self.editor.preview_text.get("1.0", tk.END).strip()
 
+    def test_rule_impact_uses_draft_without_saving_and_reports_competition(self):
+        self.abrir([('rook', 'castelo', 'automatic', 10, 'pt')])
+        self.editor.new_entry()
+        self.editor.set_text(self.editor.orig_text, 'rook')
+        self.editor.set_text(self.editor.new_text, 'torre')
+        self.editor.set_rule_type('automatic')
+        self.editor.set_priority(0)
+        self.editor.test_text_var.set('rook')
+        def run(_parent, _title, work, on_success=None, **_kwargs):
+            on_success(work(types.SimpleNamespace(cancelado=lambda: False)))
+        with unittest.mock.patch.object(glossary_editor, 'run_with_progress', side_effect=run), \
+             unittest.mock.patch.object(glossary_editor, 'show_rule_impact_report') as dialog:
+            self.editor.btn_rule_impact.invoke()
+        report = dialog.call_args.args[1]
+        self.assertIn('torre', report)
+        self.assertIn('castelo', report)
+        self.assertIn('bloqueada', report)
+        self.assertEqual(len(self.editor.state.entries), 1)
+
+    def test_rule_impact_report_has_scrollable_read_only_text(self):
+        self.abrir([('rook', 'torre', 'suggestion')])
+        dialog = glossary_editor.show_rule_impact_report(self.win, 'Relatório de teste')
+        self.addCleanup(lambda: dialog.win.destroy() if dialog.win.winfo_exists() else None)
+        self.assertIn('Relatório de teste', dialog.text.get('1.0', 'end-1c'))
+        self.assertEqual(dialog.text._textbox.cget('state'), 'disabled')
+        dialog.copy()
+        self.assertEqual(self.root.clipboard_get(), 'Relatório de teste')
+
+    def test_preview_details_explain_a_blocked_rule(self):
+        self.abrir([("rook", "torre", "suggestion"), ("white rook", "torre branca", "suggestion")])
+        self.editor.test_text_var.set("white rook")
+        self.editor.apply_all_to_preview()
+        def run(_parent, _title, work, on_success=None, **_kwargs):
+            on_success(work(types.SimpleNamespace(cancelado=lambda: False)))
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress", side_effect=run), \
+             unittest.mock.patch.object(glossary_editor.messagebox, "showinfo") as dialog:
+            self.click(self.editor.btn_preview_details)
+        report = dialog.call_args.args[1]
+        self.assertIn("rook", report)
+        self.assertIn("especificidade", report)
+
     def test_the_square_placeholder_is_expanded(self):
         """Uma linha com `@casa@` e 64 regras na aplicacao e casava NADA na previa."""
         self.abrir([("@casa@-torre", "torre de @casa@", "sugestão")])
@@ -6399,6 +6486,139 @@ class GlossaryPreviewUsesTheRealPipelineTests(EditorWindowTestCase):
         self.pump()
 
         self.assertEqual(self.previa(), "bishop takes bishop")
+
+    def test_cleanup_preview_uses_cleanup_phase_and_normalizes_whitespace(self):
+        self.abrir([("remover", "", "limpeza")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("um   remover  dois")
+        self.editor.refresh_preview()
+        self.assertEqual(self.previa(), "um dois")
+
+    def test_preview_updates_when_scope_and_test_text_change(self):
+        self.app.source_language = tk.StringVar(value="en")
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("bishop")
+        self.pump()
+        self.assertEqual(self.previa(), "bispo")
+        self.editor.scope_text.set("en>it")
+        self.pump()
+        self.assertEqual(self.previa(), "bishop")
+        self.assertTrue(self.editor.state.dirty)
+
+    def test_type_control_explains_each_phase(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        text = self.editor.type_menu.tooltip.text.lower()
+        self.assertIn("limpeza", text)
+        self.assertIn("sugestão", text)
+        self.assertIn("automática", text)
+        self.editor.set_rule_type("cleanup")
+        self.pump()
+        self.assertIn("antes", self.editor.type_help_label.cget("text").lower())
+        self.editor.set_rule_type("automatic")
+        self.pump()
+        self.assertIn("depois", self.editor.type_help_label.cget("text").lower())
+
+    def test_priority_shortcuts_keep_advanced_field_available(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.priority_text.set("27")
+        self.assertEqual(self.editor.current_priority(), 27)
+        self.editor.priority_preset_buttons["Alta (+1)"].invoke()
+        self.assertEqual(self.editor.current_priority(), 1)
+        self.editor.priority_preset_buttons["Baixa (-1)"].invoke()
+        self.assertEqual(self.editor.current_priority(), -1)
+        self.assertTrue(self.editor.state.dirty)
+
+    def test_scope_shortcuts_use_declared_languages_and_do_not_guess(self):
+        self.app.source_language = tk.StringVar(value="en")
+        self.app.target_language.set("pt")
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.scope_preset_buttons["Par atual"].invoke()
+        self.assertEqual(self.editor.current_scope(), "en>pt")
+        self.editor.scope_preset_buttons["Destino atual"].invoke()
+        self.assertEqual(self.editor.current_scope(), "pt")
+        self.app.source_language.set("")
+        self.editor.scope_preset_buttons["Par atual"].invoke()
+        self.assertEqual(self.editor.current_scope(), "pt")
+        self.editor.scope_preset_buttons["Todos"].invoke()
+        self.assertEqual(self.editor.scope_text.get(), "*")
+
+    def test_scope_selectors_sync_both_directions_without_erasing_custom_values(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.scope_source_var.set("Inglês")
+        self.editor.scope_target_var.set("Português")
+        self.editor.apply_scope_selectors()
+        self.assertEqual(self.editor.current_scope(), "en>pt")
+        self.assertTrue(self.editor.state.dirty)
+        self.editor.scope_text.set("it>fr")
+        self.assertEqual(self.editor.scope_source_var.get(), "Italiano")
+        self.assertEqual(self.editor.scope_target_var.get(), "Francês")
+        self.editor.scope_text.set("xx>pt")
+        self.assertEqual(self.editor.scope_source_var.get(), "Personalizado")
+        self.editor.scope_source_var.set("Inglês")
+        self.editor.apply_scope_selectors()
+        self.assertEqual(self.editor.scope_text.get(), "xx>pt")
+        self.assertIn("personalizado", self.editor.scope_help_label.cget("text").lower())
+
+    def test_preview_marks_changed_output_and_reports_scope_mismatch(self):
+        self.app.source_language = tk.StringVar(value="en")
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("bishop takes bishop")
+        self.pump()
+        self.assertTrue(self.editor.preview_text.tag_ranges("preview_change"))
+        self.assertIn("alterado", self.editor.preview_status_label.cget("text").lower())
+        self.editor.scope_text.set("en>it")
+        self.pump()
+        self.assertEqual(self.previa(), "bishop takes bishop")
+        self.assertIn("escopo", self.editor.preview_status_label.cget("text").lower())
+
+    def test_preview_can_be_copied_cleared_and_focused_by_shortcut(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("bishop")
+        self.editor.copy_preview()
+        self.assertEqual(self.root.clipboard_get(), "bispo")
+        self.editor.clear_preview()
+        self.assertEqual(self.editor.test_text_var.get(), "")
+        self.assertTrue(self.win.bind("<Control-t>"))
+        self.assertTrue(self.win.bind("<Control-Shift-T>"))
+
+    def test_preview_handles_removal_and_non_bmp_text_without_incorrect_highlights(self):
+        self.abrir([("remover", "", "limpeza")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("😀 remover fim")
+        self.pump()
+        self.assertEqual(self.previa(), "😀 fim")
+        self.assertFalse(self.editor.preview_text.tag_ranges("preview_change"))
+        self.assertIn("alterado", self.editor.preview_status_label.cget("text").lower())
+
+    def test_invalid_priority_is_not_presented_as_valid_preview(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        self.editor.select_entry(0)
+        self.editor.test_text_var.set("bishop")
+        self.editor.priority_text.set("inválida")
+        self.pump()
+        self.assertEqual(self.previa(), "bishop")
+        self.assertIn("prioridade inválida", self.editor.preview_status_label.cget("text").lower())
+
+    @needs_room
+    def test_shortcuts_and_preview_fit_minimum_window_size(self):
+        self.abrir([("bishop", "bispo", "sugestão")])
+        cancel_pending_after(self.win)
+        self.win.geometry(f"{glossary_editor.MIN_WIDTH}x{glossary_editor.MIN_HEIGHT}+3000+3000")
+        self.win.deiconify()
+        self.pump()
+        self.assertGreater(self.editor.preview_text.winfo_height(), 20)
+        for button in (*self.editor.priority_preset_buttons.values(), *self.editor.scope_preset_buttons.values(),
+                       self.editor.scope_source_menu, self.editor.scope_target_menu,
+                       self.editor.btn_clear_preview, self.editor.btn_copy_preview):
+            self.assertTrue(button.winfo_ismapped())
+            self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                 self.win.winfo_rootx() + self.win.winfo_width())
 
 
 class GlossaryEditorParityTests(EditorWindowTestCase):
@@ -6632,6 +6852,61 @@ class GlossaryPromotionPreviewTests(EditorWindowTestCase):
     def entries_on_disk(self):
         return load_glossary_entry_details(self.glossary_path, deduplicate=False)
 
+    def test_type_filter_shows_only_automatic_rules_and_is_saved(self):
+        self.editor.type_filter_text.set("Automática")
+        self.editor.restart_at_first_page()
+        self.assertEqual(self.editor.state.filtered_indices, [1])
+        self.assertEqual(self.editor.settings["glossary_editor"]["type_filter"], "Automática")
+
+    def test_hidden_selection_is_identified_when_filter_changes(self):
+        self.click(self.row_for("rook"))
+        self.editor.type_filter_text.set("Automática")
+        self.editor.restart_at_first_page()
+        self.assertIn("fora do filtro", self.editor.list_count_label.cget("text"))
+        self.assertEqual(self.editor.current_pair(), ("rook", "torre"))
+        self.editor.select_entry(1)
+        self.assertNotIn("fora do filtro", self.editor.list_count_label.cget("text"))
+
+    def test_prefilled_entry_clears_type_filter(self):
+        self.editor.type_filter_text.set("Automática")
+        self.editor.scope_filter_text.set("Somente específicos")
+        self.editor.start_prefilled_entry("bishop", "bispo")
+        self.assertEqual(self.editor.type_filter_text.get(), "Todos os tipos")
+        self.assertEqual(self.editor.scope_filter_text.get(), "Todos os escopos")
+
+    def test_scope_filter_is_saved_and_can_be_cleared(self):
+        self.editor.scope_filter_text.set("Somente específicos")
+        self.editor.restart_at_first_page()
+        self.assertEqual(self.editor.state.filtered_indices, [])
+        self.assertEqual(self.editor.settings["glossary_editor"]["scope_filter"], "Somente específicos")
+        self.editor.clear_all_filters()
+        self.assertEqual(len(self.editor.state.filtered_indices), 2)
+
+    def test_pair_filter_resets_when_the_destination_is_removed(self):
+        self.editor.scope_filter_text.set("Compatíveis com o par atual")
+        self.editor.restart_at_first_page()
+        self.app.target_language.set("")
+        self.assertEqual(self.editor.scope_filter_text.get(), "Todos os escopos")
+
+    def test_compare_pending_button_uses_database_without_saving_draft(self):
+        conn = initialize_database(self.app.output_db)
+        save_translation(conn.cursor(), "p", "pawn", "pt", "en")
+        conn.commit()
+        conn.close()
+        self.app.source_language = tk.StringVar(value="en")
+        self.click(self.row_for("pawn"))
+        self.set_text(self.texts()[1], "peão")
+        def run(_parent, _title, work, on_success=None, **_kwargs):
+            task = types.SimpleNamespace(cancelado=lambda: False, report=lambda *_args: None)
+            on_success(work(task))
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress", side_effect=run), \
+             unittest.mock.patch.object(glossary_editor.messagebox, "showinfo") as dialog:
+            self.click(self.editor.btn_compare_pending)
+        self.assertIn("1 de 1", dialog.call_args.args[1])
+        self.assertIn("peao", dialog.call_args.args[1])
+        self.assertIn("peão", dialog.call_args.args[1])
+        self.assertIn(("pawn", "peao", "automatic", 0, ""), self.entries_on_disk())
+
     def tipos_em_disco(self):
         return {(orig, new): tipo for orig, new, tipo, _p, _s in self.entries_on_disk()}
 
@@ -6666,8 +6941,7 @@ class GlossaryPromotionPreviewTests(EditorWindowTestCase):
         self.assertTrue(inst.state.dirty, "recusar a promocao nao pode 'salvar' o formulario")
         self.assertIn("nada foi gravado", inst.msg_label.cget("text"))
 
-    def test_resaving_an_unchanged_automatic_rule_does_not_measure(self):
-        """Nao ha impacto NOVO a mostrar: a regra ja e automatica e ja diz isto."""
+    def test_changing_automatic_priority_measures_before_saving(self):
         self.click(self.row_for("pawn"))
         inst = self.editor
         inst.priority_text.set("5")
@@ -6676,8 +6950,19 @@ class GlossaryPromotionPreviewTests(EditorWindowTestCase):
 
         self.click(self.button("Salvar"))
 
-        self.assertEqual(self.previas, [])
+        self.assertEqual(self.previas, [("pawn", "peao", "automatic", 5, "")])
         self.assertIn(("pawn", "peao", "automatic", 5, ""), self.entries_on_disk())
+
+    def test_declining_automatic_scope_change_preserves_the_existing_rule(self):
+        self.resposta = False
+        self.click(self.row_for("pawn"))
+        self.editor.scope_text.set("en>pt")
+        self.editor.mark_dirty()
+        self.pump()
+        self.click(self.button("Salvar"))
+        self.assertEqual(self.previas, [("pawn", "peao", "automatic", 0, "en>pt")])
+        self.assertIn(("pawn", "peao", "automatic", 0, ""), self.entries_on_disk())
+        self.assertTrue(self.editor.state.dirty)
 
     def test_changing_the_text_of_an_automatic_rule_measures_again(self):
         self.click(self.row_for("pawn"))
@@ -6758,6 +7043,20 @@ class EditorOpenedOnARunTests(EditorWindowTestCase):
         self.assertEqual(editor.selected_source_file(), self.arquivo)
         self.assertEqual(editor.status_segment.get(), "Pendentes")
         self.assertEqual(editor.lang, "pt")
+
+    def test_opening_with_explicit_source_language_filters_first_page(self):
+        editor = edit_window.open_translation_editor(
+            self.app, source_file=self.arquivo, target_language="pt", source_language="en", status_filter="Pendentes"
+        )
+        self.pump()
+        self.assertEqual(editor.selected_source_language(), "en")
+        self.assertEqual(editor.selected_source_file(), self.arquivo)
+        self.assertEqual([row[1] for row in editor.state.rows], ["C tres"])
+
+    def test_opening_with_unknown_source_filters_only_unknown(self):
+        editor = edit_window.open_translation_editor(self.app, target_language="pt", source_language="")
+        self.pump()
+        self.assertEqual(editor.selected_source_language(), "")
 
     def test_the_run_target_wins_over_the_radio_of_the_main_window(self):
         """O usuario pode ter mudado o radio depois; a revisao e do que foi gravado."""
@@ -7157,6 +7456,51 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
     def rotulos(self, janela):
         return [b.cget("text") for b in janela.buttons]
 
+    def test_palette_copies_summary_and_reuses_window(self):
+        janela = self.abrir()
+        self.assertTrue(janela.win.bind("<Control-k>"))
+        janela.command_palette_button.invoke()
+        self.pump()
+        palette = janela.command_palette
+        palette.query.set("copiar resumo")
+        self.pump()
+        janela.open_command_palette()
+        self.assertIs(janela.command_palette, palette)
+        palette.execute()
+        self.pump()
+        text = self.root.clipboard_get()
+        self.assertIn("troca", text)
+        self.assertIn("qualidade", text)
+        self.assertIn("5", text)
+
+    def test_palette_navigates_and_resumes_filtered_deferred_items(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old=f"troca {i:03}") for i in range(85)]
+        janela.reset_candidate_filter()
+        janela.command_palette_button.invoke()
+        self.pump()
+        palette = janela.command_palette
+        palette.query.set("última página")
+        self.pump()
+        self.assertEqual([item.id for item in palette.items], ["last_page"])
+        palette.execute()
+        self.pump()
+        self.assertEqual(janela.page_index, 2)
+
+        janela.refresh()
+        self.click(janela.btn_defer)
+        self.assertFalse(janela.items)
+        janela.command_palette_button.invoke()
+        self.pump()
+        palette = janela.command_palette
+        palette.query.set("retomar adiadas da lista")
+        self.pump()
+        palette.execute()
+        self.pump()
+        self.assertTrue(janela.items)
+        self.assertFalse(janela.items[0]["deferred"])
+
     def test_catalog_change_during_preview_does_not_add_or_apply_candidate(self):
         from tradutor_pgn import repeated_edits_window
         from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
@@ -7172,13 +7516,261 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
         self.assertEqual(len(janela.snapshot.entries), 2)
         self.assertTrue(self.dialogs.messages("warning"))
 
+    def test_deferral_during_preview_blocks_automatic_creation_and_application(self):
+        from tradutor_pgn.curation_state import candidate_key, set_deferred
+        janela = self.abrir()
+        item = janela.current_item()
+        key = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                            item["old"], item["new"])
+        before = janela.catalog.list_entries().catalog_revision
+        pending, applied = [], []
+        with unittest.mock.patch.object(repeated_edits_window, "preview_automatic_rule_impact", side_effect=lambda *args, **kwargs: pending.append(kwargs["on_decision"])), unittest.mock.patch.object(repeated_edits_window, "apply_automatic_rules_to_database", side_effect=lambda *args, **kwargs: applied.append(kwargs)):
+            janela.create_automatic_rule()
+            set_deferred(key, True)
+            pending[0](True)
+        self.assertEqual(janela.catalog.list_entries().catalog_revision, before)
+        self.assertEqual(applied, [])
+        self.assertTrue(self.dialogs.messages("warning"))
+
     def test_unreadable_catalog_disables_candidate_creation(self):
         janela = self.abrir()
         with unittest.mock.patch.object(janela.catalog, "list_entries", side_effect=OSError("catálogo indisponível")):
             janela.refresh()
         self.assertIsNone(janela.snapshot)
         self.assertEqual(janela.btn_create.cget("state"), "disabled")
+        self.assertEqual(janela.btn_suggest.cget("state"), "disabled")
+        self.assertEqual(janela.btn_ignore.cget("state"), "disabled")
         self.assertTrue(self.dialogs.messages("error"))
+
+    def test_create_suggestion_does_not_modify_existing_translations(self):
+        janela = self.abrir()
+        conn = initialize_database(self.db_path)
+        before = conn.execute("SELECT id, translated_comment FROM comments ORDER BY id").fetchall()
+        conn.close()
+        self.click(janela.btn_suggest)
+        entries = janela.catalog.list_entries().entries
+        self.assertTrue(any(e.original_text == "troca" and e.replacement_text == "qualidade"
+                            and e.rule_type == "suggestion" and e.scope == "pt" for e in entries))
+        conn = initialize_database(self.db_path)
+        after = conn.execute("SELECT id, translated_comment FROM comments ORDER BY id").fetchall()
+        conn.close()
+        self.assertEqual(before, after)
+
+    def test_filtering_candidates_preserves_data_and_restores_the_list(self):
+        janela = self.abrir()
+        self.assertTrue(janela.items)
+        before = list(janela.items)
+        janela.search_var.set("termo inexistente")
+        self.pump()
+        self.assertEqual(janela.items, [])
+        self.assertEqual(janela.btn_suggest.cget("state"), "disabled")
+        janela.search_var.set("")
+        self.pump()
+        self.assertEqual(janela.items, before)
+
+    def test_ignored_candidate_can_be_restored_without_changing_glossary(self):
+        janela = self.abrir()
+        before = [(e.stable_id, e.revision) for e in janela.catalog.list_entries().entries]
+        self.click(janela.btn_ignore)
+        self.assertEqual(janela.items, [])
+        janela.show_ignored_var.set(True)
+        janela.apply_candidate_filter()
+        self.assertTrue(janela.items[0]["ignored"])
+        self.assertEqual(janela.btn_suggest.cget("state"), "disabled")
+        self.click(janela.btn_ignore)
+        self.assertFalse(janela.items[0]["ignored"])
+        self.assertEqual([(e.stable_id, e.revision) for e in janela.catalog.list_entries().entries], before)
+
+    @needs_room
+    def test_curation_buttons_fit_at_minimum_width(self):
+        janela = self.abrir()
+        janela.win.geometry("760x400+3000+3000")
+        self.pump()
+        for button in (janela.btn_create, janela.btn_suggest, janela.btn_ignore, janela.btn_example):
+            self.assertGreater(button.winfo_width(), 1)
+            self.assertLessEqual(button.winfo_x() + button.winfo_width(), button.master.winfo_width())
+        self.assertGreater(janela.btn_defer.winfo_width(), 1)
+        self.assertLessEqual(janela.btn_defer.winfo_x() + janela.btn_defer.winfo_width(), janela.btn_defer.master.winfo_width())
+        lista = janela.rows_frame._parent_frame
+        self.assertGreater(lista.winfo_height(), 40, "a lista precisa permanecer visível")
+        for button in (janela.btn_create, janela.btn_ignore, janela.btn_defer):
+            self.assertLessEqual(
+                button.winfo_rooty() + button.winfo_height(),
+                janela.win.winfo_rooty() + janela.win.winfo_height(),
+                "o botão precisa permanecer dentro da janela",
+            )
+
+    def test_curation_paging_keeps_later_candidates_accessible(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old=f"troca {i:03}") for i in range(85)]
+        janela.reset_candidate_filter()
+        self.assertEqual(len(janela.items), 40)
+        self.click(janela.btn_next)
+        self.assertEqual(janela.items[0]["old"], "troca 040")
+        self.click(janela.btn_next)
+        self.assertEqual(len(janela.items), 5)
+        self.assertEqual(janela.items[-1]["old"], "troca 084")
+
+    def test_restore_ignored_list_brings_back_hidden_candidates(self):
+        janela = self.abrir()
+        self.click(janela.btn_ignore)
+        self.assertEqual(janela.items, [])
+        self.assertEqual(janela.btn_restore_ignored.cget("state"), "normal")
+        self.click(janela.btn_restore_ignored)
+        self.assertTrue(janela.items)
+        self.assertFalse(janela.items[0]["ignored"])
+
+    def test_deferred_candidate_is_hidden_and_can_be_resumed_without_creating_rule(self):
+        janela = self.abrir()
+        before = janela.catalog.list_entries().catalog_revision
+        self.click(janela.btn_defer)
+        self.assertEqual(janela.items, [])
+        self.assertEqual(janela.btn_restore_deferred.cget("state"), "normal")
+        janela.only_deferred_var.set(True)
+        janela.reset_candidate_filter()
+        self.pump()
+        self.assertTrue(janela.items[0]["deferred"])
+        self.assertEqual(janela.btn_create.cget("state"), "disabled")
+        self.assertEqual(janela.btn_suggest.cget("state"), "disabled")
+        self.assertIn("adiada", janela.buttons[0].cget("text"))
+        self.click(janela.btn_defer)
+        self.assertEqual(janela.items, [])
+        self.assertEqual(janela.catalog.list_entries().catalog_revision, before)
+
+    def test_show_deferred_combines_active_and_deferred_without_changing_decisions(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old="ativa", deferred=False),
+                            dict(template, old="adiada", deferred=True)]
+        janela.reset_candidate_filter()
+        self.assertEqual([item["old"] for item in janela.items], ["ativa"])
+        janela.show_deferred_check.toggle()
+        self.pump()
+        self.assertEqual({item["old"] for item in janela.items}, {"ativa", "adiada"})
+        janela.clear_candidate_filters()
+        self.assertFalse(janela.show_deferred_var.get())
+        self.assertEqual([item["old"] for item in janela.items], ["ativa"])
+
+    def test_filtered_summary_covers_all_pages_without_copying_candidate_text(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old=f"segredo {index}") for index in range(85)]
+        janela.search_var.set("antes:segredo")
+        janela.reset_candidate_filter()
+        self.assertEqual(janela.page_count, 3)
+        janela.copy_filtered_summary()
+        summary = self.root.clipboard_get()
+        self.assertIn("85 troca(s)", summary)
+        self.assertNotIn("segredo", summary)
+
+    def test_copy_filtered_pairs_includes_other_pages_and_respects_search(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old=f"torre {index:03}") for index in range(85)]
+        janela.search_var.set("antes:torre frequência:>=5")
+        janela.reset_candidate_filter()
+        self.assertEqual(janela.page_count, 3)
+        janela.copy_filtered_pairs()
+        text = self.root.clipboard_get()
+        self.assertIn("85 troca(s)", text)
+        self.assertIn("torre 084", text)
+        self.assertNotIn(self.arquivo, text)
+
+    def test_copy_filtered_pairs_uses_selected_order(self):
+        janela = self.abrir()
+        template = janela.items[0]
+        janela.all_items = [dict(template, old="original a", new="zebra"),
+                            dict(template, old="original b", new="abelha")]
+        janela.sort_var.set("Depois A–Z")
+        janela.reset_candidate_filter()
+        janela.copy_filtered_pairs()
+        text = self.root.clipboard_get()
+        self.assertLess(text.index("abelha"), text.index("zebra"))
+
+    def test_curation_remembers_order_and_frequency_without_search(self):
+        janela = self.abrir()
+        janela.sort_var.set("Mais comentários")
+        janela.sort_menu._command("Mais comentários")
+        janela.frequency_var.set("Ao menos 10 ocorrências")
+        janela.frequency_menu._command("Ao menos 10 ocorrências")
+        janela.search_var.set("texto privado")
+        janela.win.destroy()
+        janela = self.editor.open_repeated_edits_window()
+        self.pump()
+        self.assertEqual(janela.sort_var.get(), "Mais comentários")
+        self.assertEqual(janela.frequency_var.get(), "Ao menos 10 ocorrências")
+        self.assertEqual(janela.search_var.get(), "")
+
+    def test_restore_deferred_list_respects_search_across_pages(self):
+        from tradutor_pgn.curation_state import candidate_key, deferred_keys, set_deferred
+        janela = self.abrir()
+        template = janela.items[0].copy()
+        items = []
+        for index in range(45):
+            item = dict(template, old=f"torre {index:02}", deferred=True)
+            key = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                                item["old"], item["new"])
+            set_deferred(key, True)
+            items.append(item)
+        excluded = dict(template, old="dama", deferred=True)
+        other_key = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                                  excluded["old"], excluded["new"])
+        set_deferred(other_key, True)
+        from tradutor_pgn.curation_state import decision_snapshot
+        janela.decision_revision = decision_snapshot()[2]
+        janela.all_items = items + [excluded]
+        janela.search_var.set("torre")
+        janela.only_deferred_var.set(True)
+        janela.reset_candidate_filter()
+        self.assertEqual(janela.page_count, 2)
+        self.click(janela.btn_restore_deferred)
+        self.assertEqual(deferred_keys(), {other_key})
+
+    def test_restore_deferred_list_refuses_outdated_decisions(self):
+        from tradutor_pgn.curation_state import candidate_key, deferred_keys, set_deferred
+        janela = self.abrir()
+        self.click(janela.btn_defer)
+        item = janela.all_items[0]
+        existing = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                                 item["old"], item["new"])
+        other = candidate_key(janela.source_file, janela.source_language, janela.target_language, "outra", "regra")
+        set_deferred(other, True)
+        self.click(janela.btn_restore_deferred)
+        self.assertEqual(deferred_keys(), {existing, other})
+        self.assertTrue(self.dialogs.messages("warning"))
+
+    def test_restore_ignored_list_refuses_outdated_decisions(self):
+        from tradutor_pgn.curation_state import candidate_key, ignored_keys, set_ignored
+        janela = self.abrir()
+        self.click(janela.btn_ignore)
+        item = janela.all_items[0]
+        existing = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                                 item["old"], item["new"])
+        other = candidate_key(janela.source_file, janela.source_language, janela.target_language, "outra", "regra")
+        set_ignored(other, True)
+        self.click(janela.btn_restore_ignored)
+        self.assertEqual(ignored_keys(), {existing, other})
+        self.assertTrue(self.dialogs.messages("warning"))
+
+    def test_stale_window_cannot_overwrite_another_curation_decision(self):
+        from tradutor_pgn.curation_state import candidate_key, ignored_keys, set_ignored
+        janela = self.abrir()
+        item = janela.current_item()
+        key = candidate_key(janela.source_file, janela.source_language, janela.target_language,
+                            item["old"], item["new"])
+        set_ignored(key, True)
+        self.click(janela.btn_defer)
+        self.assertIn(key, ignored_keys())
+        self.assertTrue(self.dialogs.messages("warning"))
+
+    def test_only_ignored_and_only_deferred_filters_are_mutually_exclusive(self):
+        janela = self.abrir()
+        janela.only_ignored_check.toggle()
+        janela.only_deferred_check.toggle()
+        self.pump()
+        self.assertTrue(janela.only_deferred_var.get())
+        self.assertFalse(janela.only_ignored_var.get())
 
     # ------------------------------------------------------------- o botao
 
@@ -7277,6 +7869,29 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
         self.assertEqual(self.editor.current["id"], self.ids["line 0"])
 
     # ------------------------------------------------------------- criar
+
+    def test_choose_another_example_and_show_its_historical_edit(self):
+        janela = self.abrir()
+        item = janela.current_item()
+        self.assertEqual(len(item['examples']), 5)
+        chosen = item['examples'][1]
+        janela.example_choice.set(f"2/5 · ID {chosen['comment_id']}")
+        self.click(janela.btn_example)
+        self.assertEqual(self.editor.current['id'], chosen['comment_id'])
+        with unittest.mock.patch.object(repeated_edits_window, 'show_historical_example') as dialog:
+            self.click(janela.btn_example_history)
+        report = dialog.call_args.args[1]
+        self.assertIn(chosen['before'], report)
+        self.assertIn(chosen['after'], report)
+        self.assertIn('histórica', report)
+
+    def test_historical_example_dialog_is_read_only_and_can_copy(self):
+        janela = self.abrir()
+        dialog = repeated_edits_window.show_historical_example(janela.win, 'Edição histórica de teste')
+        self.addCleanup(lambda: dialog.win.destroy() if dialog.win.winfo_exists() else None)
+        self.assertEqual(dialog.text._textbox.cget('state'), 'disabled')
+        dialog.copy()
+        self.assertEqual(self.root.clipboard_get(), 'Edição histórica de teste')
 
     def test_create_measures_writes_the_rule_and_offers_to_apply_to_the_file(self):
         previas = []
@@ -7406,6 +8021,20 @@ class EditorBoardTests(EditorWindowTestCase):
         self.assertFalse(self.quadro_visivel(), "linha sem FEN: quadro some, sem aviso")
         self.assertIsNone(self.editor.board_canvas.fen)
 
+    def test_textual_position_is_available_and_can_be_copied(self):
+        self.abrir("com posicao")
+        self.assertTrue(self.editor.win.bind("<F8>"))
+        self.editor.board_description_button.invoke()
+        self.pump()
+        dialog = self.editor.board_description_window
+        self.assertTrue(dialog.winfo_exists())
+        text = self.editor.board_description_text.get("1.0", "end-1c")
+        self.assertIn("Pretas jogam", text)
+        self.assertIn("peão em e4", text)
+        self.editor.copy_board_description()
+        self.assertEqual(dialog.clipboard_get(), text)
+        dialog.destroy()
+
     def test_the_fen_follows_the_file_filter(self):
         self.abrir("em dois arquivos")
         self.assertEqual(self.editor.board_canvas.fen, self.INICIAL, "sem filtro: a primeira em ordem de arquivo")
@@ -7463,6 +8092,40 @@ class EditorBoardTests(EditorWindowTestCase):
         self.assertLessEqual(
             self.editor.board_row.winfo_y() + self.editor.board_row.winfo_height(), altura
         )
+
+    @needs_room
+    def test_the_squeezed_board_stays_legible(self):
+        """RG-034: no tamanho minimo o quadro encolhe, mas nao abaixo do
+        minimo legivel, e fecha-lo e reabri-lo nao o devolve ao lado cheio
+        que nao cabe."""
+        self.win.geometry(f"{edit_window.MIN_WIDTH}x{edit_window.MIN_HEIGHT}")
+        self.pump()
+        self.abrir("com posicao")
+        self.editor.board_toggle.invoke()
+        self.pump()
+        self.pump()
+        apertado = int(self.editor.board_canvas.cget("width"))
+        self.assertLess(apertado, board_widget.BOARD_SIDE)
+        self.assertGreaterEqual(apertado, board_widget.MIN_SQUARE * 8)
+        self.editor.board_toggle.invoke()
+        self.pump()
+        self.editor.board_toggle.invoke()
+        self.pump()
+        self.pump()
+        self.assertEqual(int(self.editor.board_canvas.cget("width")), apertado)
+
+    def test_the_board_canvas_resizes_within_bounds(self):
+        quadro = board_widget.BoardCanvas(self.win)
+        self.addCleanup(quadro.destroy)
+        quadro.set_fen(self.INICIAL)
+        self.assertTrue(quadro.set_square(16))
+        self.assertEqual(int(quadro.cget("width")), 128)
+        self.assertEqual(len(quadro.find_all()), 64 + 32, "redesenha no tamanho novo")
+        self.assertFalse(quadro.set_square(16), "mesmo tamanho: nada muda")
+        quadro.set_square(1)
+        self.assertEqual(quadro.square, board_widget.MIN_SQUARE)
+        quadro.set_square(500)
+        self.assertEqual(int(quadro.cget("width")), board_widget.BOARD_SIDE)
 
     def test_clearing_the_row_hides_the_board(self):
         self.abrir("com posicao")
@@ -7818,6 +8481,229 @@ class GlossaryFileRecoveryWindowTests(EditorWindowTestCase):
         self.assertIsNotNone(self.editor.import_preview_window)
         return self.editor.import_preview_window
 
+    def restore_backup_with_inline_preview(self):
+        def run(_parent, _title, work, on_success=None, on_error=None, **_kwargs):
+            task = types.SimpleNamespace(raise_if_canceled=lambda: None)
+            try:
+                value = work(task)
+            except Exception as exc:
+                if on_error is None:
+                    raise
+                on_error(exc)
+            else:
+                if on_success is not None:
+                    on_success(value)
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress", side_effect=run):
+            self.editor.restore_backup()
+
+    def test_inspect_backup_reports_counts_without_restoring(self):
+        from tradutor_pgn.command_palette import run_glossary_command
+        backup = Path(self.base) / "inspection.db"
+        self.editor.catalog.backup(str(backup))
+        before = self.editor.catalog.list_entries()
+        data = backup.read_bytes()
+        self.file_dialogs.answer = str(backup)
+        def inline(_parent, _title, work, on_success=None, **_kwargs):
+            result = work(types.SimpleNamespace(raise_if_canceled=lambda: None))
+            on_success(result)
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress", side_effect=inline), \
+             unittest.mock.patch.object(glossary_editor, "show_backup_inspection_report") as report:
+            self.assertIsNone(run_glossary_command(self.editor, "inspect_backup"))
+        text = report.call_args.args[1]
+        self.assertIn("1 entrada", text)
+        self.assertIn("SHA-256", text)
+        self.assertNotIn("rook", text)
+        self.assertEqual(self.editor.catalog.list_entries(), before)
+        self.assertEqual(backup.read_bytes(), data)
+
+    def test_canceling_backup_inspection_keeps_catalog_unchanged(self):
+        backup = Path(self.base) / "inspection.db"
+        self.editor.catalog.backup(str(backup))
+        before = self.editor.catalog.list_entries()
+        self.file_dialogs.answer = str(backup)
+        def cancel(_parent, _title, work, on_cancel=None, **_kwargs):
+            on_cancel(None)
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress", side_effect=cancel), \
+             unittest.mock.patch.object(glossary_editor, "show_backup_inspection_report") as report:
+            self.editor.inspect_glossary_backup()
+        report.assert_not_called()
+        self.assertEqual(self.editor.catalog.list_entries(), before)
+        self.assertFalse(self.editor.backup_inspection_pending)
+
+    def test_backup_inspection_manifest_can_be_saved_and_compared(self):
+        backup = Path(self.base) / "inspection.db"
+        manifest = Path(self.base) / "inspection.json"
+        self.editor.catalog.backup(str(backup))
+        inspection = self.editor.catalog.inspect_backup(str(backup))
+        window = glossary_editor.show_backup_inspection_report(self.win, "Inspeção", inspection)
+        self.addCleanup(lambda: window.win.destroy() if window.win.winfo_exists() else None)
+        self.file_dialogs.answer = str(manifest)
+        with unittest.mock.patch.object(glossary_editor.messagebox, "showinfo") as info:
+            window.save_manifest()
+            self.assertTrue(manifest.exists())
+            window.compare_manifest()
+            self.assertIn("corresponde", info.call_args.args[1].lower())
+        before = manifest.read_bytes()
+        with unittest.mock.patch.object(glossary_editor.messagebox, "showerror") as error:
+            window.save_manifest()
+        self.assertTrue(error.called)
+        self.assertEqual(manifest.read_bytes(), before)
+
+    def test_import_preview_filters_compare_conflict_but_imports_all_new_rows(self):
+        dialog = self.open_preview()
+        dialog.status_var.set("Conflitantes")
+        dialog.apply_filters()
+        text = dialog.rows_text.get("1.0", "end-1c")
+        self.assertIn("castelo", text)
+        self.assertIn("Catálogo", text)
+        self.assertIn("torre", text)
+        self.assertNotIn("cravada", text)
+        self.assertIn("todas", dialog.scope_label.cget("text").lower())
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual([e.original_text for e in self.editor.catalog.list_entries().entries], ["rook", "pin"])
+
+    def test_copy_import_report_includes_all_rows_even_when_filtered(self):
+        dialog = self.open_preview()
+        dialog.status_var.set("Conflitantes")
+        dialog.apply_filters()
+        dialog.copy_report()
+        import json
+        report = json.loads(self.root.clipboard_get())
+        self.assertEqual(report["tipo"], "previa")
+        self.assertEqual(len(report["linhas"]), 4)
+        self.assertEqual(report["contagens"]["new"], 1)
+        self.assertIn("pin", self.root.clipboard_get())
+        self.assertIn("textos completos", dialog.scope_label.cget("text"))
+        self.assertEqual(len(self.editor.catalog.list_entries().entries), 1)
+
+    def test_save_preview_report_preserves_existing_file_and_filters_are_visual(self):
+        import json
+        dialog = self.open_preview()
+        dialog.status_var.set("Conflitantes")
+        dialog.apply_filters()
+        path = Path(self.base) / "preview.json"
+        self.file_dialogs.answer = str(path)
+        dialog.save_report()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["tipo"], "previa")
+        self.assertEqual(len(data["linhas"]), 4)
+        previous = path.read_bytes()
+        dialog.save_report()
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(len(self.editor.catalog.list_entries().entries), 1)
+
+    def test_save_completed_import_report_through_palette(self):
+        import json
+        from tradutor_pgn.command_palette import run_glossary_command
+        self.assertTrue(run_glossary_command(self.editor, "save_import_report"))
+        dialog = self.open_preview()
+        dialog.confirm_button.invoke()
+        self.pump()
+        path = Path(self.base) / "completed.json"
+        self.file_dialogs.answer = str(path)
+        self.assertIsNone(run_glossary_command(self.editor, "save_import_report"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["tipo"], "importacao_concluida")
+        self.assertTrue(data["id_operacao"])
+        self.assertEqual(data["inseridas"], 1)
+        previous = path.read_bytes()
+        self.assertIsNone(run_glossary_command(self.editor, "save_import_report"))
+        self.assertEqual(path.read_bytes(), previous)
+
+    def test_completed_import_report_available_through_palette(self):
+        from tradutor_pgn.command_palette import run_glossary_command
+        import json
+        self.assertTrue(run_glossary_command(self.editor, "copy_import_report"))
+        dialog = self.open_preview()
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertIsNone(run_glossary_command(self.editor, "copy_import_report"))
+        report = json.loads(self.root.clipboard_get())
+        self.assertEqual(report["tipo"], "importacao_concluida")
+        self.assertEqual(report["inseridas"], 1)
+        self.assertTrue(report["id_operacao"])
+        self.assertEqual(report["previa"]["contagens"]["conflict"], 1)
+        self.assertEqual(report["revisao_resultante"], self.editor.catalog.list_entries().catalog_revision)
+
+    def test_import_side_by_side_navigates_filtered_rows_without_changing_import(self):
+        dialog = self.open_preview()
+        dialog.status_var.set("Conflitantes")
+        dialog.apply_filters()
+        dialog.compare_button.invoke()
+        comparison = dialog.comparison_window
+        self.pump()
+        self.assertIn("castelo", comparison.import_text.get("1.0", "end"))
+        self.assertIn("torre", comparison.references_text.get("1.0", "end"))
+        self.assertIn("1/1", comparison.position_label.cget("text"))
+        comparison.copy_comparison()
+        self.assertIn("castelo", self.root.clipboard_get())
+        self.assertIn("torre", self.root.clipboard_get())
+        comparison.close()
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual([e.original_text for e in self.editor.catalog.list_entries().entries], ["rook", "pin"])
+
+    def test_import_comparison_starts_on_page_and_navigates_captured_filter(self):
+        self.csv.write_text("original,replacement,type\n" + "".join(
+            f"termo{i:03},traducao{i:03},suggestion\n" for i in range(52)), encoding="utf-8")
+        dialog = self.open_preview()
+        dialog.next_page()
+        dialog.open_comparison()
+        comparison = dialog.comparison_window
+        self.assertIn("termo050", comparison.import_text.get("1.0", "end"))
+        comparison.next()
+        self.assertIn("termo051", comparison.import_text.get("1.0", "end"))
+        comparison.next()
+        self.assertIn("52/52", comparison.position_label.cget("text"))
+        dialog.search_var.set("sem correspondência")
+        self.assertEqual(dialog.compare_button.cget("state"), "disabled")
+        self.assertIn("termo051", comparison.import_text.get("1.0", "end"))
+        comparison.previous()
+        self.assertIn("termo050", comparison.import_text.get("1.0", "end"))
+        dialog.close()
+        self.assertTrue(comparison.closed)
+
+    def test_import_preview_search_pagination_shortcuts_and_copy(self):
+        self.csv.write_text("original,replacement,type\n" + "".join(
+            f"termo{i:03},traducao{i:03},suggestion\n" for i in range(125)), encoding="utf-8")
+        dialog = self.open_preview()
+        self.assertEqual(dialog.page_count, 3)
+        self.assertTrue(dialog.win.bind("<Alt-Right>"))
+        dialog.next_page()
+        self.assertEqual(dialog.page_index, 1)
+        dialog.copy_page()
+        copied = self.root.clipboard_get()
+        self.assertIn("termo050", copied)
+        self.assertNotIn("termo000", copied)
+        dialog.search_var.set("termo124")
+        self.pump()
+        self.assertEqual(dialog.page_count, 1)
+        self.assertIn("termo124", dialog.rows_text.get("1.0", "end-1c"))
+        dialog.clear_filters()
+        self.assertEqual(dialog.search_var.get(), "")
+        self.assertEqual(dialog.page_count, 3)
+
+    def test_import_preview_controls_fit_at_minimum_window_size(self):
+        dialog = self.open_preview()
+        dialog.win.geometry("600x350")
+        self.pump()
+        right = dialog.win.winfo_rootx() + dialog.win.winfo_width()
+        bottom = dialog.win.winfo_rooty() + dialog.win.winfo_height()
+        for control in (dialog.search_entry, dialog.status_menu, dialog.report_button, dialog.save_report_button, dialog.previous_button,
+                        dialog.next_button, dialog.clear_button, dialog.copy_button, dialog.confirm_button):
+            self.assertLessEqual(control.winfo_rootx() + control.winfo_width(), right)
+            self.assertLessEqual(control.winfo_rooty() + control.winfo_height(), bottom)
+        self.assertLessEqual(dialog.next_button.winfo_rootx() + dialog.next_button.winfo_width(),
+                             dialog.save_report_button.winfo_rootx())
+
+    def test_canceling_save_report_creates_no_file_and_keeps_preview(self):
+        dialog = self.open_preview()
+        self.file_dialogs.answer = ""
+        self.assertFalse(dialog.save_report())
+        self.assertFalse(dialog.closed)
+        self.assertEqual(len(self.editor.catalog.list_entries().entries), 1)
+
     def test_csv_requires_line_preview_and_applies_only_confirmed_new_rows(self):
         before = self.editor.catalog.list_entries()
         dialog = self.open_preview()
@@ -7866,6 +8752,7 @@ class GlossaryFileRecoveryWindowTests(EditorWindowTestCase):
         self.assertTrue(self.editor.state.dirty)
         self.assertEqual(self.editor.state.catalog_revision, 1)
         self.assertIn("Conflito de revisão", self.dialogs.titles("askyesno"))
+        self.assertIsNone(self.editor.last_import_result)
 
     def test_declining_discard_of_draft_typed_during_preview_prevents_import(self):
         dialog = self.open_preview()
@@ -7896,7 +8783,13 @@ class GlossaryFileRecoveryWindowTests(EditorWindowTestCase):
         other.set_text(other.new_text, "rascunho antigo")
         other.mark_dirty()
         self.file_dialogs.answer = str(backup)
-        self.editor.restore_backup()
+        self.restore_backup_with_inline_preview()
+        self.pump()
+        self.assertIsNotNone(self.editor.restore_preview_window)
+        with unittest.mock.patch.object(glossary_editor, "create_glossary_backup",
+                                        wraps=glossary_editor.create_glossary_backup) as safety_backup:
+            self.editor.restore_preview_window.confirm_button.invoke()
+        safety_backup.assert_called_once_with(protect=(str(backup),), prune=False)
         self.pump()
         for window in (self.editor, other):
             self.assertEqual([e.original_text for e in window.state.snapshot.entries], ["rook"])
@@ -7908,17 +8801,133 @@ class GlossaryFileRecoveryWindowTests(EditorWindowTestCase):
             })
         self.assertEqual(self.editor.catalog.list_entries().catalog_revision, 3)
 
+    def test_restore_preview_compares_sides_and_cancel_preserves_catalog(self):
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.editor.catalog.add(GlossaryEntryDraft("pin", "cravada"), 1)
+        self.editor.reload_all()
+        before = self.editor.catalog.list_entries()
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        self.pump()
+        dialog = self.editor.restore_preview_window
+        self.assertIsNotNone(dialog)
+        self.assertIn("pin", dialog.current_text.get("1.0", "end-1c"))
+        self.assertIn("ausente", dialog.backup_text.get("1.0", "end-1c").lower())
+        dialog.cancel_button.invoke()
+        self.assertEqual(self.editor.catalog.list_entries(), before)
+
+    def test_restore_preview_filters_and_copies_summary_without_exposing_entry_text(self):
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.editor.catalog.add(GlossaryEntryDraft("termo privado", "tradução"), 1)
+        self.editor.reload_all()
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        dialog = self.editor.restore_preview_window
+        dialog.status_var.set("Removidas")
+        dialog.search_var.set("privado")
+        self.pump()
+        self.assertIn("termo privado", dialog.current_text.get("1.0", "end-1c"))
+        dialog.copy_summary()
+        summary = self.root.clipboard_get()
+        self.assertIn("Removidas: 1", summary)
+        self.assertNotIn("termo privado", summary)
+        dialog.clear_filters()
+        self.assertEqual(dialog.status_var.get(), "Todas")
+        self.assertEqual(dialog.search_var.get(), "")
+        dialog.cancel_button.invoke()
+
+    def test_restore_preview_not_started_twice_while_pending(self):
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.file_dialogs.answer = str(backup)
+        with unittest.mock.patch.object(glossary_editor, "run_with_progress") as run:
+            self.editor.restore_backup()
+            self.editor.restore_backup()
+        run.assert_called_once()
+        self.assertTrue(self.editor.restore_preview_pending)
+
+    def test_restore_preview_rejects_backup_modified_after_display(self):
+        from tradutor_pgn.glossary_catalog import GlossaryCatalog, GlossaryEntryDraft
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        self.pump()
+        dialog = self.editor.restore_preview_window
+        before = self.editor.catalog.list_entries()
+        GlossaryCatalog(str(backup)).add(GlossaryEntryDraft("pin", "cravada"), 1)
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual(self.editor.catalog.list_entries(), before)
+        self.assertTrue(self.dialogs.messages("error"))
+
+    def test_restore_preview_refuses_concurrent_catalog_change(self):
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        dialog = self.editor.restore_preview_window
+        self.editor.catalog.add(GlossaryEntryDraft("pin", "cravada"), 1)
+        before = self.editor.catalog.list_entries()
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual(self.editor.catalog.list_entries(), before)
+        self.assertIn("Conflito de revisão", self.dialogs.titles("askyesno"))
+
+    def test_restore_preview_filter_does_not_limit_replacement(self):
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        for index in range(25):
+            self.editor.catalog.add(GlossaryEntryDraft(f"novo {index}", "termo"), index + 1)
+        self.editor.reload_all()
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        dialog = self.editor.restore_preview_window
+        self.assertEqual(dialog.page_count, 2)
+        self.assertTrue(dialog.win.bind("<Alt-Right>"))
+        dialog.current_text.yview_moveto(1.0)
+        self.pump()
+        self.assertAlmostEqual(dialog.current_text.yview()[0], dialog.backup_text.yview()[0], places=2)
+        dialog.next_page()
+        self.assertEqual(dialog.page_index, 1)
+        dialog.search_var.set("inexistente")
+        self.pump()
+        self.assertEqual(dialog.page_count, 0)
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual([entry.original_text for entry in self.editor.catalog.list_entries().entries], ["rook"])
+
+    def test_restore_preview_preserves_draft_typed_after_preview_when_discard_declined(self):
+        backup = Path(self.base) / "snapshot.db"
+        self.editor.catalog.backup(str(backup))
+        self.file_dialogs.answer = str(backup)
+        self.restore_backup_with_inline_preview()
+        dialog = self.editor.restore_preview_window
+        self.editor.set_text(self.editor.new_text, "rascunho novo")
+        self.editor.mark_dirty()
+        self.dialogs.askyesno_result = False
+        dialog.confirm_button.invoke()
+        self.assertTrue(self.editor.state.dirty)
+        self.assertEqual(self.editor.current_pair()[1], "rascunho novo")
+        self.assertEqual(self.editor.catalog.list_entries().catalog_revision, 1)
+
     def test_restore_confirmation_uses_displayed_revision_and_reports_invalid_backup(self):
         from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
         backup = Path(self.base) / "snapshot.db"
         self.editor.catalog.backup(str(backup))
         self.editor.catalog.add(GlossaryEntryDraft("pin", "cravada"), 1)
         self.file_dialogs.answer = str(backup)
-        self.editor.restore_backup()
+        self.restore_backup_with_inline_preview()
         self.assertIn("Conflito de revisão", self.dialogs.titles("askyesno"))
         self.assertEqual(len(self.editor.catalog.list_entries().entries), 2)
         backup.write_bytes(b"corrupt")
-        self.editor.restore_backup()
+        self.restore_backup_with_inline_preview()
         self.assertTrue(self.dialogs.messages("error"))
         self.assertEqual(len(self.editor.catalog.list_entries().entries), 2)
 
@@ -8102,3 +9111,33 @@ class ReviewStatusShortcutTests(EditorWindowTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GlossaryMirrorReviewWindowTests(GlossaryFileRecoveryWindowTests):
+    def test_existing_only_external_mirror_can_be_reviewed_and_synchronized(self):
+        self.editor.catalog.initialize()
+        self.dialogs.askyesno_result = True
+        with open(self.glossary_path, 'a', encoding='utf-8') as external:
+            external.write('\n# external edit\n')
+        original = Path(self.glossary_path).read_bytes()
+        dialog = self.open_preview(self.glossary_path)
+        self.assertEqual(dialog.confirm_button.cget('state'), 'normal')
+        dialog.confirm_button.invoke()
+        self.pump()
+        backups = list(Path(self.base).glob('Substituicoes.txt.revisao-*.bak'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+        self.assertFalse(self.editor.catalog.initialize().mirror_pending)
+
+    def test_new_external_entries_are_imported_before_sync(self):
+        self.editor.catalog.initialize()
+        self.dialogs.askyesno_result = True
+        path = Path(self.glossary_path)
+        external = "substituicoes = [('rook', 'torre', 'suggestion', 0, 'pt'), ('pin', 'cravada')]\n"
+        path.write_text(external, encoding='utf-8')
+        dialog = self.open_preview(path)
+        dialog.confirm_button.invoke()
+        self.pump()
+        self.assertEqual([e.original_text for e in self.editor.catalog.list_entries().entries], ['rook', 'pin'])
+        self.assertEqual(list(Path(self.base).glob('Substituicoes.txt.revisao-*.bak'))[0].read_text(encoding='utf-8'), external)
+        self.assertFalse(self.editor.catalog.initialize().mirror_pending)

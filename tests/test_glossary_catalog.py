@@ -561,6 +561,40 @@ class GlossaryCatalogImportTests(unittest.TestCase):
             ("junk", "cleanup", "", 4),
         ])
 
+    def test_preview_identifies_catalog_and_prior_import_references(self):
+        before = self.catalog.list_entries()
+        preview = self.catalog.preview_import([
+            ("rook", "torre", "suggestion", 9, "pt"),
+            ("rook", "castelo", "suggestion", 0, "pt"),
+            ("pin", "cravada", "suggestion", 3, "pt"),
+            ("pin", "pregadura", "suggestion", 0, "pt"),
+        ])
+        duplicate, conflict, _new, internal_conflict = preview.rows
+        self.assertEqual(duplicate.references[0].origin, "catalog")
+        self.assertEqual(duplicate.references[0].entry.replacement_text, "torre")
+        self.assertEqual(conflict.references[0].entry.replacement_text, "torre")
+        self.assertEqual(internal_conflict.references[0].origin, "import")
+        self.assertEqual(internal_conflict.references[0].line_number, 3)
+        self.assertEqual(internal_conflict.references[0].entry.replacement_text, "cravada")
+        self.assertEqual(self.catalog.list_entries(), before)
+
+    def test_preview_bounds_conflict_references_and_counts_omissions(self):
+        entries = tuple(glossary_catalog.GlossaryEntry(str(i), "rook", f"torre {i}", scope="pt")
+                        for i in range(15))
+        snapshot = glossary_catalog.CatalogSnapshot(entries, 2)
+        result = glossary_catalog.GlossaryCatalog._preview_import([("rook", "castelo", "suggestion", 0, "pt")], snapshot)
+        self.assertEqual(result.rows[0].status, "conflict")
+        self.assertEqual(len(result.rows[0].references), 10)
+        self.assertEqual(result.rows[0].references_omitted, 5)
+
+    def test_repeated_conflicting_import_lines_are_not_treated_as_accepted_rows(self):
+        preview = self.catalog.preview_import([
+            ("rook", "castelo", "suggestion", 0, "pt"),
+            ("rook", "castelo", "suggestion", 0, "pt"),
+        ])
+        self.assertEqual([row.status for row in preview.rows], ["conflict", "conflict"])
+        self.assertTrue(all(row.references[0].origin == "catalog" for row in preview.rows))
+
     def test_stale_preview_rejects_whole_import_even_when_it_would_insert_nothing(self):
         rows = [("pin", "cravada"), ("bishop", "bispo")]
         preview = self.catalog.preview_import(rows)
@@ -603,6 +637,90 @@ class GlossaryCatalogRecoveryTests(unittest.TestCase):
 
     def backup(self):
         return self.catalog.backup(str(self.backup_path))
+
+    def test_restore_preview_compares_backup_without_changing_either_database(self):
+        self.backup()
+        self.catalog.update(self.entry.stable_id, self.entry.revision,
+                            glossary_catalog.GlossaryEntryChanges(replacement_text="castelo"))
+        self.catalog.add(glossary_catalog.GlossaryEntryDraft("bishop", "bispo"), 3)
+        current = self.catalog.list_entries()
+        before_backup = self.backup_path.read_bytes()
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        self.assertEqual(preview.current.catalog_revision, current.catalog_revision)
+        self.assertEqual(len(preview.added), 0)
+        self.assertEqual(len(preview.removed), 1)
+        self.assertEqual(len(preview.changed), 1)
+        self.assertEqual(preview.changed[0][0].replacement_text, "castelo")
+        self.assertEqual(preview.changed[0][1].replacement_text, "torre")
+        self.assertEqual(self.catalog.list_entries(), current)
+        self.assertEqual(self.backup_path.read_bytes(), before_backup)
+
+    def test_restore_refuses_backup_changed_after_preview(self):
+        self.backup()
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        backup = glossary_catalog.GlossaryCatalog(str(self.backup_path))
+        backup.add(glossary_catalog.GlossaryEntryDraft("bishop", "bispo"), 2)
+        before = self.catalog.list_entries()
+        with self.assertRaises(ValueError):
+            self.catalog.restore(str(self.backup_path), before.catalog_revision,
+                                 expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual(self.catalog.list_entries(), before)
+
+    def test_restore_accepts_unchanged_validated_backup_after_preview(self):
+        self.backup()
+        self.catalog.add(glossary_catalog.GlossaryEntryDraft("bishop", "bispo"), 2)
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        result = self.catalog.restore(str(self.backup_path), preview.current.catalog_revision,
+                                      expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual([entry.original_text for entry in result.snapshot.entries], ["rook"])
+
+    def test_restore_rejects_metadata_change_after_preview(self):
+        self.backup()
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("INSERT INTO glossary_metadata(key, value) VALUES ('custom_test', 'changed')")
+        before = self.catalog.list_entries()
+        with self.assertRaises(ValueError):
+            self.catalog.restore(str(self.backup_path), before.catalog_revision,
+                                 expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual(self.catalog.list_entries(), before)
+
+    def test_restore_fingerprint_covers_text_after_nul_character(self):
+        self.backup()
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("UPDATE glossary_entries SET replacement_text = ?", ("torre\0um",))
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("UPDATE glossary_entries SET replacement_text = ?", ("torre\0dois",))
+        before = self.catalog.list_entries()
+        with self.assertRaises(ValueError):
+            self.catalog.restore(str(self.backup_path), before.catalog_revision,
+                                 expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual(self.catalog.list_entries(), before)
+
+    def test_restore_fingerprint_covers_metadata_after_nul_character(self):
+        self.backup()
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("INSERT INTO glossary_metadata(key, value) VALUES (?, ?)", ("test", "um\0primeiro"))
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("UPDATE glossary_metadata SET value = ? WHERE key = ?", ("um\0segundo", "test"))
+        before = self.catalog.list_entries()
+        with self.assertRaises(ValueError):
+            self.catalog.restore(str(self.backup_path), before.catalog_revision,
+                                 expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual(self.catalog.list_entries(), before)
+
+    def test_restore_fingerprint_covers_sqlite_sequence(self):
+        self.backup()
+        preview = self.catalog.preview_restore(str(self.backup_path))
+        with closing(sqlite3.connect(self.backup_path)) as conn, conn:
+            conn.execute("UPDATE sqlite_sequence SET seq = seq + 100 WHERE name = 'glossary_entries'")
+        before = self.catalog.list_entries()
+        with self.assertRaises(ValueError):
+            self.catalog.restore(str(self.backup_path), before.catalog_revision,
+                                 expected_backup_fingerprint=preview.backup_fingerprint)
+        self.assertEqual(self.catalog.list_entries(), before)
 
     def test_backup_captures_committed_wal_with_active_reader_and_preserves_source(self):
         with closing(sqlite3.connect(self.catalog.db_path)) as active:
@@ -1206,3 +1324,23 @@ class GlossaryCatalogMigrationTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         stable_id = entries[0].stable_id
         self.assertEqual([entry.stable_id for entry in self.catalog().list_entries().entries], [stable_id])
+
+class GlossaryMirrorResolutionTests(GlossaryCatalogMirrorTests):
+    def test_confirmed_resolution_saves_external_copy_and_resynchronizes(self):
+        self.path.write_text("substituicoes = [('old', 'antigo')]\n", encoding='utf-8')
+        self.catalog.migrate_legacy(lambda: glossario._load_glossary_entry_details_from_file(str(self.path)))
+        external = b"substituicoes = [('external', 'externo')]\n"
+        self.path.write_bytes(external)
+        digest = hashlib.sha256(external).hexdigest()
+        result = self.catalog.accept_external_mirror(digest, self.catalog.list_entries().catalog_revision)
+        self.assertFalse(result.mirror_pending)
+        self.assertEqual(Path(result.backup_path).read_bytes(), external)
+        self.assertEqual(self.catalog.initialize().mirror_pending, False)
+
+    def test_resolution_rejects_file_changed_after_preview(self):
+        self.path.write_text("substituicoes = [('old', 'antigo')]\n", encoding='utf-8')
+        self.catalog.migrate_legacy(lambda: glossario._load_glossary_entry_details_from_file(str(self.path)))
+        self.path.write_text("other", encoding='utf-8')
+        with self.assertRaises(ValueError):
+            self.catalog.accept_external_mirror('0' * 64, self.catalog.list_entries().catalog_revision)
+        self.assertEqual(self.path.read_text(encoding='utf-8'), 'other')

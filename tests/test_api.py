@@ -37,7 +37,7 @@ class TranslationApiTests(unittest.TestCase):
             def __init__(self):
                 self.calls = []
 
-            def get(self, url, params=None, timeout=None):
+            def get(self, url, params=None, timeout=None, allow_redirects=None):
                 self.calls.append((url, params, timeout))
                 return FakeResponse()
 
@@ -69,7 +69,7 @@ class CancelReachesTheRetryLoopTests(unittest.TestCase):
             self.status = status
             self.ligar_flag = ligar_flag
 
-        def get(self, _url, params=None, timeout=None):
+        def get(self, _url, params=None, timeout=None, allow_redirects=None):
             self.chamadas += 1
             if self.ligar_flag is not None:
                 self.ligar_flag.set()
@@ -136,7 +136,11 @@ class CancelReachesTheRetryLoopTests(unittest.TestCase):
         flag = threading.Event()
         sessao = self.SessaoQueFalha()
         # O cancelamento acontece enquanto o programa dorme entre as tentativas.
-        translation_api.time.sleep = lambda _s: flag.set()
+        def cancel_during_wait(_seconds):
+            flag.set()
+            return True
+
+        flag.wait = cancel_during_wait
 
         resultado = translation_api.translate_text_chunk(
             "Hello", "pt", session=sessao, cancel_flag=flag

@@ -225,7 +225,7 @@ class FakeSession:
         self.script = list(script)
         self.calls = []
 
-    def get(self, url, params=None, timeout=None):
+    def get(self, url, params=None, timeout=None, allow_redirects=None):
         self.calls.append({"url": url, "params": params, "timeout": timeout})
         item = self.script.pop(0) if self.script else FakeResponse(200, [[["", ""]]])
         if isinstance(item, Exception):
