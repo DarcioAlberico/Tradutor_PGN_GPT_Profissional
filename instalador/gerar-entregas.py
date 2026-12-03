@@ -3,6 +3,7 @@
 
     python instalador/gerar-entregas.py            # executavel, instalador e portatil
     python instalador/gerar-entregas.py --so-exe   # so o dist/ do PyInstaller
+    python instalador/gerar-entregas.py --uso-interno  # dist/ com o LanguageTool sem aprovacao de licencas; nao distribuir
     python instalador/gerar-entregas.py --sem-google-experimental  # desabilita ambos os motores não oficiais
 
 Tres passos, nesta ordem, parando no primeiro que falhar:
@@ -78,8 +79,17 @@ def _assinatura(caminho):
 
 def main(argv):
     inicio = time.time()
+    # Build de USO INTERNO: o executavel com o LanguageTool para testar nesta
+    # maquina enquanto a redistribuicao dele nao foi aprovada
+    # (`recursos/languagetool-release-approval.json`). So a aprovacao de
+    # licencas deixa de ser exigida — hashes, inventario e a lista do que pode
+    # ir na pasta continuam conferidos — e por isso ele nunca vira instalador
+    # nem zip: o que nao pode ser redistribuido nao sai empacotado para isso.
+    interno = "--uso-interno" in argv
+    if interno:
+        argv = [*argv, "--so-exe"]
     try:
-        validate_bundle(Path(RAIZ) / "build/vendor", allow_jdk=True)
+        validate_bundle(Path(RAIZ) / "build/vendor", allow_jdk=True, release=not interno)
     except (OSError, ValueError, KeyError) as exc:
         print(f"ERRO: recursos offline indisponiveis: {exc}")
         print("Prepare com: python ferramentas/preparar_languagetool.py fetch e runtime.")
@@ -92,6 +102,7 @@ def main(argv):
     provenance = build_provenance(RAIZ, __version__) if "--so-exe" not in argv else None
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=AMBIENTE)
     env["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] = "1" if "--sem-google-experimental" in argv else "0"
+    env["PGN_BUILD_USO_INTERNO"] = "1" if interno else "0"
     # Um `.venv` ativado deixa o VIRTUAL_ENV apontando para ele, e o uv avisa
     # que vai ignora-lo. Tirar a variavel so tira o aviso.
     env.pop("VIRTUAL_ENV", None)
@@ -103,9 +114,12 @@ def main(argv):
     )
     if not os.path.isfile(EXE):
         raise SystemExit(f"\nFALHOU: o PyInstaller terminou sem gerar {EXE}")
-    validate_distribution(Path(EXE).parent)
+    validate_distribution(Path(EXE).parent, release=not interno)
     if "--so-exe" in argv:
         print(f"\nPronto: {os.path.dirname(EXE)}")
+        if interno:
+            print("USO INTERNO: a redistribuicao do LanguageTool nao foi aprovada.")
+            print("Nao distribua esta pasta; instalador e zip nao foram gerados.")
         return 0
 
     iscc = _iscc()

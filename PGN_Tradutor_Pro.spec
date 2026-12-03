@@ -35,8 +35,12 @@ import shutil
 
 # Falha antes da analise se faltar recurso, checksum ou auditoria de licencas.
 # O JDK de build fica fora; somente a lista validada vai para _internal/.
+# `PGN_BUILD_USO_INTERNO=1` vem so do `gerar-entregas.py --uso-interno`, que
+# nunca empacota instalador nem zip: e o unico caso em que a aprovacao de
+# licencas do LanguageTool deixa de ser exigida.
 OFFLINE_DATAS = runpy.run_path("ferramentas/preparar_languagetool.py")["bundle_datas"](
-    Path("build/vendor").resolve()
+    Path("build/vendor").resolve(),
+    release=os.environ.get("PGN_BUILD_USO_INTERNO") != "1",
 )
 
 # A versao sai do codigo, e nao daqui. Lida por regex e nao por `import` porque o

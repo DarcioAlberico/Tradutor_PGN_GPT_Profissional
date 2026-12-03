@@ -320,17 +320,17 @@ def validate_bundle(root: Path, *, allow_jdk: bool = False, release: bool = True
             raise ValueError(f"forbidden bundle resource: {name}")
 
 
-def bundle_datas(vendor: Path = VENDOR) -> list[tuple[str, str]]:
+def bundle_datas(vendor: Path = VENDOR, *, release: bool = True) -> list[tuple[str, str]]:
     """PyInstaller data destinations match Task 4's resource resolver."""
-    validate_bundle(vendor, allow_jdk=True)
+    validate_bundle(vendor, allow_jdk=True, release=release)
     return [(str(vendor / name), str(PurePosixPath(name).parent))
             for name in [*_inventory(vendor), MANIFEST]]
 
 
-def validate_distribution(dist: Path) -> None:
+def validate_distribution(dist: Path, *, release: bool = True) -> None:
     if {p.name for p in dist.iterdir()} != {"PGN_Tradutor_Pro.exe", "_internal"}:
         raise ValueError("unexpected application distribution entries")
-    validate_bundle(dist / "_internal", application=True)
+    validate_bundle(dist / "_internal", application=True, release=release)
 
 
 def fetch(vendor: Path = VENDOR, cache: Path = CACHE) -> None:

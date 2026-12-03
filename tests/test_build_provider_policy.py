@@ -78,6 +78,42 @@ def test_delivery_script_passes_build_flag_to_pyinstaller(monkeypatch, args, exp
     assert calls[0][2]["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] == expected
 
 
+@pytest.mark.parametrize("args,release,empacota", [([], True, True), (["--uso-interno"], False, False)])
+def test_internal_build_skips_only_license_approval_and_never_packages(monkeypatch, args, release, empacota):
+    """`--uso-interno` leva o LanguageTool sem a aprovacao de redistribuicao,
+    e por isso nunca vira instalador nem zip; o build normal segue exigindo-a."""
+    path = Path(__file__).resolve().parents[1] / "instalador" / "gerar-entregas.py"
+    spec = importlib.util.spec_from_file_location("gerar_entregas_interno", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    passos, aprovacao = [], []
+    monkeypatch.setattr(module.shutil, "which", lambda _name: "uv")
+    monkeypatch.setattr(module.os.path, "isfile", lambda _path: True)
+    monkeypatch.setattr(module, "_iscc", lambda: "ISCC.exe")
+    monkeypatch.setattr(module, "build_provenance", lambda *_a: {})
+
+    class Parou(Exception):
+        pass
+
+    def rodar(name, command, env=None):
+        passos.append(name)
+        if env is not None:
+            assert env["PGN_BUILD_USO_INTERNO"] == ("0" if release else "1")
+        if name.startswith("portatil"):
+            raise Parou()
+
+    monkeypatch.setattr(module, "_rodar", rodar)
+    monkeypatch.setattr(module, "validate_bundle", lambda *_a, **k: aprovacao.append(k.get("release", True)))
+    monkeypatch.setattr(module, "validate_distribution", lambda *_a, **k: aprovacao.append(k.get("release", True)))
+    if empacota:
+        with pytest.raises(Parou):
+            module.main(args)
+    else:
+        assert module.main(args) == 0
+    assert aprovacao == [release, release]
+    assert any(p.startswith("portatil") for p in passos) is empacota
+
+
 @pytest.mark.parametrize("flag,enabled", [("0", True), ("1", False)])
 def test_spec_embeds_selected_policy_in_package(tmp_path, monkeypatch, flag, enabled):
     spec_path = Path(__file__).resolve().parents[1] / "PGN_Tradutor_Pro.spec"
@@ -86,7 +122,7 @@ def test_spec_embeds_selected_policy_in_package(tmp_path, monkeypatch, flag, ena
     (tmp_path / "tradutor_pgn" / "__init__.py").write_text('__version__ = "1.2.3"', encoding="utf-8")
     (tmp_path / "ferramentas").mkdir()
     (tmp_path / "ferramentas" / "preparar_languagetool.py").write_text(
-        "def bundle_datas(_vendor):\n    return []\n", encoding="utf-8")
+        "def bundle_datas(_vendor, release=True):\n    return []\n", encoding="utf-8")
     monkeypatch.setenv("PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE", flag)
     hooks = ModuleType("PyInstaller.utils.hooks")
     hooks.collect_all = lambda _package: ([], [], [])
