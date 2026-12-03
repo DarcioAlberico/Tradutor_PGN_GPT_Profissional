@@ -333,6 +333,82 @@ def validate_distribution(dist: Path, *, release: bool = True) -> None:
     validate_bundle(dist / "_internal", application=True, release=release)
 
 
+# O assistente de escrita so pede pt-BR (`languagetool_client`), e o pacote
+# oficial traz 30 idiomas: ~270 dos 386 MB, e quase tudo o que a revisao de
+# licencas tinha de decidir (as tres GPL e as Creative Commons sao dicionarios
+# de outros idiomas). Fica o nucleo e o portugues; saem tambem as bibliotecas
+# de teste, que nao rodam no programa.
+KEEP_LANGUAGES = frozenset({"pt"})
+# Registrados sem dicionario, porque o servidor os exige (medido em
+# 2026-12-03): o detector de palavras comuns pede es e ca ao iniciar (desempata
+# pt/es/ca) — so com pt o servidor nem sobe —, e um texto vazio, que e a
+# verificacao de saude do `languagetool_process`, cai no en e recebe HTTP 400
+# sem ele. Ficam o codigo e os recursos pequenos deles; os dicionarios
+# (`spanish-pos-dict`, `catalan-pos-dict` — este GPL —, `english-pos-dict`)
+# saem.
+SUPPORT_LANGUAGES = frozenset({"es", "ca", "en"})
+# Dicionarios que o portugues usa de verdade: a desambiguacao do pt chama o
+# `IsEnglishWordFilter`, que le o `english-pos-dict` (LGPL-2.1, como o
+# LanguageTool) — sem ele, "Os cavalos branco." da HTTP 500 (2026-12-03).
+DICTIONARY_LANGUAGES = KEEP_LANGUAGES | {"en"}
+LANGUAGE_DIRS = ("resource", "rules", "tagging", "synthesis", "tokenizers")
+_LANGUAGE_CODE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9-]+)?")
+TEST_JARS = frozenset({"junit.jar", "hamcrest-core.jar", "languagetool-core-tests.jar"})
+# Dados de outros idiomas fora de org/languagetool/resource/<idioma>/.
+OTHER_LANGUAGE_JARS = frozenset({
+    "morfologik-ukrainian-lt.jar", "morfologik-crh-lt.jar", "morphology-el.jar", "lucene-gosen-ipadic.jar",
+})
+LANGUAGE_REGISTRY = "META-INF/org/languagetool/language-module.properties"
+# Como cada idioma mantido aparece nas classes do registro.
+LANGUAGE_CLASS_MARKS = {"pt": ".Portuguese,", "es": ".Spanish,", "ca": ".Catalan,", "en": ".English,"}
+
+
+def _resource_only_language(jar: Path) -> str | None:
+    """The language of a jar that holds only org/languagetool/resource/<lang>/ data."""
+    languages = set()
+    with zipfile.ZipFile(jar) as zipped:
+        for name in zipped.namelist():
+            if name.endswith("/") or name.startswith("META-INF/"):
+                continue
+            parts = name.split("/")
+            if parts[:3] != ["org", "languagetool", "resource"] or len(parts) < 5:
+                return None
+            languages.add(parts[3])
+    return languages.pop() if len(languages) == 1 else None
+
+
+def prune_languages(languagetool: Path, keep: frozenset[str] = KEEP_LANGUAGES,
+                    support: frozenset[str] = SUPPORT_LANGUAGES) -> list[str]:
+    """Remove the other languages and the test libraries; return what went."""
+    removed = []
+    registered = keep | support
+    for kind in LANGUAGE_DIRS:
+        base = languagetool / "org" / "languagetool" / kind
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir()):
+            if entry.is_dir() and _LANGUAGE_CODE.fullmatch(entry.name) and entry.name not in registered:
+                shutil.rmtree(entry)
+                removed.append(entry.relative_to(languagetool).as_posix())
+    libs = languagetool / "libs"
+    for jar in sorted(libs.glob("*.jar")) if libs.is_dir() else []:
+        language = _resource_only_language(jar)
+        if (jar.name in TEST_JARS or jar.name in OTHER_LANGUAGE_JARS
+                or (language and language not in keep | (DICTIONARY_LANGUAGES & registered))):
+            jar.unlink()
+            removed.append(jar.relative_to(languagetool).as_posix())
+    registry = languagetool / LANGUAGE_REGISTRY
+    if registry.is_file():
+        lines = registry.read_text(encoding="utf-8").splitlines()
+        marks = [LANGUAGE_CLASS_MARKS[code] for code in registered]
+        kept = [line for line in lines if not line.startswith("languageClasses=")
+                or any(mark in line for mark in marks)]
+        if not any(line.startswith("languageClasses=") for line in kept):
+            raise ValueError("language registry would be left without a language")
+        registry.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    return removed
+
+
 def fetch(vendor: Path = VENDOR, cache: Path = CACHE) -> None:
     lock = load_lock()
     vendor.parent.mkdir(parents=True, exist_ok=True)
@@ -342,6 +418,8 @@ def fetch(vendor: Path = VENDOR, cache: Path = CACHE) -> None:
         for name, package in lock["packages"].items():
             archive = download(package, cache)
             extract_zip(archive, staged / name, package)
+            if name == "languagetool":
+                prune_languages(staged / name)
         shutil.copytree(ROOT / "LICENSES", staged / "LICENSES")
         shutil.copyfile(LOCK, staged / "languagetool-lock.json")
         shutil.copyfile(APPROVAL, staged / "release-approval.json")

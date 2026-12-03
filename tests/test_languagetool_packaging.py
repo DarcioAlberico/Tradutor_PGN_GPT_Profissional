@@ -467,3 +467,56 @@ def test_approval_requires_a_separate_decision_for_each_legal_part(tmp_path, par
     packaging.write_manifest(root)
     with pytest.raises(ValueError, match="component approval"):
         packaging.validate_bundle(root)
+
+
+def _jar(path, names):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as zipped:
+        zipped.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+        for name in names:
+            zipped.writestr(name, b"x")
+
+
+def test_prune_keeps_portuguese_and_what_the_server_requires(tmp_path):
+    """Only pt is used; es, ca and en stay registered (the server asks for them)
+    and the English dictionary stays (pt disambiguation reads it). Measured on
+    LanguageTool 6.6 in 2026-12-03: 386 MB down to 138 MB."""
+    lt = tmp_path / "languagetool"
+    for kind in ("resource", "rules", "tagging"):
+        for code in ("pt", "es", "ca", "en", "de", "de-DE-x-simple-language", "uk"):
+            (lt / "org/languagetool" / kind / code).mkdir(parents=True)
+    (lt / "org/languagetool/tagging/disambiguation").mkdir()
+    res = "org/languagetool/resource/{}/x.dict"
+    for code in ("pt", "en", "es", "ca", "de"):
+        _jar(lt / "libs" / f"{code}-pos-dict.jar", [res.format(code)])
+    for name in ("languagetool-core.jar", "junit.jar", "languagetool-core-tests.jar", "morfologik-ukrainian-lt.jar"):
+        _jar(lt / "libs" / name, ["org/languagetool/Core.class"])
+    registry = lt / packaging.LANGUAGE_REGISTRY
+    registry.parent.mkdir(parents=True)
+    registry.write_text(
+        "# aggregated\n"
+        "languageClasses=org.languagetool.language.Portuguese,org.languagetool.language.BrazilianPortuguese\n"
+        "languageClasses=org.languagetool.language.Spanish,org.languagetool.language.SpanishVoseo\n"
+        "languageClasses=org.languagetool.language.Catalan,org.languagetool.language.ValencianCatalan\n"
+        "languageClasses=org.languagetool.language.English,org.languagetool.language.AmericanEnglish\n"
+        "languageClasses=org.languagetool.language.German,org.languagetool.language.GermanyGerman\n"
+        "languageClasses=org.languagetool.language.PortugalPortuguese\n",
+        encoding="utf-8")
+
+    packaging.prune_languages(lt)
+
+    for kind in ("resource", "rules", "tagging"):
+        assert sorted(p.name for p in (lt / "org/languagetool" / kind).iterdir()) == (
+            ["ca", "disambiguation", "en", "es", "pt"] if kind == "tagging" else ["ca", "en", "es", "pt"])
+    assert sorted(p.name for p in (lt / "libs").iterdir()) == ["en-pos-dict.jar", "languagetool-core.jar", "pt-pos-dict.jar"]
+    classes = [line for line in registry.read_text(encoding="utf-8").splitlines() if line.startswith("languageClasses=")]
+    assert [line.split(".")[3].split(",")[0] for line in classes] == ["Portuguese", "Spanish", "Catalan", "English"]
+
+
+def test_prune_refuses_to_leave_the_registry_without_a_language(tmp_path):
+    lt = tmp_path / "languagetool"
+    registry = lt / packaging.LANGUAGE_REGISTRY
+    registry.parent.mkdir(parents=True)
+    registry.write_text("languageClasses=org.languagetool.language.German,org.languagetool.language.X\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        packaging.prune_languages(lt)
