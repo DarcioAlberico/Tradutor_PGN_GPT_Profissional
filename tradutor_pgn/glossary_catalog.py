@@ -461,11 +461,43 @@ class GlossaryCatalog:
             (key, value),
         )
 
+    @staticmethod
+    def _scope_inferred_from_entries(conn: sqlite3.Connection) -> str:
+        """The language most entries carry, or global when none dominates.
+
+        The migration writes the scope each rule inherits from `escopo = 'pt'`
+        on the rule itself, so a catalog whose file declared a language shows it
+        on most of its entries even when the metadata lost it.
+        """
+        total = conn.execute("SELECT COUNT(*) FROM glossary_entries").fetchone()[0]
+        row = conn.execute(
+            "SELECT scope, COUNT(*) FROM glossary_entries WHERE scope <> ? "
+            "GROUP BY scope ORDER BY COUNT(*) DESC LIMIT 1",
+            (GLOSSARY_SCOPE_ALL,),
+        ).fetchone()
+        if row is None or row[1] * 2 <= total:
+            return GLOSSARY_SCOPE_ALL
+        return _validated_scope(row[0])
+
     def _ensure_default_scope(self, conn: sqlite3.Connection) -> None:
-        """Upgrade old V2 metadata using only a verified canonical mirror."""
-        if self._metadata(conn, "default_scope") is not None:
+        """Give the catalog its default scope, and repair one lost to the fallback.
+
+        The verified canonical mirror says it best. Without it (edited, missing),
+        the entries say it: falling back to global, as this did until 2026-12-03,
+        dropped the `escopo = 'pt'` header from every export and made each rule
+        added afterwards apply to all seven languages (98 rules on the
+        development catalog). A global default over a catalog whose rules are
+        mostly one language is that same loss, and is repaired the same way;
+        no stored rule changes scope — only the header and new rules do.
+        """
+        stored = self._metadata(conn, "default_scope")
+        if stored is not None:
+            if stored == GLOSSARY_SCOPE_ALL:
+                inferred = self._scope_inferred_from_entries(conn)
+                if inferred != GLOSSARY_SCOPE_ALL:
+                    self._set_metadata(conn, "default_scope", inferred)
             return
-        scope = GLOSSARY_SCOPE_ALL
+        scope = None
         if self.mirror_path is not None:
             try:
                 contents = Path(self.mirror_path).read_bytes()
@@ -475,6 +507,8 @@ class GlossaryCatalog:
                     scope = _validated_scope(_read_default_scope(contents.decode("utf-8"), self.mirror_path))
             except (OSError, UnicodeError, SyntaxError, ValueError):
                 pass
+        if scope is None:
+            scope = self._scope_inferred_from_entries(conn)
         self._set_metadata(conn, "default_scope", scope)
 
     def export_legacy(self, path: str | None = None) -> ExportResult:

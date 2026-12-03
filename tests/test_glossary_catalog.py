@@ -1062,9 +1062,67 @@ class GlossaryCatalogScopeMetadataTests(unittest.TestCase):
             conn.execute("DELETE FROM glossary_metadata WHERE key='default_scope'")
         self.text.write_text("escopo='it'\nsubstituicoes=[]\n", encoding="utf-8")
         self.catalog.initialize()
-        self.assertEqual(self.catalog.list_entries().default_scope, "")
+        # Not the mirror's 'it': the language the stored rules carry.
+        self.assertEqual(self.catalog.list_entries().default_scope, "pt")
         self.assertIn("it", self.text.read_text(encoding="utf-8"))
         self.assertEqual(len(self.catalog.list_entries().entries), 1)
+
+    def test_a_default_lost_to_global_is_repaired_from_the_rules(self):
+        """The development catalog of 2026-11: 'pt' rules under a '' default.
+
+        Every export dropped `escopo = 'pt'`, and each rule added in the editor
+        took the '' default and applied to all languages. Opening the catalog
+        gives the default back; the global rule keeps applying everywhere.
+        """
+        self.text.write_text("escopo = 'pt'\nsubstituicoes = [('rook', 'torre'), ('pin', 'cravada')]\n",
+                             encoding="utf-8")
+        self.migrate()
+        snapshot = self.catalog.list_entries()
+        self.catalog.import_entries([("O-O", "0-0", "automatic", 0, "*")], "append", snapshot.catalog_revision)
+        with closing(self.catalog._connect()) as conn, conn:
+            conn.execute("UPDATE glossary_metadata SET value='' WHERE key='default_scope'")
+        self.catalog.export_legacy()
+        self.assertEqual(glossario.glossary_default_scope(str(self.text)), "pt")
+        texto = self.text.read_text(encoding="utf-8")
+        self.assertIn("escopo = 'pt'", texto)
+        self.assertIn("('O-O', '0-0', 'automatic', 0, '*')", texto)
+        self.assertEqual(self.catalog.list_entries().default_scope, "pt")
+        escopos = {e.original_text: e.scope for e in self.catalog.list_entries().entries}
+        self.assertEqual(escopos, {"rook": "pt", "pin": "pt", "O-O": ""})
+
+    def test_missing_metadata_without_a_mirror_comes_from_the_rules(self):
+        """Opened with no mirror there is no export to repair it afterwards."""
+        self.migrate()
+        with closing(self.catalog._connect()) as conn, conn:
+            conn.execute("DELETE FROM glossary_metadata WHERE key='default_scope'")
+        sem_espelho = glossary_catalog.GlossaryCatalog(self.catalog.db_path)
+        sem_espelho.initialize()
+        with closing(self.catalog._connect()) as conn:
+            self.assertEqual(GlossaryCatalogScopeMetadataTests._stored_scope(conn), "pt")
+
+    @staticmethod
+    def _stored_scope(conn):
+        return conn.execute("SELECT value FROM glossary_metadata WHERE key='default_scope'").fetchone()[0]
+
+    def test_a_global_catalog_stays_global(self):
+        self.text.write_text("substituicoes = [('rook', 'torre'), ('pin', 'cravada')]\n", encoding="utf-8")
+        self.migrate()
+        self.catalog.initialize()
+        self.assertEqual(self.catalog.list_entries().default_scope, "")
+        with closing(self.catalog._connect()) as conn, conn:
+            conn.execute("DELETE FROM glossary_metadata WHERE key='default_scope'")
+        self.text.write_text("escopo='it'\nsubstituicoes=[]\n", encoding="utf-8")
+        self.catalog.initialize()
+        self.assertEqual(self.catalog.list_entries().default_scope, "")
+
+    def test_a_minority_language_does_not_become_the_default(self):
+        self.text.write_text("substituicoes = [('rook', 'torre'), ('pin', 'cravada', 'suggestion', 0, 'pt')]\n",
+                             encoding="utf-8")
+        self.migrate()
+        with closing(self.catalog._connect()) as conn, conn:
+            conn.execute("UPDATE glossary_metadata SET value='' WHERE key='default_scope'")
+        self.catalog.initialize()
+        self.assertEqual(self.catalog.list_entries().default_scope, "")
 
     def test_explicit_export_does_not_touch_canonical_mirror_state(self):
         self.migrate()
