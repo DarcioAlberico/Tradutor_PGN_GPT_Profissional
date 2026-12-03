@@ -1,8 +1,8 @@
 # REVISAO_GERAL — Especificação do produto
 
-Versão: 1.0-draft
-Data: 23 de outubro de 2026
-Documento associado: [REVISAO_GERAL.md](REVISAO_GERAL.md)
+Versão: 1.0-draft  
+Data: 23 de outubro de 2026  
+Documento associado: [REVISAO_GERAL.md](REVISAO_GERAL.md)  
 Especificação anterior: [SPEC.md](SPEC.md)
 
 ## 1. Finalidade

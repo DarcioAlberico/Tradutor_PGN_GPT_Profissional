@@ -22,6 +22,9 @@ LIBRARY_STATUS_LABELS = {"ready": "Com manifesto", "legacy": "Sem manifesto",
                          "incomplete": "Incompleto", "invalid": "Manifesto inválido"}
 _HASH = re.compile(r"[0-9a-f]{64}")
 _STAGING_NAME = re.compile(r"^\..+\.tmp-.+$")
+# Onde a manutenção dos temporários os põe em quarentena (RG-000B); nunca é
+# listada como pacote.
+QUARANTINE_DIRNAME = ".temporarios-descartados"
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,21 @@ class StagingInspection:
 
 class StagingInspectionCanceled(Exception):
     """A inspeção foi cancelada; nenhum resultado parcial é apresentado."""
+
+
+@dataclass(frozen=True)
+class StagingDetail:
+    name: str
+    status: str
+    pgn_files: int | None = None
+    manifest_present: bool | None = None
+    other_entries: int | None = None
+
+
+@dataclass(frozen=True)
+class StagingVerification:
+    name: str
+    status: str
 
 
 def inspect_staging_directories(root, *, now=None, min_age_seconds=86400, max_entries=20, should_cancel=None):
@@ -103,6 +121,88 @@ def format_staging_inspection(result):
     if result.recent_count:
         lines.append(f"{result.recent_count} pasta(s) temporária(s) recente(s), abaixo do limite de idade.")
     lines.append("A idade não comprova abandono: uma tradução pode estar ativa. Nada foi removido.")
+    return "\n".join(lines)
+
+
+def inspect_staging_details(root, *, now=None, min_age_seconds=86400, max_entries=20, should_cancel=None):
+    """Conta metadados das pastas mais antigas sem abrir os arquivos."""
+    listing = inspect_staging_directories(root, now=now, min_age_seconds=min_age_seconds,
+                                          max_entries=max_entries, should_cancel=should_cancel)
+    details = []
+    for item in listing.entries:
+        if should_cancel is not None and should_cancel():
+            raise StagingInspectionCanceled()
+        folder = Path(root) / item.name
+        try:
+            before = folder.stat(follow_symlinks=False)
+            if not stat.S_ISDIR(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
+                raise OSError("Pasta alterada")
+            pg = other = 0
+            manifest = False
+            with os.scandir(folder) as iterator:
+                for child in iterator:
+                    if should_cancel is not None and should_cancel():
+                        raise StagingInspectionCanceled()
+                    info = child.stat(follow_symlinks=False)
+                    regular = stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400)
+                    if regular and child.name.casefold() == "manifesto.json":
+                        manifest = True
+                    elif regular and child.name.lower().endswith(".pgn"):
+                        pg += 1
+                    else:
+                        other += 1
+            after = folder.stat(follow_symlinks=False)
+            if (before.st_dev, before.st_ino, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_mtime_ns):
+                details.append(StagingDetail(item.name, "changed"))
+            else:
+                details.append(StagingDetail(item.name, "ok", pg, manifest, other))
+        except OSError:
+            details.append(StagingDetail(item.name, "inaccessible"))
+    return tuple(details)
+
+
+def format_staging_details(details, *, include_recent=False):
+    age = "de qualquer idade" if include_recent else "antigas"
+    lines = [f"Detalhes de até 20 pastas temporárias {age} (as mais antigas primeiro):"]
+    for item in details:
+        name = item.name.replace("\r", " ").replace("\n", " ")[:100]
+        if item.status == "ok":
+            lines.append(f"• {name}: {item.pgn_files} PGN(s), manifesto "
+                         f"{'presente' if item.manifest_present else 'ausente'}, {item.other_entries} outra(s) entrada(s).")
+        else:
+            lines.append(f"• {name}: não foi possível obter uma fotografia estável.")
+    if not details:
+        lines.append("Nenhuma pasta temporária encontrada para o período selecionado.")
+    lines.append("A contagem não comprova integridade, abandono ou possibilidade de recuperação. Nada foi alterado.")
+    return "\n".join(lines)
+
+
+def verify_staging_bundles(root, *, now=None, min_age_seconds=86400, max_entries=20, should_cancel=None):
+    """Compara hashes dos temporários mais antigos com seus manifestos, sem gravar."""
+    listing = inspect_staging_directories(root, now=now, min_age_seconds=min_age_seconds,
+                                          max_entries=max_entries, should_cancel=should_cancel)
+    results = []
+    for item in listing.entries:
+        if should_cancel is not None and should_cancel():
+            raise StagingInspectionCanceled()
+        result = verify_bundle(Path(root) / item.name, should_cancel=should_cancel)
+        if result.status == "canceled" or (should_cancel is not None and should_cancel()):
+            raise StagingInspectionCanceled()
+        results.append(StagingVerification(item.name, result.status))
+    return tuple(results)
+
+
+def format_staging_verification(results, *, include_recent=False):
+    labels = {"verified": "hashes coincidem", "mismatch": "hashes divergentes",
+              "changed": "alterado durante leitura", "unavailable": "não verificável"}
+    age = "de qualquer idade" if include_recent else "antigas"
+    lines = [f"Verificação de até 20 pastas temporárias {age} (as mais antigas primeiro):"]
+    for item in results:
+        name = item.name.replace("\r", " ").replace("\n", " ")[:100]
+        lines.append(f"• {name}: {labels.get(item.status, 'não verificável')}.")
+    if not results:
+        lines.append("Nenhuma pasta temporária encontrada para o período selecionado.")
+    lines.append("A coincidência não comprova procedência nem abandono. Nada foi publicado ou alterado.")
     return "\n".join(lines)
 
 
@@ -281,7 +381,8 @@ def list_bundles(root, *, should_cancel=None):
         for path in root.iterdir():
             check_cancel()
             if (not path.is_symlink() and path.is_dir()
-                    and not (path.name.startswith(".") and ".tmp-" in path.name)):
+                    and not (path.name.startswith(".") and ".tmp-" in path.name)
+                    and path.name != QUARANTINE_DIRNAME):
                 directories.append(path)
     except FileNotFoundError:
         return []

@@ -5,7 +5,7 @@ import re
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Callable, Protocol
+from typing import Callable, Literal, Protocol
 
 import requests
 
@@ -19,6 +19,7 @@ from .app_config import (
     TRANSLATION_REQUEST_DELAY_SECONDS,
 )
 from .google_cooldown import GoogleCooldown
+from .translation_events import RateLimited, emit_translation_event
 
 
 
@@ -152,6 +153,8 @@ class RequestPacer:
         decay: float = PACE_DECAY,
         clean_streak: int = PACE_CLEAN_STREAK,
         shared_cooldown: GoogleCooldown | None = None,
+        on_event: Callable[[RateLimited], None] | None = None,
+        provider: str = "google",
     ) -> None:
         self.base_range = base_range
         self.first_multiplier = first_multiplier
@@ -166,6 +169,8 @@ class RequestPacer:
         self.retry_after_not_before = 0.0
         self.shared_cooldown = shared_cooldown
         self.metrics = GoogleRequestMetrics()
+        self.on_event = on_event
+        self.provider = provider
 
     def wait_shared(self, cancel_flag: CancelFlag | None, log_message: LogMessage | None) -> bool:
         if self.shared_cooldown is None:
@@ -211,6 +216,10 @@ class RequestPacer:
         self.clean_run = 0
         alvo = max(self.multiplier * self.growth, self.first_multiplier)
         self.multiplier = min(alvo, self.maximum)
+
+    def notify_rate_limited(self, signal: Literal["http_429", "library_limit"] = "http_429") -> None:
+        if self.on_event is not None:
+            emit_translation_event(self.on_event, RateLimited(self.provider, signal))
 
     def record_success(self) -> None:
         """Uma requisicao passou. So acelera depois de uma sequencia limpa."""
@@ -329,7 +338,7 @@ def translate_text_chunk(
         try:
             if pacer is not None:
                 pacer.metrics.record_attempt(len(text))
-            response = http_client.get(url, params=params, timeout=30)
+            response = http_client.get(url, params=params, timeout=30, allow_redirects=False)
             status_code = response.status_code
             if pacer is not None:
                 pacer.metrics.record_status(status_code)
@@ -362,17 +371,25 @@ def translate_text_chunk(
             server_wait = parse_retry_after(headers.get("Retry-After"))
             if pacer is not None and (status_code == 429 or server_wait is not None):
                 shared_wait = max(server_wait or 0.0, 30.0 if status_code == 429 else 0.0)
-                if not pacer.defer_shared(shared_wait, log_message):
+                deferred = pacer.defer_shared(shared_wait, log_message)
+                if not deferred:
+                    if status_code == 429:
+                        pacer.notify_rate_limited()
                     return None
             if server_wait is not None:
                 if server_wait > MAX_SERVER_WAIT_SECONDS:
                     if pacer is not None:
                         pacer.retry_after_blocked = True
+                        if status_code == 429:
+                            pacer.notify_rate_limited()
                     if log_message:
                         log_message("[ERRO API] Espera solicitada muito longa; novas tentativas interrompidas nesta execução.")
                     return None
                 if pacer is not None:
                     pacer.retry_after_not_before = time.monotonic() + server_wait
+
+            if status_code == 429 and pacer is not None:
+                pacer.notify_rate_limited()
 
             if log_message:
                 log_message(
@@ -380,12 +397,12 @@ def translate_text_chunk(
                     f"tentativa {attempt}/{MAX_ATTEMPTS}"
                 )
 
-        except requests.RequestException as e:
+        except requests.RequestException:
             if log_message:
-                log_message(f"[ERRO API] {e}; tentativa {attempt}/{MAX_ATTEMPTS}")
-        except Exception as e:
+                log_message(f"[ERRO API] Falha de rede; tentativa {attempt}/{MAX_ATTEMPTS}")
+        except Exception:
             if log_message:
-                log_message(f"[ERRO API] Resposta inesperada: {e}")
+                log_message("[ERRO API] Resposta inesperada do serviço.")
             return None
 
         if attempt < MAX_ATTEMPTS:

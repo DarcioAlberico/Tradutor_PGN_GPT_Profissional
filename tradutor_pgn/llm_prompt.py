@@ -201,13 +201,13 @@ def validar_lote(
     if not isinstance(itens, list):
         return {}, ["json invalido: 'itens' nao e uma lista"]
     vistos: Counter[int] = Counter()
-    for item in itens:
+    for position, item in enumerate(itens, start=1):
         try:
             cid = int(item["id"])
             vistos[cid] += 1
             por_id[cid] = str(item["traducao"])
         except (KeyError, TypeError, ValueError):
-            problemas.append(f"item sem id/traducao: {item!r}"[:120])
+            problemas.append(f"item {position} sem id/traducao válido")
     esperados = set(ids_esperados)
     for cid in sorted(esperados - set(vistos)):
         problemas.append(f"id {cid} faltou")

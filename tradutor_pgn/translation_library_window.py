@@ -2,12 +2,15 @@
 import queue
 import threading
 import tkinter as tk
-from tkinter import messagebox
+from pathlib import Path
+from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
 from .translation_library import _legacy_bundle, _manifest_bundle, bundle_summary, list_bundles, review_percentage, search_bundles, sort_bundles, verify_bundle
-from .translation_library import StagingInspectionCanceled, format_staging_inspection, inspect_staging_directories
+from .translation_library import (StagingInspectionCanceled, format_staging_inspection, inspect_staging_directories,
+                                  format_staging_details, inspect_staging_details,
+                                  format_staging_verification, verify_staging_bundles)
 from .library_integrity_batch import BatchIntegrityCanceled, format_integrity_batch, verify_bundles
 from .background_task import TaskCanceled, run_with_progress
 from .app_config import LANGUAGE_NAMES
@@ -24,6 +27,61 @@ ORDER_OPTIONS = {"Nome (A–Z)": "name", "Nome (Z–A)": "reverse_name",
                  "Mais falhas": "failures_desc", "Menos falhas": "failures_asc"}
 FAILURE_OPTIONS = {"Falhas: Todas": None, "Falhas: Com falhas": "with",
                    "Falhas: Sem falhas": "without", "Falhas: Não informado": "unknown"}
+
+
+def show_selectable_report(parent, title, report):
+    """Abre relatório somente leitura, selecionável e copiável."""
+    dialog = ctk.CTkToplevel(parent)
+    dialog.title(title)
+    dialog.geometry("700x480")
+    dialog.transient(parent)
+    dialog.grid_columnconfigure(0, weight=1)
+    dialog.grid_rowconfigure(0, weight=1)
+    body = ctk.CTkFrame(dialog, fg_color="transparent")
+    body.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
+    body.grid_columnconfigure(0, weight=1)
+    body.grid_rowconfigure(0, weight=1)
+    dialog.report_text = tk.Text(body, wrap=tk.WORD, takefocus=True)
+    dialog.report_text.grid(row=0, column=0, sticky="nsew")
+    scrollbar = tk.Scrollbar(body, command=dialog.report_text.yview)
+    scrollbar.grid(row=0, column=1, sticky="ns")
+    dialog.report_text.configure(yscrollcommand=scrollbar.set)
+    dialog.report_text.insert("1.0", report)
+    dialog.report_text.configure(state="disabled")
+    controls = ctk.CTkFrame(dialog, fg_color="transparent")
+    controls.grid(row=1, column=0, sticky="e", padx=12, pady=(0, 12))
+
+    def copy_report():
+        try:
+            dialog.clipboard_clear()
+            dialog.clipboard_append(report)
+        except tk.TclError:
+            messagebox.showwarning(title, "Não foi possível copiar o relatório.", parent=dialog)
+
+    def save_report():
+        path = filedialog.asksaveasfilename(
+            parent=dialog, title="Salvar relatório em novo arquivo", defaultextension=".txt",
+            filetypes=[("Texto UTF-8", "*.txt"), ("Todos os arquivos", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as stream:
+                stream.write(report)
+        except FileExistsError:
+            messagebox.showwarning(title, "O arquivo já existe. Escolha outro nome; ele não foi alterado.", parent=dialog)
+        except OSError:
+            messagebox.showwarning(title, "Não foi possível salvar. Um arquivo incompleto pode ter sido criado.", parent=dialog)
+
+    dialog.copy_button = ctk.CTkButton(controls, text="Copiar relatório", command=copy_report)
+    dialog.copy_button.pack(side=tk.LEFT, padx=(0, 8))
+    dialog.save_button = ctk.CTkButton(controls, text="Salvar relatório…", command=save_report)
+    dialog.save_button.pack(side=tk.LEFT, padx=(0, 8))
+    ctk.CTkButton(controls, text="Fechar", width=100, command=dialog.destroy).pack(side=tk.LEFT)
+    dialog.bind("<Escape>", lambda _event: dialog.destroy())
+    bring_window_to_front(dialog, parent, maximize=False)
+    dialog.report_text.focus_set()
+    return dialog
 
 
 class TranslationLibraryWindow:
@@ -79,6 +137,10 @@ class TranslationLibraryWindow:
 
         title = ctk.CTkLabel(self.win, text="Biblioteca de traduções", font=ctk.CTkFont(size=20, weight="bold"))
         title.grid(row=0, column=0, sticky="w", padx=20, pady=(16, 3))
+        self.command_palette_button = ctk.CTkButton(
+            self.win, text="Comandos (Ctrl+K)", width=155, command=self.open_command_palette,
+        )
+        self.command_palette_button.grid(row=0, column=0, sticky="e", padx=20, pady=(16, 3))
         ctk.CTkLabel(self.win, text="Busque sem acentos. Exemplos: origem:en, destino:pt, motor:google ou data:>=2026-01-01.",
                      anchor="w", text_color=("#555555", "#b0b0b0")).grid(row=1, column=0, sticky="ew", padx=20)
         controls = ctk.CTkFrame(self.win, fg_color="transparent")
@@ -160,6 +222,8 @@ class TranslationLibraryWindow:
         self.provider_filter.trace_add("write", self._filter)
         self.win.bind("<Escape>", lambda _event: self.close())
         self.win.bind("<Control-f>", lambda _event: self.focus_search())
+        self.win.bind("<Control-k>", self.open_command_palette)
+        self.win.bind("<Control-K>", self.open_command_palette)
         self.win.bind("<Alt-Left>", lambda _event: self._page_shortcut(-1))
         self.win.bind("<Alt-Right>", lambda _event: self._page_shortcut(1))
         self.win.bind("<Control-l>", lambda _event: self.clear_filters_shortcut())
@@ -167,6 +231,10 @@ class TranslationLibraryWindow:
         self.win.bind("<Alt-Home>", lambda _event: self.first_page_shortcut())
         self.win.bind("<Alt-End>", lambda _event: self.last_page_shortcut())
         self.refresh()
+
+    def open_command_palette(self, event=None):
+        from .command_palette import open_library_command_palette
+        return open_library_command_palette(self, event)
 
     @staticmethod
     def card_status(bundle):
@@ -223,6 +291,124 @@ class TranslationLibraryWindow:
                           on_error=lambda error: messagebox.showerror(
                               "Temporários de tradução", f"Não foi possível concluir a inspeção:\n{error}", parent=self.win),
                           message="Procurando pastas temporárias antigas…")
+
+    def inspect_staging_details(self, *, include_recent=False):
+        if self.closed:
+            return
+
+        def work(task):
+            try:
+                return inspect_staging_details(self.root_path, min_age_seconds=0 if include_recent else 86400,
+                                               should_cancel=task.cancelado)
+            except StagingInspectionCanceled as exc:
+                raise TaskCanceled() from exc
+
+        def done(result):
+            if not self.closed:
+                show_selectable_report(self.win, "Detalhes de temporários",
+                                       format_staging_details(result, include_recent=include_recent))
+
+        run_with_progress(self.win, "Detalhes de temporários", work, on_success=done,
+                          on_error=lambda _error: messagebox.showerror(
+                              "Detalhes de temporários", "Não foi possível concluir a inspeção.", parent=self.win),
+                          message=("Lendo metadados das pastas temporárias…" if include_recent else
+                                   "Lendo metadados das pastas temporárias antigas…"))
+
+    def inspect_recent_staging(self):
+        """Inclui pastas de qualquer idade, inclusive as de execuções ativas."""
+        if self.closed:
+            return
+
+        def work(task):
+            try:
+                return inspect_staging_directories(self.root_path, min_age_seconds=0, should_cancel=task.cancelado)
+            except StagingInspectionCanceled as exc:
+                raise TaskCanceled() from exc
+
+        def done(result):
+            if not self.closed:
+                show_selectable_report(self.win, "Temporários de qualquer idade", format_staging_inspection(result))
+
+        run_with_progress(self.win, "Listar temporários", work, on_success=done,
+                          on_error=lambda _error: messagebox.showerror(
+                              "Temporários", "Não foi possível concluir a listagem.", parent=self.win),
+                          message="Procurando pastas temporárias…")
+
+    def inspect_recent_staging_details(self):
+        return self.inspect_staging_details(include_recent=True)
+
+    def verify_staging(self, *, include_recent=False):
+        if self.closed:
+            return
+
+        def work(task):
+            try:
+                return verify_staging_bundles(self.root_path, min_age_seconds=0 if include_recent else 86400,
+                                               should_cancel=task.cancelado)
+            except StagingInspectionCanceled as exc:
+                raise TaskCanceled() from exc
+
+        def done(result):
+            if not self.closed:
+                show_selectable_report(self.win, "Integridade de temporários",
+                                       format_staging_verification(result, include_recent=include_recent))
+
+        run_with_progress(self.win, "Verificar temporários", work, on_success=done,
+                          on_error=lambda _error: messagebox.showerror(
+                              "Integridade de temporários", "Não foi possível concluir a verificação.", parent=self.win),
+                          message="Conferindo arquivos temporários e manifestos…")
+
+    def verify_recent_staging(self):
+        return self.verify_staging(include_recent=True)
+
+    def recover_staging(self):
+        """RG-000B: publica os temporários antigos cujo manifesto confere."""
+        self._run_staging_maintenance("recover")
+
+    def quarantine_staging(self):
+        """RG-000B: move os temporários antigos para a quarentena, sem apagar."""
+        self._run_staging_maintenance("quarantine")
+
+    def _run_staging_maintenance(self, kind):
+        if self.closed:
+            return
+        from .staging_maintenance import (QUARANTINE_DIRNAME, format_staging_actions,
+                                          quarantine_old_staging, recover_verified_staging)
+        if kind == "recover":
+            titulo = "Recuperar temporários"
+            pergunta = ("Publicar como pacotes as pastas temporárias com pelo menos 24 horas cujos "
+                        "hashes conferem com o manifesto?\n\nA idade não comprova abandono: se outra "
+                        "instância ainda estiver traduzindo, ela perderá a publicação daquele arquivo. "
+                        "Pastas sem manifesto conferido ficam onde estão.")
+            operacao = recover_verified_staging
+        else:
+            titulo = "Quarentena de temporários"
+            pergunta = ("Mover as pastas temporárias com pelo menos 24 horas para "
+                        f"{QUARANTINE_DIRNAME}, dentro da biblioteca?\n\nNada é apagado e a operação "
+                        "pode ser desfeita movendo as pastas de volta. Recupere antes as que conferem, "
+                        "se quiser publicá-las.")
+            operacao = quarantine_old_staging
+        if not messagebox.askyesno(titulo, pergunta, parent=self.win):
+            return
+        root = self.root_path
+
+        def work(task):
+            try:
+                return operacao(root, should_cancel=task.cancelado)
+            except StagingInspectionCanceled as exc:
+                raise TaskCanceled() from exc
+
+        def done(result):
+            if self.closed:
+                return
+            show_selectable_report(self.win, titulo, format_staging_actions(result, kind=kind))
+            if any(acao.outcome == "recovered" for acao in result):
+                self.refresh()
+
+        run_with_progress(self.win, titulo, work, on_success=done,
+                          on_error=lambda error: messagebox.showerror(
+                              titulo, "Não foi possível concluir a operação.", parent=self.win),
+                          message="Processando pastas temporárias antigas…")
 
     def _poll(self):
         self._poll_id = None
@@ -312,6 +498,15 @@ class TranslationLibraryWindow:
     def clear_filters_shortcut(self):
         self.clear_filters()
         return "break"
+
+    def clear_source_filter(self):
+        self.source_filter.set("Origem: Todos")
+
+    def clear_target_filter(self):
+        self.target_filter.set("Destino: Todos")
+
+    def clear_provider_filter(self):
+        self.provider_filter.set("Motor: Todos")
 
     def refresh_shortcut(self):
         self.refresh()
@@ -740,6 +935,15 @@ class TranslationLibraryWindow:
         else:
             message = "não pôde ser verificado"
         self.status_label.configure(text=f"{name}: {message}.")
+
+    def open_library_folder(self):
+        if self.closed:
+            return
+        path = Path(self.root_path)
+        if not path.is_dir():
+            self.status_label.configure(text="A pasta da biblioteca não está disponível.")
+            return
+        self._open(path)
 
     def _open(self, path):
         try:

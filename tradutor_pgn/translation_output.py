@@ -18,6 +18,7 @@ from uuid import uuid4
 from .pgn_utils import translated_bundle_paths
 from . import __version__
 from .settings import SettingsLockCanceled, _settings_lock_handle
+from .translation_events import OutputWritten, emit_translation_event
 
 
 BundleStatus = Literal["published", "failed", "canceled"]
@@ -91,6 +92,7 @@ def publish_translation_bundle(
     source_language: str | None = None,
     provider: str | None = None,
     failed_comments: int | None = None,
+    on_event: Callable[[OutputWritten], None] | None = None,
 ) -> TranslationBundleResult:
     """Publica original e tradução juntos, sem expor pacote parcial."""
     staging_dir: Path | None = None
@@ -171,13 +173,16 @@ def publish_translation_bundle(
             if is_canceled is not None and is_canceled():
                 return TranslationBundleResult(status="canceled")
             os.replace(staging_dir, final_dir)
-        return TranslationBundleResult(
+        result = TranslationBundleResult(
             status="published",
             bundle_dir=str(final_dir),
             original_path=str(final_dir / staged_original.name),
             translated_path=str(final_dir / staged_translation.name),
             bundle_id=bundle_id,
         )
+        if on_event is not None:
+            emit_translation_event(on_event, OutputWritten(bundle_id, target_language, failed_comments))
+        return result
     except (_PublicationCanceled, SettingsLockCanceled):
         return TranslationBundleResult(status="canceled")
     except Exception as exc:

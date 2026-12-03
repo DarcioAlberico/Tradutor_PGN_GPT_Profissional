@@ -7,6 +7,8 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 from . import app_log, app_paths
+from .build_provider_policy import provider_enabled
+from .translation_metrics import TranslationMetrics, write_metrics_report
 from .backup_retention import (
     prune_database_backups,
     prune_glossary_backups,
@@ -42,7 +44,9 @@ from .llm_providers import (
     configured_providers,
 )
 from .provider_dialog import ask_translation_provider
-from .provider_consent import ConsentStore
+from .provider_consent import ConsentChanged, ConsentStore
+from .provider_privacy import NOTICE_VERSION, notice_for
+from .libre_translation import DEFAULT_URL
 from .settings import (
     TRANSLATION_PROVIDER_DEEP,
     TRANSLATION_PROVIDER_LIBRE,
@@ -369,7 +373,9 @@ def start_translation(app):
     threading.Thread(
         target=run_translation,
         args=(app, source_path, target_language, process_subdirs),
-        kwargs={"source_language": app.source_language.get(), "provider": provider},
+        kwargs={"source_language": app.source_language.get(), "provider": provider,
+                "on_event": app._translation_metrics.record,
+                **({"approved_libre_url": app._consented_libre_url} if provider == TRANSLATION_PROVIDER_LIBRE else {})},
         daemon=True,
     ).start()
 
@@ -381,7 +387,8 @@ def confirm_unofficial_google(app, provider):
     """Pede consentimento por motor e grava a versão aceita antes do envio."""
     store = ConsentStore(app_paths.data_path("provider-consent.db"))
     try:
-        if store.accepted(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION):
+        accepted, generation = store.snapshot(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION)
+        if accepted:
             return True
     except (OSError, sqlite3.Error, ValueError):
         messagebox.showerror(
@@ -401,12 +408,45 @@ def confirm_unofficial_google(app, provider):
         return False
 
     try:
-        store.accept(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION)
-    except (OSError, sqlite3.Error, ValueError):
+        store.accept_if_unchanged(provider, UNOFFICIAL_GOOGLE_CONSENT_VERSION, generation)
+    except (OSError, sqlite3.Error, ValueError, ConsentChanged):
         messagebox.showerror(
             "Serviço Google não oficial",
             "Não foi possível salvar sua escolha. A tradução não foi iniciada.",
         )
+        return False
+    return True
+
+
+def confirm_provider_privacy(app, notice):
+    """Confirma uma execução ou lembra a escolha para a versão do aviso."""
+    store = ConsentStore(app_paths.data_path("provider-consent.db"))
+    try:
+        accepted, generation = store.snapshot(notice.key, NOTICE_VERSION)
+        if accepted:
+            return True
+    except (OSError, sqlite3.Error, ValueError):
+        messagebox.showerror("Privacidade", "Não foi possível consultar o consentimento. A tradução não foi iniciada.")
+        return False
+    approved = messagebox.askyesno(
+        "Dados enviados ao provedor",
+        notice.message + "\n\nVocê permite o envio destes dados nesta execução?",
+        parent=app.root if hasattr(app, "root") else None,
+    )
+    if not approved:
+        return False
+    remember = messagebox.askyesno(
+        "Lembrar escolha",
+        "Deseja lembrar sua autorização para esta versão do aviso? "
+        "Se escolher Não, o aplicativo voltará a perguntar na próxima execução.",
+        parent=app.root if hasattr(app, "root") else None,
+    )
+    if not remember:
+        return True
+    try:
+        store.accept_if_unchanged(notice.key, NOTICE_VERSION, generation)
+    except (OSError, sqlite3.Error, ValueError, ConsentChanged):
+        messagebox.showerror("Privacidade", "Não foi possível salvar o consentimento. A tradução não foi iniciada.")
         return False
     return True
 
@@ -427,6 +467,9 @@ def choose_translation_provider(app):
     )
     if escolhido is None:
         return None
+    if not provider_enabled(escolhido):
+        messagebox.showerror("Motor de tradução", "Este motor está desabilitado nesta distribuição.")
+        return None
     if escolhido not in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE) and escolhido not in configurados:
         return None
     spec = PROVIDERS.get(escolhido)
@@ -441,6 +484,19 @@ def choose_translation_provider(app):
     if escolhido in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP):
         if not confirm_unofficial_google(app, escolhido):
             return None
+    else:
+        config = settings.get("libretranslate", {})
+        if not isinstance(config, dict):
+            config = {}
+        try:
+            notice = notice_for(escolhido, config.get("url", DEFAULT_URL))
+        except (ValueError, TypeError):
+            messagebox.showerror("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")
+            return None
+        if not confirm_provider_privacy(app, notice):
+            return None
+        if escolhido == TRANSLATION_PROVIDER_LIBRE:
+            app._consented_libre_url = notice.endpoint
     if escolhido != lembrado:
         app.translation_provider = escolhido
         try:
@@ -457,6 +513,7 @@ def _begin_translation_run(app):
     passo aqui — o `cancel_flag`, por exemplo — daria uma execucao que ja comeca
     querendo parar.
     """
+    app._translation_metrics = TranslationMetrics()
     app.log_text.configure(state="normal")
     app.log_text.delete("1.0", tk.END)
     app.log_text.configure(state="disabled")
@@ -554,9 +611,29 @@ def retry_failed_translation(app):
     threading.Thread(
         target=run_translation,
         args=(app, presentes[0], idioma, False),
-        kwargs={"only_files": presentes, "source_language": origem, "provider": provider},
+        kwargs={"only_files": presentes, "source_language": origem, "provider": provider,
+                "on_event": app._translation_metrics.record,
+                **({"approved_libre_url": app._consented_libre_url} if provider == TRANSLATION_PROVIDER_LIBRE else {})},
         daemon=True,
     ).start()
+
+
+def export_translation_metrics(app):
+    metrics = getattr(app, "_translation_metrics", None)
+    if metrics is None:
+        messagebox.showinfo("Métricas locais", "Nenhuma execução nesta janela para exportar.", parent=app.root)
+        return
+    path = filedialog.asksaveasfilename(title="Exportar métricas locais", parent=app.root,
+                                        defaultextension=".json", filetypes=[("JSON", "*.json")])
+    if not path:
+        return
+    snapshot = metrics.snapshot(in_progress=app.is_processing)
+    try:
+        write_metrics_report(path, snapshot)
+    except (OSError, ValueError) as exc:
+        messagebox.showerror("Métricas locais", f"Não foi possível criar o relatório:\n{exc}", parent=app.root)
+        return
+    messagebox.showinfo("Métricas locais", "Relatório criado. As contagens cobrem apenas eventos disponíveis.", parent=app.root)
 
 
 def pause_translation(app):

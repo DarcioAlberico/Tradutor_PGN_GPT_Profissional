@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 import subprocess
 import sys
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -45,7 +46,7 @@ def test_failed_consent_write_does_not_allow_translation(harness, monkeypatch):
     app, _ = harness
     monkeypatch.setattr(app_actions, 'ask_translation_provider', lambda *a: 'google')
     monkeypatch.setattr(app_actions.messagebox, 'askyesno', lambda *a, **k: True)
-    monkeypatch.setattr(ConsentStore, 'accept', Mock(side_effect=OSError('private path')))
+    monkeypatch.setattr(ConsentStore, 'accept_if_unchanged', Mock(side_effect=OSError('private path')))
     assert app_actions.choose_translation_provider(app) is None
 
 
@@ -102,3 +103,50 @@ def test_stale_in_memory_settings_do_not_replace_fresh_consent_check(harness, mo
     monkeypatch.setattr(app_actions, 'load_settings', lambda: stale)
     monkeypatch.setattr(app_actions, 'ask_translation_provider', lambda *a: 'google')
     assert app_actions.choose_translation_provider(app) is None
+
+
+def test_google_consent_is_not_recreated_after_concurrent_revocation(harness, monkeypatch):
+    app, _ = harness
+    store = ConsentStore(app_paths.data_path('provider-consent.db'))
+    monkeypatch.setattr(app_actions, 'ask_translation_provider', lambda *a: 'google')
+    def revoke_during_prompt(*_args, **_kwargs):
+        store.revoke_all()
+        return True
+    monkeypatch.setattr(app_actions.messagebox, 'askyesno', revoke_during_prompt)
+    assert app_actions.choose_translation_provider(app) is None
+    assert not store.accepted('google', 1)
+
+
+def test_another_process_cannot_remember_a_choice_after_revocation(tmp_path):
+    path = tmp_path / 'provider-consent.db'
+    ready, resume = tmp_path / 'ready', tmp_path / 'resume'
+    script = '''
+import sys, time
+from pathlib import Path
+from tradutor_pgn.provider_consent import ConsentChanged, ConsentStore
+store = ConsentStore(sys.argv[1])
+_, generation = store.snapshot('privacy-v1:openai', 1)
+Path(sys.argv[2]).write_text('ready')
+deadline = time.monotonic() + 10
+while not Path(sys.argv[3]).exists() and time.monotonic() < deadline:
+    time.sleep(.02)
+try:
+    store.accept_if_unchanged('privacy-v1:openai', 1, generation)
+except ConsentChanged:
+    sys.exit(0)
+sys.exit(1)
+'''
+    child = subprocess.Popen([sys.executable, '-c', script, str(path), str(ready), str(resume)])
+    try:
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        assert ready.exists()
+        ConsentStore(path).revoke_all()
+        resume.write_text('continue', encoding='utf-8')
+        assert child.wait(timeout=10) == 0
+        assert not ConsentStore(path).accepted('privacy-v1:openai', 1)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()

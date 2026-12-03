@@ -9585,6 +9585,10 @@ deduplicacao, importacao e restauracao contra snapshots antigos. A interface
 mostra conflito sem sobrescrita forcada; alteracoes em entradas diferentes
 continuam independentes. As acoes bulk "Excluir duplicadas exibidas" e
 "Manter esta regra" seguem desabilitadas ate terem operacao atomica propria.
+**Atualizacao 2026-12-02:** a operacao existe (`delete_many`, transacao unica
+sob a revisao global); "Manter esta" e "Excluir regras marcadas" a usam, com
+backup antes da pergunta. "Excluir duplicadas exibidas" ficou inalcancavel: o
+indice unico do V2 nao deixa existir duplicata exata (REVISAO_GERAL, RG-023).
 
 `glossario-v2.db` e agora a autoridade. A migracao usa o texto legado valido,
 cria backups timestampados antes da publicacao e preserva ordem, fase,

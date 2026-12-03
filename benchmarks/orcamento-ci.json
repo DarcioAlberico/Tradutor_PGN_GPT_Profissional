@@ -1,0 +1,19 @@
+{
+  "description": "Tetos de mediana do gate de CI (benchmarks/gate.py, RG-040). Cerca de 15x as medicoes locais de referencia (baseline-*-local.json, 2026-11), com piso de 50 ms nos cenarios de milissegundos. Detecta regressao de ordem de grandeza, nao microvariacao.",
+  "reference": {
+    "pgn_extraction_1mib": 0.0225,
+    "pgn_generation_1mib": 0.0117,
+    "database_10k_full_cache": 0.0087,
+    "database_10k_subset_cache": 0.0003,
+    "database_10k_search": 0.0041,
+    "glossary_6000_rules": 0.0096
+  },
+  "ceilings_seconds": {
+    "pgn_extraction_1mib": 0.35,
+    "pgn_generation_1mib": 0.2,
+    "database_10k_full_cache": 0.15,
+    "database_10k_subset_cache": 0.05,
+    "database_10k_search": 0.08,
+    "glossary_6000_rules": 0.15
+  }
+}

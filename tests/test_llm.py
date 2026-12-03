@@ -28,7 +28,6 @@ from tradutor_pgn.llm_providers import (
     build_translator,
     configured_providers,
 )
-from tradutor_pgn.pgn_utils import BATCH_SEPARATOR
 
 
 def setUpModule():
@@ -208,8 +207,8 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
     def test_a_batch_goes_as_numbered_json_and_comes_back_in_id_order(self):
         # A resposta vem embaralhada; o texto sai na ordem dos ids.
         t = self.tradutor([resposta_ok([{"id": 2, "traducao": "dois"}, {"id": 1, "traducao": "um"}])])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "dois"]))
+        saida = t.translate_batch(["one", "two"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "dois"])
 
         url, kwargs = t._client.chamadas[0]
         self.assertEqual(url, "https://api.deepseek.com/v1/chat/completions")
@@ -252,7 +251,7 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
 
     def test_the_reading_context_travels_with_each_item(self):
         t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 2, "traducao": "dois"}])])
-        t.translate(BATCH_SEPARATOR.join(["one", "two"]), "pt", contexts=[("12. Nf3", "Nc6"), ("", "13. O-O")])
+        t.translate_batch(["one", "two"], "pt", contexts=[("12. Nf3", "Nc6"), ("", "13. O-O")])
         corpo = t._client.chamadas[0][1]["json"]
         itens = json.loads(corpo["messages"][1]["content"].split("\n\n")[1])["itens"]
         self.assertEqual(
@@ -273,8 +272,8 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
             resposta_ok([{"id": 1, "traducao": "um"}, {"id": 2, "traducao": "dois"}]),
             resposta_ok([{"id": 1, "traducao": "tres"}, {"id": 2, "traducao": "quatro"}]),
         ])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two", "three", "four"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "dois", "tres", "quatro"]))
+        saida = t.translate_batch(["one", "two", "three", "four"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "dois", "tres", "quatro"])
         self.assertEqual(len(t._client.chamadas), 3)
         self.assertTrue(any("lote de 4 itens dividido em 2 + 2" in l for l in self.logs), self.logs)
 
@@ -293,8 +292,8 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
             recusa,                                            # [three]
             recusa,                                            # three, sozinho, pelo worker
         ])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two", "three"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "dois", ""]), "o recusado volta vazio")
+        saida = t.translate_batch(["one", "two", "three"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "dois", ""], "o recusado volta vazio")
         self.assertEqual(len(t._client.chamadas), 5)
         # O que o worker faz com a parte vazia: cada item sozinho.
         self.assertEqual(t.translate("one", "pt"), "um")
@@ -312,8 +311,8 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
             resposta_ok([{"id": 1, "traducao": "tres"}, {"id": 2, "traducao": "quatro"}]),
             resposta_ok([{"id": 1, "traducao": "UM"}]),
         ])
-        t.translate(BATCH_SEPARATOR.join(["one", "two"]), "pt")
-        t.translate(BATCH_SEPARATOR.join(["three", "four"]), "pt")
+        t.translate_batch(["one", "two"], "pt")
+        t.translate_batch(["three", "four"], "pt")
         self.assertEqual(t.translate("one", "pt"), "UM", "o lote novo apagou a memoria do anterior")
         self.assertEqual(len(t._client.chamadas), 5)
 
@@ -321,10 +320,18 @@ class ChatCompletionsTranslatorTests(unittest.TestCase):
         t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}])])
         self.assertEqual(t.translate("one", "pt"), "um")
 
+    def test_a_literal_separator_inside_a_comment_is_not_split(self):
+        """RG-028: `|||` escrito pelo autor e texto, nao fronteira de lote."""
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": "a ||| b"}])])
+        self.assertEqual(t.translate("a ||| b", "pt"), "a ||| b")
+        corpo = t._client.chamadas[0][1]["json"]
+        itens = json.loads(corpo["messages"][1]["content"].split("\n\n")[1])["itens"]
+        self.assertEqual([i["texto"] for i in itens], ["a ||| b"])
+
     def test_a_missing_id_comes_back_as_an_empty_part_for_the_worker_to_resend(self):
         t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 3, "traducao": "tres"}])])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two", "three"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "", "tres"]))
+        saida = t.translate_batch(["one", "two", "three"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "", "tres"])
         self.assertTrue(any("id 2 faltou" in linha for linha in self.logs))
 
     def test_the_glossary_rules_and_matching_suggestions_travel(self):
@@ -416,8 +423,8 @@ class AnthropicTranslatorTests(unittest.TestCase):
 
     def test_the_request_carries_the_cached_system_blocks_and_the_schema(self):
         t = self.tradutor([resposta_anthropic([{"id": 1, "traducao": "um"}, {"id": 2, "traducao": "dois"}])])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "dois"]))
+        saida = t.translate_batch(["one", "two"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "dois"])
         pedido = t._client.messages.chamadas[0]
         self.assertEqual(pedido["model"], "claude-x")
         self.assertEqual(len(pedido["system"]), 2, "regras duras + glossario automatico")
@@ -441,8 +448,8 @@ class AnthropicTranslatorTests(unittest.TestCase):
             resposta_anthropic([{"id": 1, "traducao": "um"}]),
             resposta_anthropic([{"id": 1, "traducao": "dois"}]),
         ])
-        saida = t.translate(BATCH_SEPARATOR.join(["one", "two"]), "pt", self.logs.append)
-        self.assertEqual(saida, BATCH_SEPARATOR.join(["um", "dois"]))
+        saida = t.translate_batch(["one", "two"], "pt", self.logs.append)
+        self.assertEqual(saida, ["um", "dois"])
         pedido = t._client.messages.chamadas[0]
         self.assertEqual(pedido["max_tokens"], 16000, "o mesmo max_tokens do piloto")
         self.assertEqual(len(t._client.messages.chamadas), 3)
@@ -512,7 +519,7 @@ class CheckCredentialsTests(unittest.TestCase):
 
     def test_other_statuses_and_no_connection_are_reported(self):
         ok, texto, _s = self.confere([FakeResponse(503, text="down")])
-        self.assertEqual((ok, texto), (False, "erro 503: down"))
+        self.assertEqual((ok, texto), (False, "erro 503 do provedor"))
         import requests
 
         ok, texto, _s = self.confere([requests.ConnectionError("dns")])
@@ -655,7 +662,10 @@ class BuildTranslatorTests(unittest.TestCase):
 
     def test_the_settings_know_the_same_providers(self):
         self.assertEqual(
-            settings.TRANSLATION_PROVIDER_IDS, (GOOGLE_PROVIDER, settings.TRANSLATION_PROVIDER_DEEP, *llm_providers.PROVIDER_ORDER)
+            settings.TRANSLATION_PROVIDER_IDS,
+            (GOOGLE_PROVIDER, settings.TRANSLATION_PROVIDER_DEEP,
+             settings.TRANSLATION_PROVIDER_LIBRE, settings.TRANSLATION_PROVIDER_GOOGLE_CLOUD,
+             *llm_providers.PROVIDER_ORDER)
         )
         for pid in PROVIDERS:
             self.assertIn(llm_providers.model_setting_key(pid), settings.LLM_DEFAULTS)

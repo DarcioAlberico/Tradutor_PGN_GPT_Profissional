@@ -2,8 +2,9 @@ import hashlib
 import os
 from pathlib import Path
 import tkinter as tk
+import uuid
 import weakref
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, simpledialog
 
 import customtkinter as ctk
 
@@ -11,6 +12,14 @@ from .app_paths import glossary_catalog_path
 from .app_config import LANGUAGES
 from .background_task import TaskCanceled, run_with_progress
 from .glossary_ui_helpers import describe_scope, normalize_search_text, scope_from_codes, scope_to_codes
+from .glossary_search import glossary_query_matches, parse_glossary_query
+from .glossary_import_view import (IMPORT_PAGE_SIZE, STATUS_LABELS, filter_import_rows, format_import_row,
+                                   format_import_comparison, page_import_rows)
+from .glossary_import_report import import_preview_report, import_result_report, write_import_report
+from .glossary_backup_inspection import (format_backup_inspection, write_backup_manifest,
+                                         read_backup_manifest, compare_backup_manifest)
+from .glossary_restore_view import (STATUS_LABELS as RESTORE_STATUS_LABELS, STATUS_NAMES as RESTORE_STATUS_NAMES,
+                                    restore_changes, filter_restore_changes, page_restore_changes, format_restore_entry)
 from .glossary_rule_inspector import analyze_rule, format_rule_impact
 from .glossary_engine import (
     SimulationCanceled, SimulationItem, explain_substitutions, format_explanation, format_simulation_examples,
@@ -100,6 +109,18 @@ RULE_TYPE_LABELS = {
     GLOSSARY_RULE_CLEANUP: "Limpeza",
     GLOSSARY_RULE_AUTOMATIC: "Automática",
 }
+
+
+def summarize_bulk_change(snapshot, marked_ids, visible_ids, field, value):
+    """Describe the selected snapshot after validating the proposed value."""
+    selected = [entry for entry in snapshot.entries if entry.stable_id in marked_ids]
+    changed = 0
+    for entry in selected:
+        values = {name: value if name == field else getattr(entry, name)
+                  for name in ("rule_type", "scope", "priority")}
+        draft = validate_entry_draft(GlossaryEntryDraft(entry.original_text, entry.replacement_text, **values))
+        changed += getattr(entry, field) != getattr(draft, field)
+    return {"selected": len(selected), "hidden": len(marked_ids - visible_ids), "changed": changed}
 RULE_TYPE_BY_LABEL = {label: value for value, label in RULE_TYPE_LABELS.items()}
 SCOPE_FILTERS = {"Todos os escopos": None, "Somente globais": "global",
                  "Somente específicos": "specific", "Compatíveis com o par atual": "compatible"}
@@ -183,7 +204,9 @@ def glossary_filter_indices(entries, search_text="", filter_name="Todas", diagno
         raise ValueError("Filtro de escopo inválido")
     if scope_filter == "compatible" and not target_language:
         raise ValueError("O idioma de destino é necessário")
-    terms = normalize_search_text(search_text or "").split()
+    terms = parse_glossary_query(search_text)
+    diagnostic_terms = [term for term in terms if term[0] == "diagnostico"]
+    ordinary_terms = [term for term in terms if term[0] != "diagnostico"]
     result = []
 
     for index, entry in enumerate(entries):
@@ -204,12 +227,14 @@ def glossary_filter_indices(entries, search_text="", filter_name="Todas", diagno
         orig, new = glossary_entry_pair(entry)
         label = rule_type_label(glossary_entry_type(entry))
         fields = (tuple(normalize_search_text(value) for value in
-                        (orig, new, label, scope)) if terms else ())
-        if terms and not all(any(term in value for value in fields) for term in terms):
+                        (orig, new, label, scope)) if ordinary_terms else ())
+        if ordinary_terms and not glossary_query_matches(ordinary_terms, fields, priority):
             continue
 
         warnings = (glossary_entry_warnings(entries, index, diagnostics)
-                    if filter_name in ("Duplicadas", "Conflitos", "Inválidas") else ())
+                    if diagnostic_terms or filter_name in ("Duplicadas", "Conflitos", "Inválidas") else ())
+        if diagnostic_terms and not glossary_query_matches(diagnostic_terms, fields, priority, warnings):
+            continue
         if filter_name == "Duplicadas" and "Entrada duplicada." not in warnings:
             continue
         if filter_name == "Conflitos" and "Mesmo original com substituição diferente." not in warnings:
@@ -236,9 +261,11 @@ def sort_glossary_indices(entries, indices, sort_name="Ordem do arquivo"):
     return list(indices)
 
 
-def glossary_counts(entries, diagnostics=None):
-    counts = {"total": len(entries), "duplicates": 0, "conflicts": 0, "invalid": 0}
-    for index in range(len(entries)):
+def glossary_counts(entries, diagnostics=None, *, indices=None):
+    indices = range(len(entries)) if indices is None else indices
+    counts = {"total": 0, "duplicates": 0, "conflicts": 0, "invalid": 0}
+    for index in indices:
+        counts["total"] += 1
         warnings = glossary_entry_warnings(entries, index, diagnostics)
         if "Entrada duplicada." in warnings:
             counts["duplicates"] += 1
@@ -247,6 +274,31 @@ def glossary_counts(entries, diagnostics=None):
         if warnings:
             counts["invalid"] += 1
     return counts
+
+
+def format_filtered_glossary_summary(entries, indices, diagnostics=None):
+    """Resume o filtro completo sem incluir texto das regras ou da busca."""
+    indices = list(indices)
+    counts = glossary_counts(entries, diagnostics, indices=indices)
+    types = {kind: 0 for kind in GLOSSARY_RULE_TYPES}
+    global_count = positive = zero = negative = 0
+    for index in indices:
+        entry = entries[index]
+        kind = glossary_entry_type(entry)
+        types[kind] = types.get(kind, 0) + 1
+        global_count += not bool(glossary_entry_scope(entry))
+        priority = glossary_entry_priority(entry)
+        positive += priority > 0
+        zero += priority == 0
+        negative += priority < 0
+    return (
+        f"Resultado do filtro: {counts['total']} regras\n"
+        f"Automáticas: {types[GLOSSARY_RULE_AUTOMATIC]} · Sugestões: {types[GLOSSARY_RULE_SUGGESTION]} · "
+        f"Limpeza: {types[GLOSSARY_RULE_CLEANUP]}\n"
+        f"Globais: {global_count} · Específicos: {len(indices) - global_count}\n"
+        f"Positivas: {positive} · Zero: {zero} · Negativas: {negative}\n"
+        f"Duplicadas: {counts['duplicates']} · Conflitos: {counts['conflicts']} · Avisos: {counts['invalid']}"
+    )
 
 
 def row_label(entries, index, diagnostics=None):
@@ -271,6 +323,97 @@ def row_label(entries, index, diagnostics=None):
     )
 
 
+def save_import_report_dialog(parent, build_report):
+    path = filedialog.asksaveasfilename(
+        title="Salvar relatório — contém textos do glossário", parent=parent,
+        defaultextension=".json", filetypes=[("Relatório JSON", "*.json")],
+    )
+    if not path:
+        return False
+    try:
+        report = build_report()
+        write_import_report(path, report)
+    except (OSError, TypeError, ValueError) as exc:
+        messagebox.showerror("Relatório da importação", f"Não foi possível criar o relatório:\n{exc}", parent=parent)
+        return False
+    messagebox.showinfo("Relatório da importação", "Relatório criado. Ele contém textos do glossário.", parent=parent)
+    return True
+
+
+class ImportComparisonDialog:
+    """Compare one captured import row with its available references."""
+
+    def __init__(self, parent, rows, start, on_close):
+        self.rows = tuple(rows)
+        self.index = min(start, len(self.rows) - 1)
+        self.on_close = on_close
+        self.closed = False
+        self.win = ctk.CTkToplevel(parent)
+        self.win.title("Comparar importação")
+        self.win.geometry("840x460")
+        self.win.minsize(600, 320)
+        self.win.transient(parent)
+        self.win.columnconfigure((0, 1), weight=1, uniform="comparison")
+        self.win.rowconfigure(1, weight=1)
+        ctk.CTkLabel(self.win, text="Linha importada").grid(row=0, column=0, sticky="w", padx=12)
+        ctk.CTkLabel(self.win, text="Referências encontradas").grid(row=0, column=1, sticky="w", padx=12)
+        self.import_text = ctk.CTkTextbox(self.win, wrap="word")
+        self.references_text = ctk.CTkTextbox(self.win, wrap="word")
+        self.import_text.grid(row=1, column=0, sticky="nsew", padx=(12, 4))
+        self.references_text.grid(row=1, column=1, sticky="nsew", padx=(4, 12))
+        controls = ctk.CTkFrame(self.win, fg_color="transparent")
+        controls.grid(row=2, column=0, columnspan=2, sticky="ew", padx=12, pady=10)
+        self.previous_button = ctk.CTkButton(controls, text="Anterior", width=80, command=self.previous)
+        self.previous_button.pack(side="left")
+        self.position_label = ctk.CTkLabel(controls, text="")
+        self.position_label.pack(side="left", padx=8)
+        self.next_button = ctk.CTkButton(controls, text="Próxima", width=80, command=self.next)
+        self.next_button.pack(side="left")
+        ctk.CTkButton(controls, text="Fechar", width=80, command=self.close).pack(side="right")
+        ctk.CTkButton(controls, text="Copiar comparação", width=140, command=self.copy_comparison).pack(side="right", padx=8)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Escape>", lambda _event: self.close())
+        self.win.bind("<Alt-Left>", lambda _event: self.previous())
+        self.win.bind("<Alt-Right>", lambda _event: self.next())
+        self.render()
+
+    def render(self):
+        self.imported, self.references = format_import_comparison(self.rows[self.index])
+        for widget, value in ((self.import_text, self.imported), (self.references_text, self.references)):
+            widget.configure(state="normal")
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", value)
+            widget.configure(state="disabled")
+        self.position_label.configure(text=f"{self.index + 1}/{len(self.rows)} no filtro ao abrir")
+        self.previous_button.configure(state="normal" if self.index else "disabled")
+        self.next_button.configure(state="normal" if self.index + 1 < len(self.rows) else "disabled")
+
+    def previous(self):
+        if self.index:
+            self.index -= 1
+            self.render()
+        return "break"
+
+    def next(self):
+        if self.index + 1 < len(self.rows):
+            self.index += 1
+            self.render()
+        return "break"
+
+    def copy_comparison(self):
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(f"Linha importada:\n{self.imported}\n\nReferências encontradas:\n{self.references}")
+        except tk.TclError:
+            messagebox.showwarning("Comparar importação", "Não foi possível copiar a comparação.", parent=self.win)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.win.destroy()
+            self.on_close()
+
+
 class ImportPreviewDialog:
     """Show the exact captured source rows before an append is authorized."""
 
@@ -281,30 +424,55 @@ class ImportPreviewDialog:
         self.win.minsize(600, 350)
         self.win.transient(parent)
         self.win.columnconfigure(0, weight=1)
-        self.win.rowconfigure(1, weight=1)
+        self.win.rowconfigure(2, weight=1)
         self.on_close = on_close
         self.closed = False
+        self.rows = preview.rows
+        self.preview = preview
+        self.page_index = 0
+        self.page_count = 0
+        self.visible_text = ""
+        self.comparison_window = None
         labels = {"new": "nova", "duplicate": "duplicada", "conflict": "conflitante", "invalid": "inválida"}
         new_count = sum(row.status == "new" for row in preview.rows)
         summary = "; ".join(f"{sum(row.status == status for row in preview.rows)} {label}(s)"
                             for status, label in labels.items())
-        ctk.CTkLabel(self.win, text=summary + "\nSomente as linhas novas serão acrescentadas.",
-                     wraplength=780).grid(row=0, column=0, sticky="ew", padx=12, pady=12)
+        self.scope_label = ctk.CTkLabel(self.win, text=summary +
+                     f"\nO filtro muda apenas a visualização. A confirmação importa todas as {new_count} linha(s) novas."
+                     "\nBusca limitada a 10 referências; prévia truncada. O relatório copia textos completos.",
+                     wraplength=780)
+        self.scope_label.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
+        self.win.bind("<Configure>", self._resize_summary)
+        filters = ctk.CTkFrame(self.win, fg_color="transparent")
+        filters.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 6))
+        filters.columnconfigure(0, weight=1)
+        self.search_var = tk.StringVar(master=self.win)
+        self.status_var = tk.StringVar(master=self.win, value=STATUS_LABELS["all"])
+        self.search_entry = ctk.CTkEntry(filters, textvariable=self.search_var, placeholder_text="Buscar na prévia")
+        self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.status_menu = ctk.CTkOptionMenu(filters, variable=self.status_var, values=list(STATUS_LABELS.values()),
+                                             command=lambda _value: self.apply_filters())
+        self.status_menu.grid(row=0, column=1)
+        self.report_button = ctk.CTkButton(filters, text="Copiar relatório", width=115, command=self.copy_report)
+        self.report_button.grid(row=0, column=2, padx=(8, 0))
         self.rows_text = ctk.CTkTextbox(self.win, wrap="word")
-        self.rows_text.grid(row=1, column=0, sticky="nsew", padx=12)
-        contents = []
-        for row in preview.rows:
-            if row.entry is not None:
-                entry = row.entry
-                detail = (f"{entry.original_text!r} → {entry.replacement_text!r}; "
-                          f"fase={entry.rule_type}; escopo={entry.scope or 'global'}; prioridade={entry.priority}")
-            else:
-                detail = f"{row.source!r}: {row.message}"
-            contents.append(f"{row.line_number}. {labels[row.status]} — {detail}")
-        self.rows_text.insert("1.0", "\n\n".join(contents))
-        self.rows_text.configure(state="disabled")
+        self.rows_text.grid(row=2, column=0, sticky="nsew", padx=12)
+        pager = ctk.CTkFrame(self.win, fg_color="transparent")
+        pager.grid(row=3, column=0, sticky="ew", padx=12, pady=(5, 0))
+        self.previous_button = ctk.CTkButton(pager, text="Anterior", width=90, command=self.previous_page)
+        self.previous_button.pack(side="left")
+        self.page_label = ctk.CTkLabel(pager, text="")
+        self.page_label.pack(side="left", padx=10)
+        self.next_button = ctk.CTkButton(pager, text="Próxima", width=90, command=self.next_page)
+        self.next_button.pack(side="left")
+        self.compare_button = ctk.CTkButton(pager, text="Comparar lado a lado", width=150,
+                                            command=self.open_comparison)
+        self.compare_button.pack(side="right")
+        self.save_report_button = ctk.CTkButton(pager, text="Salvar relatório", width=120,
+                                                command=self.save_report)
+        self.save_report_button.pack(side="right", padx=(0, 8))
         buttons = ctk.CTkFrame(self.win, fg_color="transparent")
-        buttons.grid(row=2, column=0, sticky="e", padx=12, pady=12)
+        buttons.grid(row=4, column=0, sticky="e", padx=12, pady=12)
 
         def confirm():
             if self.closed:
@@ -312,6 +480,10 @@ class ImportPreviewDialog:
             self.close()
             on_confirm()
 
+        self.clear_button = ctk.CTkButton(buttons, text="Limpar filtros", width=110, command=self.clear_filters)
+        self.clear_button.pack(side="left", padx=(0, 8))
+        self.copy_button = ctk.CTkButton(buttons, text="Copiar página", width=110, command=self.copy_page)
+        self.copy_button.pack(side="left", padx=(0, 8))
         self.cancel_button = ctk.CTkButton(buttons, text="Cancelar", command=self.close)
         self.cancel_button.pack(side="left", padx=(0, 8))
         self.confirm_button = ctk.CTkButton(buttons, text=f"Importar {new_count} nova(s)" if new_count else "Continuar revisão", command=confirm,
@@ -319,13 +491,258 @@ class ImportPreviewDialog:
         self.confirm_button.pack(side="left")
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.win.bind("<Escape>", lambda _event: self.close())
+        self.win.bind("<Alt-Left>", lambda _event: self.previous_page())
+        self.win.bind("<Alt-Right>", lambda _event: self.next_page())
+        self.win.bind("<Control-f>", lambda _event: (self.search_entry.focus_set(), "break")[1])
+        self.win.bind("<Control-l>", lambda _event: (self.clear_filters(), "break")[1])
+        self.search_var.trace_add("write", lambda *_args: self.apply_filters())
+        self.apply_filters()
+
+    def apply_filters(self):
+        status = next((key for key, label in STATUS_LABELS.items() if label == self.status_var.get()), "all")
+        self.filtered_rows = filter_import_rows(self.rows, status=status, query=self.search_var.get())
+        self.page_index = 0
+        self.render_page()
+
+    def _resize_summary(self, event):
+        if event.widget is self.win:
+            self.scope_label.configure(wraplength=max(200, event.width - 32))
+
+    def render_page(self):
+        visible, self.page_index, self.page_count = page_import_rows(self.filtered_rows, self.page_index)
+        self.visible_text = "\n\n".join(format_import_row(row) for row in visible)
+        if not self.visible_text:
+            self.visible_text = "Nenhuma linha corresponde aos filtros."
+        self.rows_text.configure(state="normal")
+        self.rows_text.delete("1.0", tk.END)
+        self.rows_text.insert("1.0", self.visible_text)
+        self.rows_text.configure(state="disabled")
+        self.page_label.configure(text=f"Página {self.page_index + 1 if self.page_count else 0}/{self.page_count} · {len(self.filtered_rows)} linha(s)")
+        self.previous_button.configure(state="normal" if self.page_index else "disabled")
+        self.next_button.configure(state="normal" if self.page_index + 1 < self.page_count else "disabled")
+        self.compare_button.configure(state="normal" if self.filtered_rows else "disabled")
+
+    def open_comparison(self):
+        if self.comparison_window is not None:
+            self.comparison_window.win.lift()
+            return
+        if self.filtered_rows:
+            self.comparison_window = ImportComparisonDialog(
+                self.win, self.filtered_rows, self.page_index * IMPORT_PAGE_SIZE,
+                lambda: setattr(self, "comparison_window", None))
+
+    def previous_page(self):
+        if self.page_index > 0:
+            self.page_index -= 1
+            self.render_page()
+        return "break"
+
+    def next_page(self):
+        if self.page_index + 1 < self.page_count:
+            self.page_index += 1
+            self.render_page()
+        return "break"
+
+    def clear_filters(self):
+        self.status_var.set(STATUS_LABELS["all"])
+        self.search_var.set("")
+        self.apply_filters()
+
+    def copy_page(self):
+        try:
+            self.win.clipboard_clear()
+            page = self.page_index + 1 if self.page_count else 0
+            header = (f"Prévia de importação — página {page}/{self.page_count}; "
+                      f"{len(self.filtered_rows)} linha(s) no filtro. Filtro apenas visual.\n\n")
+            self.win.clipboard_append(header + self.visible_text)
+        except tk.TclError:
+            messagebox.showwarning("Prévia da importação", "Não foi possível copiar a página.", parent=self.win)
+
+    def copy_report(self):
+        try:
+            report = import_preview_report(self.preview)
+            self.win.clipboard_clear()
+            self.win.clipboard_append(report)
+        except (tk.TclError, TypeError, ValueError) as exc:
+            messagebox.showwarning("Prévia da importação", f"Não foi possível copiar o relatório: {exc}", parent=self.win)
+
+    def save_report(self):
+        return save_import_report_dialog(self.win, lambda: import_preview_report(self.preview))
 
     def close(self):
         if self.closed:
             return
         self.closed = True
+        if self.comparison_window is not None:
+            self.comparison_window.close()
         self.win.destroy()
         self.on_close()
+
+
+class RestorePreviewDialog:
+    """Comparação somente leitura; a confirmação substitui o catálogo inteiro."""
+
+    def __init__(self, parent, preview, on_confirm, on_close):
+        self.preview = preview
+        self.changes = restore_changes(preview)
+        self.on_close = on_close
+        self.closed = False
+        self.page_index = 0
+        self.page_count = 0
+        self.win = ctk.CTkToplevel(parent)
+        self.win.title("Comparar backup do glossário")
+        self.win.geometry("1040x600")
+        self.win.minsize(700, 400)
+        self.win.transient(parent)
+        self.win.grid_columnconfigure(0, weight=1)
+        self.win.grid_rowconfigure(3, weight=1)
+        scope_now = preview.current.default_scope or "global"
+        scope_backup = preview.backup.default_scope or "global"
+        self.summary = (f"Atual: {len(preview.current.entries)} entrada(s); backup: {len(preview.backup.entries)}. "
+                        f"Adicionadas: {len(preview.added)} · Removidas: {len(preview.removed)} · "
+                        f"Alteradas: {len(preview.changed)}.\nEscopo padrão: {scope_now} → {scope_backup}. "
+                        "A comparação usa IDs; a restauração substitui o catálogo inteiro.\n"
+                        "Filtros são apenas visuais. Revisões e outros metadados não são comparados na tela.")
+        ctk.CTkLabel(self.win, text=self.summary, wraplength=660, justify=tk.LEFT, anchor="w").grid(
+            row=0, column=0, sticky="ew", padx=12, pady=(10, 4))
+        filters = ctk.CTkFrame(self.win, fg_color="transparent")
+        filters.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 4))
+        filters.grid_columnconfigure(0, weight=1)
+        self.search_var = tk.StringVar(master=self.win)
+        self.status_var = tk.StringVar(master=self.win, value=RESTORE_STATUS_LABELS["all"])
+        self.search_entry = ctk.CTkEntry(filters, textvariable=self.search_var, placeholder_text="Buscar diferenças")
+        self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        ctk.CTkOptionMenu(filters, variable=self.status_var, values=list(RESTORE_STATUS_LABELS.values()),
+                          command=lambda _value: self.apply_filters()).grid(row=0, column=1)
+        headings = ctk.CTkFrame(self.win, fg_color="transparent")
+        headings.grid(row=2, column=0, sticky="ew", padx=12)
+        headings.grid_columnconfigure((0, 1), weight=1, uniform="restore_columns")
+        ctk.CTkLabel(headings, text="Catálogo atual", anchor="w").grid(row=0, column=0, sticky="ew")
+        ctk.CTkLabel(headings, text="Backup", anchor="w").grid(row=0, column=1, sticky="ew")
+        body = ctk.CTkFrame(self.win, fg_color="transparent")
+        body.grid(row=3, column=0, sticky="nsew", padx=12)
+        body.grid_columnconfigure((0, 1), weight=1, uniform="restore_columns")
+        body.grid_rowconfigure(0, weight=1)
+        self.current_text = tk.Text(body, wrap=tk.NONE, width=30, height=10)
+        self.backup_text = tk.Text(body, wrap=tk.NONE, width=30, height=10)
+        self.current_text.grid(row=0, column=0, sticky="nsew")
+        self.backup_text.grid(row=0, column=1, sticky="nsew")
+        scroll = tk.Scrollbar(body, orient=tk.VERTICAL, command=self.scroll_both)
+        scroll.grid(row=0, column=2, sticky="ns")
+        self._scrollbar = scroll
+        self._syncing_scroll = False
+        self.current_text.configure(yscrollcommand=lambda first, last: self.sync_views(self.backup_text, first, last))
+        self.backup_text.configure(yscrollcommand=lambda first, last: self.sync_views(self.current_text, first, last))
+        for index, widget in enumerate((self.current_text, self.backup_text)):
+            xscroll = tk.Scrollbar(body, orient=tk.HORIZONTAL, command=widget.xview)
+            xscroll.grid(row=1, column=index, sticky="ew")
+            widget.configure(xscrollcommand=xscroll.set)
+            widget.bind("<MouseWheel>", self.wheel_both)
+            widget.bind("<Button-4>", lambda _event: self.scroll_lines(-3))
+            widget.bind("<Button-5>", lambda _event: self.scroll_lines(3))
+        pager = ctk.CTkFrame(self.win, fg_color="transparent")
+        pager.grid(row=4, column=0, sticky="ew", padx=12, pady=(5, 0))
+        self.previous_button = ctk.CTkButton(pager, text="Anterior", width=90, command=self.previous_page)
+        self.previous_button.pack(side=tk.LEFT)
+        self.page_label = ctk.CTkLabel(pager, text="")
+        self.page_label.pack(side=tk.LEFT, padx=10)
+        self.next_button = ctk.CTkButton(pager, text="Próxima", width=90, command=self.next_page)
+        self.next_button.pack(side=tk.LEFT)
+        controls = ctk.CTkFrame(self.win, fg_color="transparent")
+        controls.grid(row=5, column=0, sticky="e", padx=12, pady=10)
+        ctk.CTkButton(controls, text="Limpar filtros", width=110, command=self.clear_filters).pack(side=tk.LEFT, padx=(0, 8))
+        ctk.CTkButton(controls, text="Copiar resumo", width=110, command=self.copy_summary).pack(side=tk.LEFT, padx=(0, 8))
+        self.cancel_button = ctk.CTkButton(controls, text="Cancelar", width=100, command=self.close)
+        self.cancel_button.pack(side=tk.LEFT, padx=(0, 8))
+
+        def confirm():
+            if not self.closed:
+                self.close()
+                on_confirm()
+
+        self.confirm_button = ctk.CTkButton(controls, text="Restaurar backup…", width=145, command=confirm)
+        self.confirm_button.pack(side=tk.LEFT)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.win.bind("<Escape>", lambda _event: self.close())
+        self.win.bind("<Alt-Left>", lambda _event: self.previous_page())
+        self.win.bind("<Alt-Right>", lambda _event: self.next_page())
+        self.win.bind("<Control-f>", lambda _event: (self.search_entry.focus_set(), "break")[1])
+        self.search_var.trace_add("write", lambda *_args: self.apply_filters())
+        self.apply_filters()
+
+    def scroll_both(self, *args):
+        self.current_text.yview(*args)
+        self.backup_text.yview(*args)
+
+    def sync_views(self, other, first, last):
+        if self._syncing_scroll:
+            return
+        self._syncing_scroll = True
+        try:
+            self._scrollbar.set(first, last)
+            if abs(other.yview()[0] - float(first)) > 0.000001:
+                other.yview_moveto(float(first))
+        finally:
+            self._syncing_scroll = False
+
+    def scroll_lines(self, lines):
+        self.scroll_both("scroll", lines, "units")
+        return "break"
+
+    def wheel_both(self, event):
+        if not event.delta:
+            return "break"
+        return self.scroll_lines(-3 if event.delta > 0 else 3)
+
+    def apply_filters(self):
+        kind = next((key for key, label in RESTORE_STATUS_LABELS.items() if label == self.status_var.get()), "all")
+        self.filtered = filter_restore_changes(self.changes, kind=kind, query=self.search_var.get())
+        self.page_index = 0
+        self.render_page()
+
+    def render_page(self):
+        rows, self.page_index, self.page_count = page_restore_changes(self.filtered, self.page_index)
+        for widget, attribute in ((self.current_text, "current"), (self.backup_text, "backup")):
+            lines = [f"{RESTORE_STATUS_NAMES[row.kind]} #{self.page_index * 20 + index + 1}: "
+                     f"{format_restore_entry(getattr(row, attribute))}" for index, row in enumerate(rows)]
+            widget.configure(state="normal")
+            widget.delete("1.0", tk.END)
+            widget.insert("1.0", "\n\n".join(lines) if lines else "Nenhuma diferença neste filtro.")
+            widget.configure(state="disabled")
+            widget.yview_moveto(0)
+        self.page_label.configure(text=f"Página {self.page_index + 1 if self.page_count else 0}/{self.page_count} · {len(self.filtered)} diferença(s)")
+        self.previous_button.configure(state="normal" if self.page_index else "disabled")
+        self.next_button.configure(state="normal" if self.page_index + 1 < self.page_count else "disabled")
+
+    def previous_page(self):
+        if self.page_index:
+            self.page_index -= 1
+            self.render_page()
+        return "break"
+
+    def next_page(self):
+        if self.page_index + 1 < self.page_count:
+            self.page_index += 1
+            self.render_page()
+        return "break"
+
+    def clear_filters(self):
+        self.status_var.set(RESTORE_STATUS_LABELS["all"])
+        self.search_var.set("")
+        self.apply_filters()
+
+    def copy_summary(self):
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(self.summary)
+        except tk.TclError:
+            messagebox.showwarning("Comparar backup", "Não foi possível copiar o resumo.", parent=self.win)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.win.destroy()
+            self.on_close()
 
 
 class GlossaryEditorState:
@@ -350,6 +767,7 @@ class GlossaryEditorState:
         self.entries = []
         self.snapshot = CatalogSnapshot((), 0)
         self.selected_id = None
+        self.marked_ids = set()
         self.selected_revision = None
         self.diagnostics = []
         self.conflicts = {}
@@ -410,15 +828,15 @@ def duplicate_extras_indices(entries, shown_indices):
 class RuleImpactReport:
     """Relatório rolável, selecionável e copiável da fotografia analisada."""
 
-    def __init__(self, parent, report):
+    def __init__(self, parent, report, *, title="Entender esta regra", heading="Análise do rascunho e do texto de teste"):
         self.win = ctk.CTkToplevel(parent)
-        self.win.title("Entender esta regra")
+        self.win.title(title)
         self.win.geometry("720x560")
         self.win.minsize(450, 300)
         self.win.transient(parent)
         self.win.columnconfigure(0, weight=1)
         self.win.rowconfigure(1, weight=1)
-        ctk.CTkLabel(self.win, text="Análise do rascunho e do texto de teste", anchor="w",
+        ctk.CTkLabel(self.win, text=heading, anchor="w",
                      font=ctk.CTkFont(weight="bold")).grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 6))
         self.text = ctk.CTkTextbox(self.win, wrap=tk.WORD)
         self.text.grid(row=1, column=0, sticky="nsew", padx=14)
@@ -438,6 +856,48 @@ class RuleImpactReport:
 
 def show_rule_impact_report(parent, report):
     return RuleImpactReport(parent, report)
+
+
+class BackupInspectionReport(RuleImpactReport):
+    def __init__(self, parent, report, inspection):
+        super().__init__(parent, report, title="Inspeção do backup", heading="Backup SQLite do glossário")
+        self.inspection = inspection
+        actions = ctk.CTkFrame(self.win, fg_color="transparent")
+        actions.grid(row=3, column=0, sticky="e", padx=14, pady=(0, 12))
+        ctk.CTkButton(actions, text="Salvar manifesto", width=140, command=self.save_manifest).pack(side=tk.LEFT, padx=(0, 8))
+        ctk.CTkButton(actions, text="Comparar manifesto", width=150, command=self.compare_manifest).pack(side=tk.LEFT)
+
+    def save_manifest(self):
+        path = filedialog.asksaveasfilename(title="Salvar manifesto da inspeção", parent=self.win,
+                    defaultextension=".json", filetypes=[("Manifesto JSON", "*.json")])
+        if not path:
+            return
+        try:
+            write_backup_manifest(path, self.inspection)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Manifesto", f"Não foi possível criar o manifesto:\n{exc}", parent=self.win)
+            return
+        messagebox.showinfo("Manifesto", "Manifesto criado. Guarde-o em local confiável.", parent=self.win)
+
+    def compare_manifest(self):
+        path = filedialog.askopenfilename(title="Comparar com manifesto", parent=self.win,
+                    filetypes=[("Manifesto JSON", "*.json"), ("Todos os arquivos", "*.*")])
+        if not path:
+            return
+        try:
+            differences = compare_backup_manifest(self.inspection, read_backup_manifest(path))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Manifesto", f"Não foi possível ler o manifesto:\n{exc}", parent=self.win)
+            return
+        result = ("Diferenças: " + ", ".join(differences) if differences else
+                  "A fotografia inspecionada corresponde ao manifesto.")
+        messagebox.showinfo("Comparação de manifesto", result +
+            "\n\nA comparação usa a fotografia já inspecionada e não autentica a origem. "
+            "Para conferir o arquivo novamente, faça outra inspeção.", parent=self.win)
+
+
+def show_backup_inspection_report(parent, report, inspection):
+    return BackupInspectionReport(parent, report, inspection)
 
 
 class GlossaryEditor:
@@ -490,6 +950,10 @@ class GlossaryEditor:
         self.preview_explanation = None
         self.preview_explanation_context = None
         self.import_preview_window = None
+        self.last_import_result = None
+        self.restore_preview_window = None
+        self.restore_preview_pending = False
+        self.backup_inspection_pending = False
         self.catalog = GlossaryCatalog(glossary_catalog_path(), _default_substitutions_path())
         self.row_buttons = []
         self.form_baseline = {
@@ -599,7 +1063,7 @@ class GlossaryEditor:
             placeholder_text="Buscar texto, tipo ou escopo",
         )
         self.search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        attach_tooltip(self.search_entry, "Busque sem acentos; combine palavras do original, tradução, tipo e escopo.")
+        attach_tooltip(self.search_entry, 'Busque sem acentos. Use original:, substituição:, tipo:, escopo:, prioridade: ou diagnóstico:; por exemplo diagnóstico:conflito -diagnóstico:duplicada. Escopo:* encontra regras globais.')
         self.btn_search = ctk.CTkButton(search_bar, text="Buscar", width=82)
         self.btn_search.grid(row=0, column=1, padx=(0, 6))
         self.btn_clear_search = ctk.CTkButton(search_bar, text="Limpar", width=74)
@@ -891,6 +1355,11 @@ class GlossaryEditor:
 
         status_line = ctk.CTkFrame(footer, fg_color="transparent")
         status_line.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+        self.command_palette_button = ctk.CTkButton(
+            status_line, text="Comandos (Ctrl+K)", width=155,
+            command=self.open_command_palette,
+        )
+        self.command_palette_button.pack(side=tk.RIGHT)
         self.msg_label = ctk.CTkLabel(status_line, text="", text_color=OK_COLOR)
         self.msg_label.pack(side=tk.LEFT)
         self.dirty_label = ctk.CTkLabel(status_line, text="Salvo", text_color=OK_COLOR)
@@ -920,6 +1389,7 @@ class GlossaryEditor:
             button.grid(row=row, column=col, sticky="ew", padx=(0, 6), pady=2)
             actions.columnconfigure(col, weight=1)
             self.buttons[text] = button
+        self.buttons["Comandos (Ctrl+K)"] = self.command_palette_button
 
     def connect_events(self):
         self._language_traces = []
@@ -969,7 +1439,11 @@ class GlossaryEditor:
         self.win.bind("<Control-s>", lambda _event: (self.save_current(), "break")[1])
         self.win.bind("<Control-S>", lambda _event: (self.save_current(), "break")[1])
         self.win.bind("<Control-n>", lambda _event: (self.new_entry(), "break")[1])
+        self.win.bind("<Control-m>", self.toggle_marked_entry)
+        self.win.bind("<Control-M>", self.toggle_marked_entry)
         self.win.bind("<Control-N>", lambda _event: (self.new_entry(), "break")[1])
+        self.win.bind("<Control-k>", self.open_command_palette)
+        self.win.bind("<Control-K>", self.open_command_palette)
         self.win.bind("<Control-t>", lambda _event: self.focus_preview())
         self.win.bind("<Control-Shift-T>", lambda _event: self.clear_preview_shortcut())
         # A paridade minima com o editor de traducoes (ROADMAP 22.12). Este
@@ -989,6 +1463,10 @@ class GlossaryEditor:
         self.win.bind("<Control-minus>", lambda _event: (self.adjust_font(-1), "break")[1])
         self.win.bind("<Control-MouseWheel>", self.zoom_with_wheel)
         self.win.protocol("WM_DELETE_WINDOW", self.close_editor)
+
+    def open_command_palette(self, event=None):
+        from .command_palette import open_glossary_command_palette
+        return open_glossary_command_palette(self, event)
 
     def load_first_entry(self, initial_original=None, initial_replacement=None):
         """Primeira carga: a lista, e a entrada pre-preenchida quando ha uma."""
@@ -1451,6 +1929,7 @@ class GlossaryEditor:
         for label in ("Salvar como nova", "Deduplicar", "Importar CSV", "Restaurar backup", "Backup"):
             self.buttons[label].configure(state="normal" if self.state.catalog_revision > 0 else "disabled")
         self.btn_promote_conflict.configure(state="normal" if complete else "disabled")
+        self.btn_keep_conflict.configure(state="normal" if complete else "disabled")
         message = ""
         if index is not None and 0 <= index < len(self.state.entries):
             message = describe_glossary_conflict(self.state.entries, index, self.state.conflicts)
@@ -1463,8 +1942,75 @@ class GlossaryEditor:
             self.conflict_bar.grid_remove()
 
     def keep_this_rule(self):
-        """Bulk changes require a dedicated atomic catalog operation."""
-        self.show_message("Ação indisponível até a operação atômica do catálogo.", WARNING_COLOR)
+        """Resolve o conflito apagando as concorrentes, numa transacao so.
+
+        Diferente de "Priorizar esta", o que sai nao volta sem o backup — por
+        isso o backup e feito ANTES da pergunta e o caminho vai nela (S22).
+        """
+        index = self.state.selected_index
+        if index is None or index not in self.state.conflicts:
+            self.show_message("Selecione uma regra em conflito", WARNING_COLOR)
+            return None
+        if self.state.dirty and not self.confirm_discard_changes():
+            return None
+        info = self.state.conflicts[index]
+        descartadas = [position for position in info["group"] if position != index]
+        if not descartadas:
+            # Perde para uma regra mais curta priorizada: apaga-la levaria junto
+            # todos os outros textos que ela corrige.
+            self.show_message("A regra que vence é mais curta e vale para outros textos; "
+                              "use Priorizar esta", WARNING_COLOR)
+            return None
+        detalhes = "\n".join(
+            f"#{position + 1}  {rule_type_label(glossary_entry_type(self.state.entries[position]))}"
+            f"  ->  {preview(glossary_entry_pair(self.state.entries[position])[1], 48)}"
+            for position in descartadas
+        )
+        ids = [self.state.snapshot.entries[position].stable_id for position in descartadas]
+        return self.delete_ids_after_backup(
+            ids, "Manter esta regra",
+            f"Manter a regra #{index + 1} para {info['pattern']!r} e remover "
+            f"{len(descartadas)} regra(s) que disputam o mesmo texto?\n\n{detalhes}",
+            f"{len(descartadas)} regra(s) em conflito removida(s)",
+            keep_id=self.state.selected_id,
+        )
+
+    def delete_ids_after_backup(self, ids, title, question, done_message, keep_id=None):
+        """Backup, confirmacao e uma unica transacao do catalogo para varias regras.
+
+        A revisao global conferida e a da fotografia que o usuario viu: se o
+        catalogo mudou em outra janela, nada e excluido.
+        """
+        try:
+            backup_path = create_glossary_backup()
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Erro ao criar backup:\n{exc}", parent=self.win)
+            return None
+        if not messagebox.askyesno(
+            title, f"{question}\n\nBackup criado antes da exclusão em:\n{backup_path}",
+            parent=self.win,
+        ):
+            self.show_message(f"Exclusão cancelada. Backup em {os.path.basename(str(backup_path))}")
+            return None
+        try:
+            result = self.catalog.delete_many(tuple(ids), self.state.catalog_revision)
+        except GlossaryConflictError:
+            messagebox.showerror(
+                "Exclusão não aplicada",
+                "O glossário mudou em outra janela. Nada foi excluído; "
+                "recarregue a lista e revise a seleção.",
+                parent=self.win,
+            )
+            return None
+        except ValueError as exc:
+            messagebox.showerror("Exclusão não aplicada", str(exc), parent=self.win)
+            return None
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Não foi possível excluir as regras:\n{exc}", parent=self.win)
+            return None
+        self.finish_mutation(result, keep_id)
+        if not result.warning:
+            self.show_message(f"{done_message}. Backup em {os.path.basename(str(backup_path))}")
         return None
 
     def promote_this_rule(self):
@@ -1526,7 +2072,10 @@ class GlossaryEditor:
         try:
             if not os.path.exists(self.catalog.db_path):
                 initialize_catalog_glossary()
-            self.state.snapshot = self.catalog.list_entries()
+            snapshot = self.catalog.list_entries()
+            if snapshot.catalog_revision != self.state.snapshot.catalog_revision:
+                self.state.marked_ids.clear()
+            self.state.snapshot = snapshot
             self.file_default_scope = self.state.snapshot.default_scope
             self.state.entries = [
                 (entry.original_text, entry.replacement_text, entry.rule_type, entry.priority, entry.scope)
@@ -1537,6 +2086,7 @@ class GlossaryEditor:
                 self.state.entries, self.state.conflicts
             )
         except Exception as exc:
+            self.state.marked_ids.clear()
             self.state.entries = []
             self.state.snapshot = CatalogSnapshot((), 0)
             self.state.selected_index = None
@@ -1661,23 +2211,199 @@ class GlossaryEditor:
 
     def refresh_counts(self):
         counts = glossary_counts(self.state.entries, self.state.diagnostics)
+        summary = ""
+        if len(self.state.filtered_indices) != counts["total"]:
+            filtered = glossary_counts(self.state.entries, self.state.diagnostics, indices=self.state.filtered_indices)
+            summary = (f"\nNo filtro: {filtered['total']} · Duplicadas: {filtered['duplicates']} · "
+                       f"Conflitos: {filtered['conflicts']} · Avisos: {filtered['invalid']}")
         self.counts_label.configure(
             text=(
                 f"Total: {counts['total']} · "
                 f"Duplicadas: {counts['duplicates']} · "
                 f"Conflitos: {counts['conflicts']} · "
-                f"Avisos: {counts['invalid']}"
+                f"Avisos: {counts['invalid']}" + summary
             )
         )
         self.update_filter_selection_label()
         self.update_page_controls()
         self.update_delete_shown_duplicates_button()
 
+    def copy_filtered_summary(self):
+        summary = format_filtered_glossary_summary(
+            self.state.entries, self.state.filtered_indices, self.state.diagnostics
+        )
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(summary)
+        except tk.TclError:
+            self.show_message("Não foi possível copiar o resumo.", WARNING_COLOR)
+            return
+        self.show_message("Resumo do filtro copiado.")
+
+    def copy_last_import_report(self):
+        if self.last_import_result is None:
+            self.show_message("Nenhuma importação concluída nesta janela.", WARNING_COLOR)
+            return
+        result, operation_id = self.last_import_result
+        try:
+            report = import_result_report(result, operation_id)
+            self.win.clipboard_clear()
+            self.win.clipboard_append(report)
+        except (tk.TclError, TypeError, ValueError):
+            self.show_message("Não foi possível copiar o relatório.", WARNING_COLOR)
+            return
+        self.show_message("Relatório copiado; contém textos do glossário.")
+
+    def save_last_import_report(self):
+        if self.last_import_result is None:
+            self.show_message("Nenhuma importação concluída nesta janela.", WARNING_COLOR)
+            return False
+        result, operation_id = self.last_import_result
+        return save_import_report_dialog(self.win, lambda: import_result_report(result, operation_id))
+
     def update_filter_selection_label(self):
         label = f"{len(self.state.filtered_indices)} exibidas"
         if self.state.selected_index is not None and self.state.selected_index not in self.state.filtered_indices:
             label += " · seleção fora do filtro"
+        if self.state.marked_ids:
+            visible_ids = {self.state.snapshot.entries[index].stable_id for index in self.state.filtered_indices
+                           if index < len(self.state.snapshot.entries)}
+            hidden = len(self.state.marked_ids - visible_ids)
+            label += f" · {len(self.state.marked_ids)} marcada(s)"
+            if hidden:
+                label += f" ({hidden} fora do filtro)"
         self.list_count_label.configure(text=label)
+
+    def update_marked_rows(self):
+        for index, button in self.row_buttons:
+            text = row_label(self.state.entries, index, self.state.diagnostics)
+            if (index < len(self.state.snapshot.entries) and
+                    self.state.snapshot.entries[index].stable_id in self.state.marked_ids):
+                text = "[x] " + text
+            button.configure(text=text)
+        self.update_filter_selection_label()
+
+    def toggle_marked_entry(self, _event=None):
+        stable_id = self.state.selected_id
+        if stable_id is None:
+            self.show_message("Selecione uma regra para marcar", WARNING_COLOR)
+            return "break"
+        if stable_id in self.state.marked_ids:
+            self.state.marked_ids.remove(stable_id)
+        else:
+            self.state.marked_ids.add(stable_id)
+        self.update_marked_rows()
+        return "break"
+
+    def mark_filtered(self):
+        self.state.marked_ids.update(self.state.snapshot.entries[index].stable_id
+                                     for index in self.state.filtered_indices if index < len(self.state.snapshot.entries))
+        self.update_marked_rows()
+
+    def clear_marked(self):
+        self.state.marked_ids.clear()
+        self.update_marked_rows()
+
+    def bulk_change_metadata(self, field):
+        if not self.state.marked_ids:
+            self.show_message("Marque regras antes de alterar em lote.", WARNING_COLOR)
+            return
+        if self.state.dirty and not self.confirm_discard_changes():
+            return
+        prompts = {
+            "priority": ("Prioridade", "Informe a prioridade inteira:"),
+            "scope": ("Escopo", "Informe o escopo (ex.: en>pt; * para global):"),
+            "rule_type": ("Tipo", "Informe sugestão ou limpeza:"),
+        }
+        title, prompt = prompts[field]
+        value = simpledialog.askstring(title, prompt, parent=self.win)
+        if value is None:
+            return
+        if not value.strip():
+            self.show_message("Informe um valor; use * para escopo global.", WARNING_COLOR)
+            return
+        if field == "priority":
+            try:
+                value = int(value)
+            except ValueError:
+                self.show_message("Prioridade precisa ser um número inteiro.", WARNING_COLOR)
+                return
+        visible_ids = {self.state.snapshot.entries[i].stable_id for i in self.state.filtered_indices}
+        try:
+            preview = summarize_bulk_change(self.state.snapshot, self.state.marked_ids, visible_ids, field, value)
+        except ValueError as exc:
+            self.show_message(str(exc), WARNING_COLOR)
+            return
+        count = preview["selected"]
+        if not preview["changed"]:
+            self.show_message("Nenhuma regra precisa de alteração.", WARNING_COLOR)
+            return
+        if not messagebox.askyesno(
+            "Confirmar alteração em lote",
+            f"Alterar {title.lower()} para {value!r}: {preview['changed']} de {count} regra(s) "
+            f"serão alteradas; {preview['hidden']} estão fora do filtro. Continuar?",
+            parent=self.win,
+        ):
+            return
+        try:
+            result = self.catalog.update_many(
+                tuple(self.state.marked_ids), self.state.catalog_revision,
+                GlossaryEntryChanges(**{field: value}),
+            )
+        except (ValueError, GlossaryDuplicateError, GlossaryConflictError) as exc:
+            messagebox.showerror("Alteração não aplicada", str(exc), parent=self.win)
+            return
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Não foi possível alterar o glossário:\n{exc}", parent=self.win)
+            return
+        selected = self.state.selected_id
+        self.finish_mutation(result, selected)
+        if not result.warning:
+            self.show_message(f"{count} regra(s) processada(s).")
+
+    def bulk_delete(self):
+        if not self.state.marked_ids:
+            self.show_message("Marque regras antes de excluir em lote.", WARNING_COLOR)
+            return None
+        if self.state.dirty and not self.confirm_discard_changes():
+            return None
+        entries = {entry.stable_id: entry for entry in self.state.snapshot.entries}
+        ids = [stable_id for stable_id in self.state.marked_ids if stable_id in entries]
+        visible_ids = {self.state.snapshot.entries[i].stable_id for i in self.state.filtered_indices
+                       if i < len(self.state.snapshot.entries)}
+        hidden = len(set(ids) - visible_ids)
+        automatic = sum(entries[stable_id].rule_type == GLOSSARY_RULE_AUTOMATIC for stable_id in ids)
+        question = f"Excluir {len(ids)} regra(s) marcada(s) do glossário? {hidden} fora do filtro."
+        if automatic:
+            question += f"\n\n{automatic} automática(s): a exclusão muda as traduções futuras."
+        selected = self.state.selected_id
+        return self.delete_ids_after_backup(
+            ids or tuple(self.state.marked_ids), "Excluir regras marcadas", question,
+            f"{len(ids)} regra(s) excluída(s)",
+            keep_id=None if selected in self.state.marked_ids else selected,
+        )
+
+    def bulk_priority(self):
+        self.bulk_change_metadata("priority")
+
+    def bulk_scope(self):
+        self.bulk_change_metadata("scope")
+
+    def bulk_type(self):
+        self.bulk_change_metadata("rule_type")
+
+    def copy_marked_summary(self):
+        indices = [index for index, entry in enumerate(self.state.snapshot.entries)
+                   if entry.stable_id in self.state.marked_ids]
+        summary = format_filtered_glossary_summary(self.state.entries, indices, self.state.diagnostics)
+        summary = summary.replace("Resultado do filtro:", "Seleção marcada:", 1)
+        try:
+            self.win.clipboard_clear()
+            self.win.clipboard_append(summary)
+        except tk.TclError:
+            self.show_message("Não foi possível copiar o resumo da seleção.", WARNING_COLOR)
+            return
+        self.show_message("Resumo das regras marcadas copiado.")
 
     def shown_duplicate_extras(self):
         if self.filter_segment.get() != "Duplicadas":
@@ -1700,9 +2426,13 @@ class GlossaryEditor:
         return None
 
     def build_row_button(self, parent, _visible_index, entry_index):
+        text = row_label(self.state.entries, entry_index, self.state.diagnostics)
+        if (entry_index < len(self.state.snapshot.entries) and
+                self.state.snapshot.entries[entry_index].stable_id in self.state.marked_ids):
+            text = "[x] " + text
         button = ctk.CTkButton(
             parent,
-            text=row_label(self.state.entries, entry_index, self.state.diagnostics),
+            text=text,
             anchor="w",
             height=64,
             fg_color=ROW_COLOR,
@@ -2150,6 +2880,38 @@ class GlossaryEditor:
         else:
             self.show_message("Arquivo de glossário ainda não existe", WARNING_COLOR)
 
+    def inspect_glossary_backup(self):
+        if self.backup_inspection_pending:
+            return
+        path = filedialog.askopenfilename(
+            title="Inspecionar backup SQLite do glossário", parent=self.win,
+            filetypes=[("Backup SQLite", "*.db *.sqlite *.bak"), ("Todos os arquivos", "*.*")],
+        )
+        if not path:
+            return
+        self.backup_inspection_pending = True
+
+        def work(task):
+            task.raise_if_canceled()
+            inspection = self.catalog.inspect_backup(path)
+            task.raise_if_canceled()
+            return inspection
+
+        def done(inspection):
+            self.backup_inspection_pending = False
+            show_backup_inspection_report(self.win, format_backup_inspection(inspection), inspection)
+
+        def failed(exc):
+            self.backup_inspection_pending = False
+            messagebox.showerror("Inspeção do backup", f"Não foi possível validar o backup:\n{exc}", parent=self.win)
+
+        def canceled(_value):
+            self.backup_inspection_pending = False
+            self.show_message("Inspeção do backup cancelada")
+
+        run_with_progress(self.win, "Inspecionar backup", work, on_success=done, on_error=failed,
+                          on_cancel=canceled, message="Validando cópia do backup...")
+
     def export_csv(self):
         save_path = filedialog.asksaveasfilename(
             title="Exportar glossário CSV",
@@ -2200,6 +2962,7 @@ class GlossaryEditor:
             if self.state.dirty and current_draft != shown_draft and not self.confirm_discard_changes():
                 return
             try:
+                operation_id = str(uuid.uuid4())
                 create_glossary_backup()
                 result = self.catalog.import_entries(entries, "append", preview.catalog_revision)
             except GlossaryConflictError as exc:
@@ -2208,6 +2971,7 @@ class GlossaryEditor:
             except Exception as exc:
                 messagebox.showerror("Erro", f"Erro ao importar glossário:\n{exc}", parent=self.win)
                 return
+            self.last_import_result = (result, operation_id)
             self.finish_mutation(result)
             if mirror_hash and messagebox.askyesno(
                 "Concluir revisão do glossário",
@@ -2239,6 +3003,11 @@ class GlossaryEditor:
         )
 
     def restore_backup(self):
+        if self.restore_preview_pending:
+            return
+        if self.restore_preview_window is not None:
+            self.restore_preview_window.win.lift()
+            return
         if self.state.dirty and not self.confirm_discard_changes():
             return
         path = filedialog.askopenfilename(
@@ -2252,6 +3021,44 @@ class GlossaryEditor:
             self.preview_import_file(path)
             return
         expected = self.state.catalog_revision
+        self.restore_preview_pending = True
+
+        def work(task):
+            task.raise_if_canceled()
+            result = self.catalog.preview_restore(path)
+            task.raise_if_canceled()
+            return result
+
+        def closed():
+            self.restore_preview_window = None
+
+        def done(preview):
+            self.restore_preview_pending = False
+            if not self.win.winfo_exists():
+                return
+            if self.state.catalog_revision != expected or preview.current.catalog_revision != expected:
+                self.report_revision_conflict(GlossaryConflictError(None, expected, preview.current.catalog_revision))
+                return
+            self.restore_preview_window = RestorePreviewDialog(
+                self.win, preview, lambda: self._confirm_restore(path, expected, preview), closed
+            )
+
+        def failed(exc):
+            self.restore_preview_pending = False
+            if self.win.winfo_exists():
+                messagebox.showerror("Erro", f"Erro ao comparar backup:\n{exc}", parent=self.win)
+
+        def canceled(_unused):
+            self.restore_preview_pending = False
+
+        run_with_progress(self.win, "Comparar backup", work, on_success=done, on_error=failed,
+                          on_cancel=canceled, message="Validando e comparando o backup…")
+
+    def _confirm_restore(self, path, expected, preview):
+        if not self.win.winfo_exists():
+            return
+        if self.state.dirty and not self.confirm_discard_changes():
+            return
         if not messagebox.askyesno(
             "Restaurar catálogo",
             f"Substituir integralmente as {len(self.state.entries)} entradas pelo backup SQLite V2?\n"
@@ -2260,8 +3067,8 @@ class GlossaryEditor:
         ):
             return
         try:
-            create_glossary_backup(protect=(path,))
-            result = self.catalog.restore(path, expected)
+            create_glossary_backup(protect=(path,), prune=False)
+            result = self.catalog.restore(path, expected, expected_backup_fingerprint=preview.backup_fingerprint)
         except GlossaryConflictError as exc:
             self.report_revision_conflict(exc)
             return
@@ -2272,6 +3079,8 @@ class GlossaryEditor:
             if editor.catalog._access_key == self.catalog._access_key and editor.win.winfo_exists():
                 if editor.import_preview_window is not None:
                     editor.import_preview_window.close()
+                if editor.restore_preview_window is not None:
+                    editor.restore_preview_window.close()
                 editor.set_dirty(False)
                 editor.reload_all()
         self.update_app_glossary()

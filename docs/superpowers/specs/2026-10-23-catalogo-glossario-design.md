@@ -136,3 +136,4 @@ Rollback de versão: a cópia pré-migração e o texto legado permitem voltar m
 - **Grande raio de mudança:** compatibilidade por projeções e migração em etapas cobertas por testes.
 - **Banco bloqueado:** transações curtas, timeout e mensagem específica.
 - **Versão antiga:** schema incompatível falha de forma explícita e preserva os backups.
+

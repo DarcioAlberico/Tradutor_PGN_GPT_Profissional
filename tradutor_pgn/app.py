@@ -256,6 +256,9 @@ class PGNTranslatorApp:
     def retry_failed_translation(self):
         app_actions.retry_failed_translation(self)
 
+    def export_translation_metrics(self):
+        app_actions.export_translation_metrics(self)
+
     # ============================
     #   PAUSAR / CONTINUAR
     # ============================

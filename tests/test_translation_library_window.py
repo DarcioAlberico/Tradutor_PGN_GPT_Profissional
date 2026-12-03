@@ -12,6 +12,68 @@ from tradutor_pgn.translation_library_window import TranslationLibraryWindow
 
 
 class LibraryWindowTests(GuiTestCase):
+    def test_individual_facet_clearing_preserves_other_filters_and_search(self):
+        from tradutor_pgn.command_palette import run_library_command
+        bundle = LibraryBundle(self.base / "livro", "ready", source_language="en",
+                               target_language="pt", provider="motor")
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [bundle])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        window.source_filter.set(next(label for label, value in window._source_options.items() if value == "en"))
+        window.target_filter.set(next(label for label, value in window._target_options.items() if value == "pt"))
+        window.provider_filter.set(next(label for label, value in window._provider_options.items() if value == "motor"))
+        window.query.set("livro")
+        self.assertIsNone(run_library_command(window, "clear_source"))
+        self.assertEqual(window.source_filter.get(), "Origem: Todos")
+        self.assertEqual(window._target_options[window.target_filter.get()], "pt")
+        self.assertEqual(window._provider_options[window.provider_filter.get()], "motor")
+        self.assertEqual(window.query.get(), "livro")
+        self.assertIsNone(run_library_command(window, "clear_target"))
+        self.assertIsNone(run_library_command(window, "clear_provider"))
+        self.assertEqual(window.target_filter.get(), "Destino: Todos")
+        self.assertEqual(window.provider_filter.get(), "Motor: Todos")
+        self.assertEqual(window.query.get(), "livro")
+
+    def test_palette_cancel_commands_signal_real_window(self):
+        from tradutor_pgn.command_palette import run_library_command
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        for command, flag, event in (
+                ("cancel_loading", "loading", window._load_cancel),
+                ("cancel_integrity", "verifying", window._integrity_cancel),
+                ("cancel_progress", "loading_progress", window._progress_cancel)):
+            with self.subTest(command=command):
+                setattr(window, flag, True)
+                self.assertIsNone(run_library_command(window, command))
+                self.assertTrue(event.is_set())
+                self.assertIsNotNone(run_library_command(window, command))
+                setattr(window, flag, False)
+    def test_staging_report_is_selectable_and_can_be_copied(self):
+        from tradutor_pgn.translation_library_window import show_selectable_report
+        dialog = show_selectable_report(self.root, "Relatório", "linha um\nlinha dois")
+        self.root.update()
+        self.assertEqual(dialog.report_text.get("1.0", "end-1c"), "linha um\nlinha dois")
+        self.assertEqual(dialog.report_text.cget("state"), "disabled")
+        dialog.copy_button.invoke()
+        self.assertEqual(self.root.clipboard_get(), "linha um\nlinha dois")
+        dialog.destroy()
+
+    def test_staging_report_can_be_saved_without_overwriting_existing_file(self):
+        from tradutor_pgn.translation_library_window import show_selectable_report
+        target = self.base / "relatorio.txt"
+        dialog = show_selectable_report(self.root, "Relatório", "linha um\nlinha dois")
+        self.root.update()
+        with patch("tradutor_pgn.translation_library_window.filedialog.asksaveasfilename", return_value=str(target)):
+            dialog.save_button.invoke()
+        self.assertEqual(target.read_text(encoding="utf-8"), "linha um\nlinha dois")
+        with patch("tradutor_pgn.translation_library_window.filedialog.asksaveasfilename", return_value=str(target)), \
+             patch("tradutor_pgn.translation_library_window.messagebox.showwarning") as warning:
+            dialog.save_button.invoke()
+        warning.assert_called_once()
+        self.assertEqual(target.read_text(encoding="utf-8"), "linha um\nlinha dois")
+        dialog.destroy()
+
     def wait_loaded(self, window):
         deadline = time.monotonic() + 5
         while window.loading and time.monotonic() < deadline:
@@ -19,6 +81,23 @@ class LibraryWindowTests(GuiTestCase):
             time.sleep(0.01)
         self.root.update()
         self.assertFalse(window.loading)
+
+    def test_command_palette_opens_and_runs_existing_library_action(self):
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        self.assertTrue(window.win.bind("<Control-k>"))
+        with patch.object(window, "focus_search") as action:
+            window.command_palette_button.invoke()
+            self.root.update()
+            palette = window.command_palette
+            palette.query.set("buscar biblioteca")
+            self.root.update()
+            self.assertIn("Ctrl+F", palette.listbox.get(0))
+            window.open_command_palette()
+            self.assertIs(window.command_palette, palette)
+            palette.execute()
+            action.assert_called_once_with()
 
     def test_batch_integrity_checks_every_filtered_page(self):
         from tradutor_pgn.translation_library import IntegrityResult

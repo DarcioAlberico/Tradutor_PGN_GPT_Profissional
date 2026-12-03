@@ -1,0 +1,170 @@
+from contextlib import closing
+from unittest.mock import patch
+
+from test_editor_windows import EditorWindowTestCase
+from tradutor_pgn import edit_window
+from tradutor_pgn.command_palette import run_review_command
+from tradutor_pgn.database import initialize_database, save_translation
+
+
+class ReviewSessionWindowTests(EditorWindowTestCase):
+    module = edit_window
+
+    def setUp(self):
+        super().setUp()
+        with closing(initialize_database(self.db_path)) as conn:
+            for item in ("primeiro", "segundo"):
+                save_translation(conn.cursor(), item, "tradução " + item, "pt", "en")
+            conn.commit()
+        self.editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+
+    def test_goal_tracks_distinct_successful_individual_verifications(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=2):
+            self.assertIsNone(run_review_command(self.editor, "session_goal"))
+        self.editor.save_changes(False, mark_verified=True)
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertEqual(self.editor.review_session.count, 1)
+        self.editor.select_index(1)
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertEqual(self.editor.review_session.count, 2)
+        self.assertEqual(self.editor.review_session.remaining, 0)
+        self.assertIsNone(run_review_command(self.editor, "session_copy"))
+        self.assertIn("2 de 2", self.root.clipboard_get())
+
+    def test_cancel_setting_or_reset_preserves_progress(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=3):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=None):
+            self.editor.set_review_session_goal()
+        with patch.object(edit_window.messagebox, "askyesno", return_value=False):
+            self.editor.reset_review_session()
+        self.assertEqual(self.editor.review_session.count, 1)
+        self.assertEqual(self.editor.review_session.goal, 3)
+        with patch.object(edit_window.messagebox, "askyesno", return_value=True):
+            self.editor.reset_review_session()
+        self.assertIsNone(self.editor.review_session.goal)
+        self.assertEqual(self.editor.review_session.count, 0)
+
+    def test_failed_verification_does_not_count(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=2):
+            self.editor.set_review_session_goal()
+        with patch.object(edit_window, "update_translation_by_id", side_effect=RuntimeError("erro de gravação")):
+            with self.assertRaisesRegex(RuntimeError, "erro de gravação"):
+                self.editor.save_changes(False, mark_verified=True)
+        self.assertEqual(self.editor.review_session.count, 0)
+
+    def test_closing_and_reopening_editor_starts_without_goal(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=2):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.editor.close_editor()
+        new_editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.assertIsNone(new_editor.review_session.goal)
+        self.assertEqual(new_editor.review_session.count, 0)
+
+    def test_saved_bookmark_restores_goal_and_distinct_progress(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertTrue(self.editor.save_review_bookmark())
+        self.editor.close_editor()
+        new_editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.assertTrue(new_editor.restore_review_bookmark())
+        self.assertEqual((new_editor.review_session.goal, new_editor.review_session.count), (4, 1))
+        new_editor.save_changes(False, mark_verified=True)
+        self.assertEqual(new_editor.review_session.count, 1)
+
+    def test_refusing_session_replacement_preserves_current_session(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.assertTrue(self.editor.save_review_bookmark())
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=7):
+            self.editor.set_review_session_goal()
+        with patch.object(edit_window.messagebox, "askyesno", return_value=False):
+            self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertEqual(self.editor.review_session.goal, 7)
+
+    def test_invalid_or_legacy_session_never_destroys_current_progress(self):
+        from tradutor_pgn.settings import update_settings
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertTrue(self.editor.save_review_bookmark())
+        update_settings(lambda data: data["review_bookmark"].__setitem__("session", {"version": 99}))
+        self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))
+        update_settings(lambda data: data["review_bookmark"].pop("session"))
+        self.assertTrue(self.editor.restore_review_bookmark())
+        self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))
+
+    def test_unavailable_saved_row_does_not_replace_active_session(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.assertTrue(self.editor.save_review_bookmark())
+        saved_id = self.editor.current["id"]
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=7):
+            self.editor.set_review_session_goal()
+        with closing(initialize_database(self.db_path)) as conn:
+            conn.execute("DELETE FROM comments WHERE id = ?", (saved_id,))
+            conn.commit()
+        self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertEqual(self.editor.review_session.goal, 7)
+
+    def test_changed_previously_counted_item_blocks_resume(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        counted_id = self.editor.current["id"]
+        self.editor.save_changes(False, mark_verified=True)
+        self.editor.select_index(1)
+        self.assertTrue(self.editor.save_review_bookmark())
+        with closing(initialize_database(self.db_path)) as conn:
+            conn.execute("UPDATE comments SET original_comment = ? WHERE id = ?", ("novo conteúdo", counted_id))
+            conn.commit()
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=7):
+            self.editor.set_review_session_goal()
+        self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertEqual(self.editor.review_session.goal, 7)
+
+    def test_missing_counted_item_cannot_overwrite_saved_bookmark(self):
+        from tradutor_pgn.settings import load_settings
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        counted_id = self.editor.current["id"]
+        self.editor.save_changes(False, mark_verified=True)
+        self.editor.select_index(1)
+        self.assertTrue(self.editor.save_review_bookmark())
+        before = load_settings()["review_bookmark"]
+        with closing(initialize_database(self.db_path)) as conn:
+            conn.execute("DELETE FROM comments WHERE id = ?", (counted_id,))
+            conn.commit()
+        self.assertFalse(self.editor.save_review_bookmark())
+        self.assertEqual(load_settings()["review_bookmark"], before)
+
+    def test_legacy_session_requires_explicit_confirmation(self):
+        from tradutor_pgn.settings import update_settings
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertTrue(self.editor.save_review_bookmark())
+        update_settings(lambda data: data["review_bookmark"].pop("session_identities"))
+        self.editor.review_session.reset()
+        with patch.object(edit_window.messagebox, "askyesno", return_value=False):
+            self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertIsNone(self.editor.review_session.goal)
+        with patch.object(edit_window.messagebox, "askyesno", return_value=True):
+            self.assertTrue(self.editor.restore_review_bookmark())
+        self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))
+
+    def test_malformed_identity_list_does_not_change_session(self):
+        from tradutor_pgn.settings import update_settings
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertTrue(self.editor.save_review_bookmark())
+        update_settings(lambda data: data["review_bookmark"]["session_identities"].__setitem__("hashes", []))
+        self.assertFalse(self.editor.restore_review_bookmark())
+        self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))

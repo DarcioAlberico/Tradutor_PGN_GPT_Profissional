@@ -14,6 +14,8 @@ from .annotation_mask import (
     restore_annotations,
 )
 from . import app_paths
+from .build_provider_policy import provider_enabled
+from .translation_events import BatchStarted, CommentsFailed, RunFinished, emit_translation_event
 from .chess_notation import (
     anchor_divergence,
     describe_anchor_divergence,
@@ -67,12 +69,18 @@ from .failed_runs import build_failed_run_record, save_failed_run
 from .google_cooldown import GoogleCooldown
 from .deep_translation import DeepTranslatorAdapter
 from .libre_translation import LibreTranslator, DEFAULT_URL
+from .google_cloud_translation import (
+    ENV_VAR as GOOGLE_CLOUD_ENV_VAR,
+    GoogleCloudTranslator,
+    estimate_cost_usd as google_cloud_estimate_usd,
+)
 from . import api_keys
 from .llm_costs import describe_estimate, describe_estimate_line, describe_outcome, estimate_cost
 from .llm_providers import GOOGLE_PROVIDER, build_translator, model_setting_key
 from .pgn_positions import chess_available, compute_comment_fens
 from .settings import (
     TRANSLATION_PROVIDER_DEEP,
+    TRANSLATION_PROVIDER_GOOGLE_CLOUD,
     TRANSLATION_PROVIDER_LIBRE,
     load_settings,
     read_board_settings,
@@ -280,6 +288,8 @@ def run_translation(
     only_files=None,
     source_language=SOURCE_LANGUAGE_UNKNOWN,
     provider=GOOGLE_PROVIDER,
+    approved_libre_url=None,
+    on_event=None,
 ):
     """Traduz os comentarios dos PGN de `source_path`.
 
@@ -364,10 +374,16 @@ def run_translation(
     # Um por execucao: o ritmo aprendido com os 429 vale para o resto da
     # traducao, e nao so para o lote em que a reclamacao apareceu (ROADMAP 7.2).
     pacer = RequestPacer(
-        shared_cooldown=GoogleCooldown(app_paths.data_path("google-cooldown.db"))
+        shared_cooldown=GoogleCooldown(app_paths.data_path("google-cooldown.db")),
+        **({"on_event": on_event, "provider": provider}
+           if on_event is not None and provider in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP) else {}),
     )
 
     try:
+        if not provider_enabled(provider):
+            app.log_message("[ERRO] Motor desabilitado nesta distribuição; tradução não iniciada.")
+            aborted_by_api = True
+            return
         origem_dita = source_language or "detectar automaticamente"
         app.log_message(
             f"Iniciando traducao de {origem_dita} para o idioma: {target_language}"
@@ -412,12 +428,25 @@ def run_translation(
                 config = {}
             try:
                 llm = LibreTranslator(
-                    config.get("url", DEFAULT_URL),
+                    approved_libre_url if approved_libre_url is not None else config.get("url", DEFAULT_URL),
                     api_keys.load_api_key("libretranslate", "LIBRETRANSLATE_API_KEY"),
                     source_language, target_language,
                 )
             except (ValueError, TypeError):
                 app.log_message("[ERRO] Endereço LibreTranslate inválido. Confira Configurações.")
+                aborted_by_api = True
+                return
+            app.log_message(llm.describe())
+        elif provider == TRANSLATION_PROVIDER_GOOGLE_CLOUD:
+            # RG-001: a API oficial, com a chave do usuario. Sem chave, a
+            # execucao nao comeca — e nunca cai no gtx em silencio.
+            try:
+                llm = GoogleCloudTranslator(
+                    api_keys.load_api_key(TRANSLATION_PROVIDER_GOOGLE_CLOUD, GOOGLE_CLOUD_ENV_VAR),
+                    source_language, target_language,
+                )
+            except ValueError:
+                app.log_message("[ERRO] Sem chave do Google Cloud Translation. Confira Configurações.")
                 aborted_by_api = True
                 return
             app.log_message(llm.describe())
@@ -618,7 +647,18 @@ def run_translation(
         # e a execucao so continua com o "Sim"; recusada, nada foi enviado nem
         # aberto (a linha da execucao vem depois). Sem nada a enviar nao ha o
         # que perguntar. O texto limpo, e nao o cru: e o que a API recebe.
-        if llm is not None and provider != TRANSLATION_PROVIDER_LIBRE:
+        if provider == TRANSLATION_PROVIDER_GOOGLE_CLOUD:
+            a_enviar = [
+                clean_comment_for_translation(comentario, cleanup_rules)
+                for comentario in dict.fromkeys(comentarios_do_lote())
+                if comentario not in app.translation_cache
+            ]
+            app.log_message(
+                f"Estimativa Google Cloud: {len(a_enviar)} comentario(s), "
+                f"{sum(len(t) for t in a_enviar)} caracteres; custo indicativo "
+                f"US$ {google_cloud_estimate_usd(a_enviar):.4f} (sem a cota gratuita mensal)."
+            )
+        if llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
             a_enviar = [
                 clean_comment_for_translation(comentario, cleanup_rules)
                 for comentario in dict.fromkeys(comentarios_do_lote())
@@ -924,6 +964,10 @@ def run_translation(
                     app.log_message("Traducao cancelada pelo usuario.")
                     return
 
+                if on_event is not None:
+                    emit_translation_event(on_event, BatchStarted(pgn_index, len(pgn_files), batch_idx,
+                                                                  len(batches), len(batch)))
+
                 # Fase 1: separar comentários em cache dos que precisam de tradução
                 to_translate = []  # lista de (original, mascarado, tokens)
                 for comment in batch:
@@ -1064,6 +1108,8 @@ def run_translation(
                                 resultado = concluir(part, original, masked, tokens)
                                 if resultado is None:
                                     failed_count += 1
+                                    if on_event is not None:
+                                        emit_translation_event(on_event, CommentsFailed(pgn_index, batch_idx, 1, "rejected"))
                                     failed_files.add(pgn_file)
                                     continue
                                 translation, corrigidos, consertos = resultado
@@ -1099,6 +1145,8 @@ def run_translation(
                             # T2/T3 continuam valendo: os comentarios ficam no
                             # idioma original e sao contados e informados.
                             failed_count += len(grupo_items)
+                            if on_event is not None:
+                                emit_translation_event(on_event, CommentsFailed(pgn_index, batch_idx, len(grupo_items), "provider_no_response"))
                             failed_files.add(pgn_file)
                             consecutive_failed_batches += 1
                             app.log_message(
@@ -1158,6 +1206,8 @@ def run_translation(
                                     resultado = concluir(translated, original, masked, tokens)
                                     if resultado is None:
                                         failed_count += 1
+                                        if on_event is not None:
+                                            emit_translation_event(on_event, CommentsFailed(pgn_index, batch_idx, 1, "rejected"))
                                         failed_files.add(pgn_file)
                                         wait_seconds = pacer.next_delay()
                                         time.sleep(wait_seconds)
@@ -1194,6 +1244,8 @@ def run_translation(
                                     # isso precisa ser contado e informado ao
                                     # usuario.
                                     failed_count += 1
+                                    if on_event is not None:
+                                        emit_translation_event(on_event, CommentsFailed(pgn_index, batch_idx, 1, "provider_no_response"))
                                     failed_files.add(pgn_file)
                                     app.log_message(
                                         f"  - [FALHA] Nao foi possivel traduzir: "
@@ -1207,6 +1259,8 @@ def run_translation(
                                         # abortar nao e esquecer.
                                         restantes = len(grupo_items) - posicao - 1
                                         failed_count += restantes
+                                        if on_event is not None and restantes:
+                                            emit_translation_event(on_event, CommentsFailed(pgn_index, batch_idx, restantes, "not_attempted"))
                                         app.log_message(
                                             f"[ABORTADO] {sem_resposta_seguidas} "
                                             f"comentarios seguidos sem resposta da API "
@@ -1401,6 +1455,7 @@ def run_translation(
                     source_language=source_language,
                     provider=provider_name,
                     failed_comments=failed_count - file_failed_start,
+                    **({"on_event": on_event} if on_event is not None else {}),
                 )
                 if bundle.status == "canceled":
                     canceled = True
@@ -1447,7 +1502,9 @@ def run_translation(
         app.log_message(f"Comentarios que falharam: {failed_count}")
         app.log_message(f"Falhas de entrega: {delivery_failed_count}")
         app.log_message(f"Arquivos PGN traduzidos gerados: {generated_files}")
-        if llm is not None and provider != TRANSLATION_PROVIDER_LIBRE:
+        if provider == TRANSLATION_PROVIDER_GOOGLE_CLOUD and llm is not None:
+            app.log_message(llm.usage_summary())
+        if llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
             # O que o modelo custou, em tokens e em dolares — estimado antes,
             # real agora: a fatura e do provedor, mas o numero que a explica
             # fica no log da execucao (ROADMAP 28.7).
@@ -1655,14 +1712,16 @@ def run_translation(
                 desfecho = RUN_FAILED
             else:
                 desfecho = RUN_COMPLETED
+            registro_gravado = False
             try:
                 registro = initialize_database(app.output_db)
                 try:
-                    finish_translation_run(
+                    linhas_atualizadas = finish_translation_run(
                         registro.cursor(), run_id, desfecho, translated_count,
                         failed_count + delivery_failed_count
                     )
                     registro.commit()
+                    registro_gravado = linhas_atualizadas == 1
                 finally:
                     registro.close()
             except Exception as exc:  # pragma: no cover - defensivo
@@ -1670,6 +1729,10 @@ def run_translation(
                 # porque o desfecho dela nao coube no banco. A proxima execucao
                 # a marca `crashed`, que e o que ela parece de fora.
                 app.log_message(f"[AVISO] Nao foi possivel registrar o fim da execucao: {exc}")
+
+            if on_event is not None:
+                emit_translation_event(on_event, RunFinished(desfecho, translated_count, failed_count,
+                                                            delivery_failed_count, registro_gravado))
 
         # A barra termina num estado que significa algo: cheia quando a execucao
         # concluiu, vazia quando nao — cancelada, interrompida pelo disjuntor ou

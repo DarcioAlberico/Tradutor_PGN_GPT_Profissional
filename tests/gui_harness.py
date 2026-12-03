@@ -22,6 +22,8 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 
+import pytest
+
 from tradutor_pgn import (
     app_actions,
     app_paths,
@@ -250,6 +252,8 @@ def criar_root():
 @unittest.skipUnless(DISPLAY, "sem display para o Tk")
 class GuiTestCase(unittest.TestCase):
     """Sandbox em disco, raiz do Tk e dialogos silenciados."""
+
+    pytestmark = pytest.mark.gui
 
     def setUp(self):
         self.sandbox = tempfile.TemporaryDirectory(prefix="gui-test-")

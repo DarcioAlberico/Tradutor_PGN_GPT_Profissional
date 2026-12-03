@@ -1,0 +1,28 @@
+﻿from tradutor_pgn.glossary_catalog import CatalogSnapshot, GlossaryEntry, RestorePreview
+from tradutor_pgn.glossary_restore_view import restore_changes, filter_restore_changes, page_restore_changes, format_restore_entry
+
+
+def test_restore_changes_keep_before_and_after_and_support_filters():
+    a = GlossaryEntry("a", "rook", "torre")
+    b = GlossaryEntry("b", "bishop", "bispo")
+    c = GlossaryEntry("c", "knight", "cavalo")
+    a2 = GlossaryEntry("a", "rook", "castelo")
+    before = CatalogSnapshot((a, b), 2)
+    after = CatalogSnapshot((a2, c), 1)
+    preview = RestorePreview(before, after, (c,), (b,), ((a, a2),), "fingerprint")
+    rows = restore_changes(preview)
+    assert [row.kind for row in rows] == ["changed", "removed", "added"]
+    assert filter_restore_changes(rows, kind="changed", query="castelo") == [rows[0]]
+    assert filter_restore_changes(rows, kind="all", query="BISPO") == [rows[1]]
+    assert page_restore_changes(rows * 30, 99, page_size=20)[1:] == (4, 5)
+    assert "ausente" in format_restore_entry(None).lower()
+    assert "torre" in format_restore_entry(a) and "castelo" in format_restore_entry(a2)
+
+
+def test_restore_view_escapes_newlines_and_marks_truncated_text():
+    entry = GlossaryEntry("id", "a" * 200, "primeira\nsegunda")
+    text = format_restore_entry(entry)
+    assert "[truncado]" in text
+    assert "a" * 200 not in text
+    assert "primeira\\nsegunda" in text
+    assert "\n" not in text

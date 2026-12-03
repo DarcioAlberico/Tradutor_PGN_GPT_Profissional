@@ -18,7 +18,8 @@ def test_environment_key_is_identified_when_another_key_is_stored(monkeypatch):
 
 
 def test_storage_explanation_warns_when_windows_encryption_is_unavailable():
-    with patch("tradutor_pgn.api_keys.dpapi_available", return_value=False):
+    with patch("tradutor_pgn.api_keys.dpapi_available", return_value=False), \
+         patch("tradutor_pgn.api_keys._keyring_module", return_value=None):
         warning = settings_window.key_storage_description().lower()
     assert "sem criptografia" in warning
     assert "variável de ambiente" in warning

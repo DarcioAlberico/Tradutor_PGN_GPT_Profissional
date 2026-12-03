@@ -9,11 +9,21 @@ from contextlib import contextmanager
 from . import settings as settings_store
 
 _SECTION = "curation_ignored_v1"
+_DEFERRED_SECTION = "curation_deferred_v1"
+_REVISION = "curation_revision_v1"
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class CandidateIgnored(Exception):
     """Uma decisão anterior impede a criação da regra."""
+
+
+class CandidateDeferred(Exception):
+    """A troca foi adiada e deve ser retomada antes da criação de regra."""
+
+
+class DecisionChanged(Exception):
+    """A decisão apresentada mudou desde que a janela foi carregada."""
 
 
 def candidate_key(source_file, source_language, target_language, old, new):
@@ -24,8 +34,8 @@ def candidate_key(source_file, source_language, target_language, old, new):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
-def _read_keys(settings):
-    value = settings.get(_SECTION, [])
+def _read_keys(settings, section=_SECTION):
+    value = settings.get(section, [])
     if not isinstance(value, list) or any(not isinstance(k, str) or not _HASH.fullmatch(k) for k in value):
         raise ValueError("A lista de decisões de curadoria está inválida")
     return set(value)
@@ -39,6 +49,26 @@ def ignored_keys(path=None):
     return _read_keys(_load_strict(path or settings_store.default_settings_path()))
 
 
+def deferred_keys(path=None):
+    return _read_keys(_load_strict(path or settings_store.default_settings_path()), _DEFERRED_SECTION)
+
+
+def decision_keys(path=None):
+    ignored, deferred, _revision = decision_snapshot(path)
+    return ignored, deferred
+
+
+def decision_snapshot(path=None):
+    data = _load_strict(path or settings_store.default_settings_path())
+    ignored, deferred = _read_keys(data), _read_keys(data, _DEFERRED_SECTION)
+    if ignored & deferred:
+        raise ValueError("Uma troca está simultaneamente ignorada e adiada")
+    revision = data.get(_REVISION, 0)
+    if type(revision) is not int or not 0 <= revision < 2**63 - 1:
+        raise ValueError("Revisão de curadoria inválida")
+    return ignored, deferred, revision
+
+
 @contextmanager
 def available_candidate(key, *, path=None):
     """Impede uma decisão simultânea até a gravação da regra terminar."""
@@ -46,32 +76,67 @@ def available_candidate(key, *, path=None):
         raise ValueError("Candidato inválido")
     path = path or settings_store.default_settings_path()
     with settings_store._UPDATE_LOCK, settings_store._settings_process_lock(path):
-        if key in _read_keys(_load_strict(path)):
+        ignored, deferred = decision_keys(path)
+        if key in ignored:
             raise CandidateIgnored()
+        if key in deferred:
+            raise CandidateDeferred()
         yield
 
 
-def set_ignored(key, ignored, *, path=None):
-    _change_ignored([key], ignored, path=path)
+def set_ignored(key, ignored, *, path=None, expected=None):
+    _change_decisions([key], ignored, _SECTION, _DEFERRED_SECTION, path=path, expected=expected)
 
 
-def restore_ignored(keys, *, path=None):
+def restore_ignored(keys, *, path=None, expected_revision=None):
     """Restaura apenas as decisões identificadas, em uma atualização atômica."""
-    _change_ignored(keys, False, path=path)
+    _change_decisions(keys, False, _SECTION, _DEFERRED_SECTION, path=path, expected_revision=expected_revision)
+
+
+def set_deferred(key, deferred, *, path=None, expected=None):
+    _change_decisions([key], deferred, _DEFERRED_SECTION, _SECTION, path=path, expected=expected)
+
+
+def restore_deferred(keys, *, path=None, expected_revision=None):
+    _change_decisions(keys, False, _DEFERRED_SECTION, _SECTION, path=path, expected_revision=expected_revision)
 
 
 def _change_ignored(keys, ignored, *, path=None):
+    _change_decisions(keys, ignored, _SECTION, _DEFERRED_SECTION, path=path)
+
+
+def _change_decisions(keys, enabled, section, other_section, *, path=None, expected=None, expected_revision=None):
     keys = list(keys)
-    if not isinstance(ignored, bool) or any(not isinstance(k, str) or not _HASH.fullmatch(k) for k in keys):
+    if not isinstance(enabled, bool) or any(not isinstance(k, str) or not _HASH.fullmatch(k) for k in keys):
         raise ValueError("Decisão de curadoria inválida")
+    if expected is not None and (len(keys) != 1 or not isinstance(expected, tuple) or len(expected) != 2
+                                 or any(type(value) is not bool for value in expected)):
+        raise ValueError("Estado esperado inválido")
 
     path = path or settings_store.default_settings_path()
     with settings_store._UPDATE_LOCK, settings_store._settings_process_lock(path):
         settings = _load_strict(path)
-        stored = _read_keys(settings)
-        if ignored:
+        stored = _read_keys(settings, section)
+        other = _read_keys(settings, other_section)
+        if stored & other:
+            raise ValueError("Uma troca está simultaneamente ignorada e adiada")
+        revision = settings.get(_REVISION, 0)
+        if type(revision) is not int or not 0 <= revision < 2**63 - 1:
+            raise ValueError("Revisão de curadoria inválida")
+        if expected_revision is not None and (type(expected_revision) is not int or revision != expected_revision):
+            raise DecisionChanged()
+        if expected is not None:
+            ignored = stored if section == _SECTION else other
+            deferred = stored if section == _DEFERRED_SECTION else other
+            if (keys[0] in ignored, keys[0] in deferred) != expected:
+                raise DecisionChanged()
+        if enabled:
             stored.update(keys)
+            other.difference_update(keys)
         else:
             stored.difference_update(keys)
-        settings[_SECTION] = sorted(stored)
+        settings[section] = sorted(stored)
+        if enabled:
+            settings[other_section] = sorted(other)
+        settings[_REVISION] = revision + 1
         settings_store.save_settings(settings, path)

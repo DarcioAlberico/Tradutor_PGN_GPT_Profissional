@@ -14,47 +14,14 @@ def fake_app(path='', busy=False):
                  'open_glossary_window', 'open_settings_window', 'review_last_run', 'export_tmx', 'verify_user_data',
                  'open_edit_window', 'retry_failed_translation', 'pause_translation', 'resume_translation', 'cancel_translation'):
         setattr(app, name, lambda name=name: calls.append(name))
-    for name in ('open_translations_folder', 'open_last_run_folder', 'export_csv', 'import_csv', 'backup_database'):
-        setattr(app, name, lambda name=name: calls.append(name))
     return app, calls
 
 
-def test_palette_offers_twenty_frequent_actions():
+def test_palette_offers_frequent_actions_and_metrics_export():
     app, _ = fake_app()
     assert {item.id for item in commands_for(app)} == {'file', 'start', 'library', 'glossary', 'settings',
                                                         'directory', 'review', 'new_rule', 'export_tmx', 'verify_data',
-                                                        'edit_translations', 'retry', 'pause', 'resume', 'cancel',
-                                                        'translations_folder', 'last_run_folder', 'export_csv', 'import_csv', 'backup'}
-
-
-def test_new_commands_search_and_delegate_to_existing_flows():
-    app, calls = fake_app()
-    app.last_run = {'files': ['book.pgn']}
-    for query, command_id, method in (
-        ('pasta minhas traducoes', 'translations_folder', 'open_translations_folder'),
-        ('pasta ultima execucao', 'last_run_folder', 'open_last_run_folder'),
-        ('exportar csv', 'export_csv', 'export_csv'),
-        ('importar csv', 'import_csv', 'import_csv'),
-        ('backup banco', 'backup', 'backup_database'),
-    ):
-        assert command_id in [item.id for item in filter_commands(commands_for(app), query)]
-        assert run_command(app, command_id) is None
-        assert calls[-1] == method
-
-
-def test_last_run_folder_and_import_recheck_current_state():
-    app, calls = fake_app()
-    assert run_command(app, 'last_run_folder')
-    app.last_run = {'files': ['book.pgn']}
-    assert next(item for item in commands_for(app) if item.id == 'last_run_folder').reason is None
-    app.last_run = None
-    assert run_command(app, 'last_run_folder')
-    assert next(item for item in commands_for(app) if item.id == 'import_csv').reason is None
-    app.is_processing = True
-    assert 'andamento' in run_command(app, 'import_csv')
-    assert run_command(app, 'export_csv') is None
-    assert run_command(app, 'backup') is None
-    assert calls == ['export_csv', 'backup_database']
+                                                        'edit_translations', 'retry', 'pause', 'resume', 'cancel', 'export_metrics'}
 
 
 def test_search_accepts_accents_case_and_multiple_terms():

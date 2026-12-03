@@ -41,6 +41,7 @@ def timed_google_translator(source, target):
             raise _SharedWaitStopped()
         if client._metrics is not None:
             client._metrics.record_attempt(len(kwargs.get("params", {}).get("q", "")))
+        kwargs["allow_redirects"] = False
         response = requests.get(*args, timeout=30, **kwargs)
         if client._metrics is not None:
             client._metrics.record_status(response.status_code)
@@ -110,7 +111,10 @@ class DeepTranslatorAdapter:
                 delay = parse_retry_after(exc.retry_after)
                 if pacer is not None and (exc.status in (403, 429) or delay is not None):
                     minimum = 300.0 if exc.status == 403 else 30.0 if exc.status == 429 else 0.0
-                    if not pacer.defer_shared(max(delay or 0.0, minimum), log_message):
+                    deferred = pacer.defer_shared(max(delay or 0.0, minimum), log_message)
+                    if not deferred:
+                        if exc.status == 429:
+                            pacer.notify_rate_limited()
                         return None
                 if delay is not None:
                     for control in controls:
@@ -118,12 +122,15 @@ class DeepTranslatorAdapter:
                             control.retry_after_blocked = True
                         else:
                             control.retry_after_not_before = time.monotonic() + delay
+                if exc.status == 429 and pacer is not None:
+                    pacer.notify_rate_limited()
                 if log_message:
                     log_message(f"[ERRO deep-translator] Servidor temporariamente indisponível (HTTP {exc.status}).")
                 return None
             except TooManyRequests:
                 if pacer is not None:
                     pacer.record_rate_limited()
+                    pacer.notify_rate_limited("library_limit")
                 if log_message:
                     log_message("[ERRO deep-translator] Limite de requisicoes atingido.")
                 return None

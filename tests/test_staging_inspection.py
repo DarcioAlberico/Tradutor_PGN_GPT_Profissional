@@ -145,3 +145,166 @@ def test_reparse_points_are_not_reported_as_temporary_folders(tmp_path):
     iterator.__exit__ = Mock(return_value=False)
     with patch("tradutor_pgn.translation_library.os.scandir", return_value=iterator):
         assert translation_library.inspect_staging_directories(tmp_path, now=100000).total == 0
+
+
+def test_staging_details_count_files_without_reading_or_modifying_content(tmp_path):
+    folder = tmp_path / ".livro-BR.tmp-abc"
+    folder.mkdir()
+    original = folder / "livro.pgn"
+    original.write_bytes(b"original secreto")
+    (folder / "livro-BR.pgn").write_bytes(b"traduzido secreto")
+    (folder / "manifesto.json").write_bytes(b"incompleto")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    result = translation_library.inspect_staging_details(tmp_path, min_age_seconds=0)
+    assert result[0].name == folder.name
+    assert result[0].pgn_files == 2
+    assert result[0].manifest_present is True
+    assert result[0].status == "ok"
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    report = translation_library.format_staging_details(result)
+    assert "secreto" not in report
+    assert "não comprova" in report.lower()
+
+
+def test_staging_details_honors_cancellation(tmp_path):
+    with pytest.raises(translation_library.StagingInspectionCanceled):
+        translation_library.inspect_staging_details(tmp_path, should_cancel=lambda: True)
+
+
+def test_staging_details_do_not_treat_directories_as_files(tmp_path):
+    folder = tmp_path / ".livro.tmp-abc"
+    folder.mkdir()
+    (folder / "manifesto.json").mkdir()
+    (folder / "falso.pgn").mkdir()
+    item = translation_library.inspect_staging_details(tmp_path, min_age_seconds=0)[0]
+    assert item.status == "ok"
+    assert item.pgn_files == 0
+    assert item.manifest_present is False
+    assert item.other_entries == 2
+
+
+def test_library_palette_action_displays_staging_details(tmp_path):
+    from tradutor_pgn.translation_library_window import TranslationLibraryWindow
+    window = SimpleNamespace(closed=False, root_path=tmp_path, win=object())
+    def run(_parent, _title, work, on_success=None, **_kwargs):
+        on_success(work(SimpleNamespace(cancelado=lambda: False)))
+    with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+         patch("tradutor_pgn.translation_library_window.show_selectable_report") as dialog:
+        TranslationLibraryWindow.inspect_staging_details(window)
+    assert "Nenhuma pasta" in dialog.call_args.args[2]
+
+
+def test_staging_integrity_can_verify_manifest_without_modifying_files(tmp_path):
+    from tradutor_pgn.translation_output import publish_translation_bundle
+    source = tmp_path / "livro.pgn"
+    source.write_bytes(b"original")
+    root = tmp_path / "biblioteca"
+    def generate(path):
+        with open(path, "wb") as stream:
+            stream.write(b"traduzido")
+        return True
+    published = publish_translation_bundle(str(source), "pt", str(root), generate)
+    folder = root / ".livro-BR.tmp-exemplo"
+    os.replace(published.bundle_dir, folder)
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    result = translation_library.verify_staging_bundles(root, min_age_seconds=0)
+    assert [(item.name, item.status) for item in result] == [(folder.name, "verified")]
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    (folder / "livro-BR.pgn").write_bytes(b"alterado")
+    result = translation_library.verify_staging_bundles(root, min_age_seconds=0)
+    assert result[0].status == "mismatch"
+    assert "não comprova" in translation_library.format_staging_verification(result).lower()
+
+
+def test_staging_integrity_without_manifest_is_unavailable(tmp_path):
+    folder = tmp_path / ".obra.tmp-teste"
+    folder.mkdir()
+    (folder / "obra.pgn").write_bytes(b"parcial")
+    result = translation_library.verify_staging_bundles(tmp_path, min_age_seconds=0)
+    assert result[0].status == "unavailable"
+    assert (folder / "obra.pgn").read_bytes() == b"parcial"
+
+
+def test_staging_integrity_cancellation_discards_partial_results(tmp_path):
+    for name in (".a.tmp-test", ".b.tmp-test"):
+        (tmp_path / name).mkdir()
+    outcomes = [translation_library.IntegrityResult("verified"), translation_library.IntegrityResult("canceled")]
+    with patch.object(translation_library, "verify_bundle", side_effect=outcomes):
+        with pytest.raises(translation_library.StagingInspectionCanceled):
+            translation_library.verify_staging_bundles(tmp_path, min_age_seconds=0)
+
+
+def test_library_action_displays_staging_integrity_results(tmp_path):
+    from tradutor_pgn.translation_library_window import TranslationLibraryWindow
+    window = SimpleNamespace(closed=False, root_path=tmp_path, win=object())
+    def run(_parent, _title, work, on_success=None, **_kwargs):
+        on_success(work(SimpleNamespace(cancelado=lambda: False)))
+    with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+         patch("tradutor_pgn.translation_library_window.show_selectable_report") as dialog:
+        TranslationLibraryWindow.verify_staging(window)
+    assert "Nenhuma pasta" in dialog.call_args.args[2]
+
+
+def test_recent_staging_listing_includes_recent_folders_without_touching_them(tmp_path):
+    folder = tmp_path / ".obra.tmp-recent"
+    folder.mkdir()
+    (folder / "trabalho.pgn").write_bytes(b"rascunho")
+    result = translation_library.inspect_staging_directories(tmp_path, min_age_seconds=0)
+    assert result.total == 1 and result.entries[0].name == folder.name
+    report = translation_library.format_staging_inspection(result)
+    assert "ativa" in report.lower()
+    assert (folder / "trabalho.pgn").read_bytes() == b"rascunho"
+
+
+def test_library_recent_staging_action_uses_zero_age_and_selectable_report(tmp_path):
+    from tradutor_pgn.translation_library_window import TranslationLibraryWindow
+    window = SimpleNamespace(closed=False, root_path=tmp_path, win=object())
+    result = translation_library.StagingInspection(0, (), min_age_seconds=0)
+    def run(_parent, _title, work, on_success=None, **_kwargs):
+        on_success(work(SimpleNamespace(cancelado=lambda: False)))
+    with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+         patch("tradutor_pgn.translation_library_window.inspect_staging_directories", return_value=result) as scan, \
+         patch("tradutor_pgn.translation_library_window.show_selectable_report") as report:
+        TranslationLibraryWindow.inspect_recent_staging(window)
+    assert scan.call_args.kwargs["min_age_seconds"] == 0
+    assert "ativa" in report.call_args.args[2].lower()
+
+
+def test_open_library_folder_rechecks_existence_without_creating_it(tmp_path):
+    from tradutor_pgn.translation_library_window import TranslationLibraryWindow
+    calls = []
+    status = SimpleNamespace(configure=lambda **kwargs: calls.append(kwargs.get("text")))
+    root = tmp_path / "biblioteca"
+    window = SimpleNamespace(closed=False, root_path=str(root), status_label=status,
+                             _open=lambda path: calls.append(path))
+    TranslationLibraryWindow.open_library_folder(window)
+    assert not root.exists()
+    assert calls and "disponível" in calls[-1]
+    root.mkdir()
+    TranslationLibraryWindow.open_library_folder(window)
+    assert calls[-1] == root
+
+
+def test_reports_can_label_any_age_without_calling_recent_folders_old():
+    details = [translation_library.StagingDetail(".a.tmp-x", "ok", 1, False, 0)]
+    verified = [translation_library.StagingVerification(".a.tmp-x", "unavailable")]
+    for text in (translation_library.format_staging_details(details, include_recent=True),
+                 translation_library.format_staging_verification(verified, include_recent=True)):
+        assert "qualquer idade" in text.lower()
+        assert "não comprova" in text.lower()
+
+
+def test_library_can_inspect_and_verify_recent_staging(tmp_path):
+    from tradutor_pgn.translation_library_window import TranslationLibraryWindow
+    window = SimpleNamespace(closed=False, root_path=tmp_path, win=object())
+    def run(_parent, _title, work, on_success=None, **_kwargs):
+        on_success(work(SimpleNamespace(cancelado=lambda: False)))
+    with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+         patch("tradutor_pgn.translation_library_window.inspect_staging_details", return_value=()) as detail, \
+         patch("tradutor_pgn.translation_library_window.verify_staging_bundles", return_value=()) as verify, \
+         patch("tradutor_pgn.translation_library_window.show_selectable_report") as report:
+        TranslationLibraryWindow.inspect_staging_details(window, include_recent=True)
+        TranslationLibraryWindow.verify_staging(window, include_recent=True)
+    assert detail.call_args.kwargs["min_age_seconds"] == 0
+    assert verify.call_args.kwargs["min_age_seconds"] == 0
+    assert all("qualquer idade" in call.args[2] for call in report.call_args_list)

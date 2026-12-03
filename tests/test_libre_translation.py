@@ -61,9 +61,32 @@ def test_provider_is_available_without_llm_key(monkeypatch):
     monkeypatch.setattr(app_actions, 'load_settings', lambda: {})
     monkeypatch.setattr(app_actions, 'ask_translation_provider', lambda *args: 'libretranslate')
     monkeypatch.setattr(app_actions, 'write_main_window_settings', lambda *args: None)
+    monkeypatch.setattr(app_actions, 'confirm_provider_privacy', lambda *args: True)
     app = SimpleNamespace(translation_provider='google')
     assert app_actions.choose_translation_provider(app) == 'libretranslate'
     assert app.translation_provider == 'libretranslate'
+
+
+def test_worker_uses_approved_endpoint_even_if_settings_change(tmp_path, monkeypatch):
+    from helpers import WorkerFallbackHarness
+    from tradutor_pgn import translation_worker
+    calls = []
+    class FakeLibre:
+        run_label = 'libretranslate'
+        def __init__(self, url, *_args):
+            calls.append(url)
+        def describe(self):
+            return 'LibreTranslate'
+        def translate_batch(self, texts, target, log, cancel, contexts=None):
+            return [f'<{text}>' for text in texts]
+    monkeypatch.setattr(translation_worker, 'LibreTranslator', FakeLibre)
+    monkeypatch.setattr(translation_worker.api_keys, 'load_api_key', lambda *args: None)
+    monkeypatch.setattr(translation_worker, 'load_settings', lambda: {'libretranslate': {'url': 'https://changed.example'}})
+    harness = WorkerFallbackHarness()
+    app, _ = harness.run_worker(tmp_path, lambda *args: None, provider='libretranslate',
+                                approved_libre_url='https://approved.example')
+    assert calls == ['https://approved.example']
+    assert not any('[ERRO GERAL]' in line for line in app.logs)
 
 def test_worker_sends_structured_batch_and_saves_results(tmp_path, monkeypatch):
     from helpers import WorkerFallbackHarness

@@ -1,0 +1,61 @@
+"""Descrição dos dados enviados e identidade versionada do consentimento."""
+
+from dataclasses import dataclass
+import hashlib
+
+from .libre_translation import validate_url
+
+
+NOTICE_VERSION = 1
+PROVIDER_ENDPOINTS = {
+    "anthropic": "https://api.anthropic.com",
+    "openai": "https://api.openai.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+}
+_LLM_POLICIES = {
+    "anthropic": ("Claude (Anthropic)", PROVIDER_ENDPOINTS["anthropic"], "https://www.anthropic.com/legal"),
+    "openai": ("OpenAI", PROVIDER_ENDPOINTS["openai"], "https://developers.openai.com/api/docs/guides/your-data"),
+    "deepseek": ("DeepSeek", PROVIDER_ENDPOINTS["deepseek"], "https://cdn.deepseek.com/policies/en-US/deepseek-open-platform-terms-of-service.html"),
+}
+
+
+@dataclass(frozen=True)
+class PrivacyNotice:
+    key: str
+    endpoint: str
+    policy_url: str | None
+    message: str
+
+
+def notice_for(provider, endpoint=None):
+    if provider == "google-cloud":
+        from .google_cloud_translation import ENDPOINT, POLICY_URL
+        return PrivacyNotice(
+            "privacy-v1:google-cloud", ENDPOINT, POLICY_URL,
+            f"O Google Cloud Translation ({ENDPOINT}) receberá os comentários a traduzir e os "
+            "idiomas selecionados, sem contexto de lances nem regras do glossário. A API oficial "
+            "é cobrada por caractere na conta do Google Cloud dona da chave, conforme os termos "
+            f"e a política de dados do serviço: {POLICY_URL}",
+        )
+    if provider == "libretranslate":
+        endpoint = validate_url(endpoint)
+        identity = hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
+        return PrivacyNotice(
+            f"privacy-v1:libretranslate:{identity}", endpoint, None,
+            f"A instância {endpoint} receberá os comentários e os idiomas selecionados. "
+            "A instância pode ser local ou remota; sua política e custo dependem do operador. "
+            "Uma chave configurada também é enviada à instância."
+            + (" Este endereço usa HTTP: comentários e chave trafegam sem criptografia."
+               if endpoint.lower().startswith("http://") else ""),
+        )
+    if provider not in _LLM_POLICIES:
+        raise ValueError("Provedor desconhecido")
+    label, endpoint, policy = _LLM_POLICIES[provider]
+    return PrivacyNotice(
+        f"privacy-v1:{provider}", endpoint, policy,
+        f"O serviço {label} ({endpoint}) receberá os comentários a traduzir, os idiomas, "
+        "trechos de contexto dos lances, todas as regras automáticas do glossário para o par "
+        "de idiomas e sugestões do glossário que coincidam com o lote. "
+        "O custo depende do modelo, da quantidade de texto e das condições da sua conta. "
+        f"Consulte os termos e políticas: {policy}",
+    )

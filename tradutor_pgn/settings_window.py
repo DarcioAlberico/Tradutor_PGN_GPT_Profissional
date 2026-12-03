@@ -1,4 +1,4 @@
-"""A tela de Configuracoes (garantia M4, ROADMAP 28.10).
+﻿"""A tela de Configuracoes (garantia M4, ROADMAP 28.10).
 
 Ate aqui `utf8_bom` e `wrap_columns` so existiam no JSON editado a mao — o
 mesmo JSON que o Bloco de Notas ja apagou uma vez (ROADMAP 12.1). Esta janela
@@ -30,6 +30,7 @@ import customtkinter as ctk
 
 from . import api_keys, app_paths, first_run
 from .libre_translation import DEFAULT_URL, check_instance, validate_url
+from . import google_cloud_translation
 from .editor_common import ERROR_TEXT_COLOR, MUTED_TEXT_COLOR, OK_TEXT_COLOR
 from .editor_widgets import flash_message
 from .google_cooldown import (
@@ -39,6 +40,7 @@ from .google_cooldown import (
 )
 from .llm_providers import PROVIDERS, anthropic_sdk_available, check_credentials, model_setting_key
 from .pgn_positions import chess_available
+from .provider_consent import ConsentStore
 from .pgn_utils import PGN_EXPORT_LINE_WIDTH
 from .personal_dictionary import PersonalDictionary
 from .settings import (
@@ -71,6 +73,8 @@ from .window_utils import bring_window_to_front
 def key_storage_description():
     if api_keys.dpapi_available():
         return "As chaves gravadas são protegidas pelo DPAPI desta conta do Windows."
+    if api_keys.storage_kind() == api_keys.CIFRA_KEYRING:
+        return "As chaves gravadas ficam no chaveiro do sistema desta conta."
     return ("Neste sistema, as chaves salvas ficam sem criptografia. "
             "Prefira usar uma variável de ambiente para não gravá-las em disco.")
 
@@ -104,6 +108,7 @@ class SettingsWindow:
         # `(secao, chave) -> widget`: o que a garantia M4 confere. Cada opcao de
         # `USER_OPTION_SECTIONS` precisa aparecer aqui, ou o teste acusa.
         self.controls = {}
+        self.sections = {}
 
         settings = load_settings()
         self.output = read_output_settings(settings)
@@ -167,10 +172,17 @@ class SettingsWindow:
         self.build_board_section()
         self.build_llm_section()
         self.build_libre_section()
+        self.build_google_cloud_section()
         self.build_data_dir_section()
         self.build_google_quota_section()
         self.build_writing_section()
         self.build_actions()
+        self.win.bind("<Control-k>", self.open_command_palette)
+        self.win.bind("<Control-K>", self.open_command_palette)
+
+    def open_command_palette(self, event=None):
+        from .command_palette import open_settings_command_palette
+        return open_settings_command_palette(self, event)
 
     def build_writing_section(self):
         frame = self.section(5, "Revisão linguística")
@@ -422,12 +434,21 @@ class SettingsWindow:
 
     def section(self, row, title):
         frame = ctk.CTkFrame(self.body, corner_radius=8)
+        self.sections[row] = frame
         frame.grid(row=row, column=0, sticky="ew", padx=6, pady=(12 if row == 0 else 0, 10))
         frame.columnconfigure(1, weight=1)
         ctk.CTkLabel(
             frame, text=title, anchor="w", font=ctk.CTkFont(weight="bold")
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 4))
         return frame
+
+    def show_section(self, row):
+        """Rola a seção para a área visível sem alterar valores do formulário."""
+        self.win.update_idletasks()
+        canvas = self.body._parent_canvas
+        total_height = self.body.winfo_reqheight()
+        if total_height > 0:
+            canvas.yview_moveto(self.sections[row].winfo_y() / total_height)
 
     def hint(self, parent, row, text, columnspan=2):
         ctk.CTkLabel(
@@ -584,10 +605,100 @@ class SettingsWindow:
         self.clear_key_vars["libretranslate"] = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(frame, text="Apagar chave salva", variable=self.clear_key_vars["libretranslate"]).grid(row=3, column=1, padx=10, sticky="w")
         self.hint(frame, 4, "A instância deve estar em execução e ter os idiomas instalados. Um endereço remoto recebe os comentários. " + key_storage_description())
+
         self.libre_test_button = ctk.CTkButton(frame, text="Testar conexão e idiomas", command=self.test_libre_instance)
         self.libre_test_button.grid(row=5, column=0, padx=10, pady=(6, 4), sticky="w")
         self.libre_test_label = ctk.CTkLabel(frame, text="", anchor="w", justify=tk.LEFT, wraplength=self.HINT_WRAP)
         self.libre_test_label.grid(row=6, column=0, columnspan=2, padx=10, sticky="ew")
+        self.forget_consents_button = ctk.CTkButton(
+            frame, text="Esquecer consentimentos de provedores", command=self.forget_provider_consents,
+        )
+        self.forget_consents_button.grid(row=7, column=0, columnspan=2, padx=10, pady=(8, 4), sticky="w")
+        self.hint(frame, 8, "Ao esquecer, os avisos de todos os provedores serão apresentados novamente. As chaves não são apagadas e uma execução já iniciada não é interrompida.")
+
+    def forget_provider_consents(self):
+        if not messagebox.askyesno(
+            "Consentimento dos provedores",
+            "Esquecer todas as escolhas lembradas? Os avisos serão apresentados novamente. As chaves não serão alteradas e uma execução já iniciada não será interrompida.",
+            parent=self.win,
+        ):
+            return
+        try:
+            ConsentStore(app_paths.data_path("provider-consent.db")).revoke_all()
+        except (OSError, sqlite3.Error, ValueError):
+            messagebox.showerror("Consentimento dos provedores", "Não foi possível esquecer as escolhas. Nenhuma confirmação foi presumida.", parent=self.win)
+            return
+        messagebox.showinfo("Consentimento dos provedores", "As escolhas lembradas foram esquecidas.", parent=self.win)
+
+    def build_google_cloud_section(self):
+        """RG-001: a chave da API oficial do Google Cloud Translation."""
+        pid = google_cloud_translation.KEY_ID
+        frame = self.section(8, "Google Cloud Translation (oficial)")
+        frame.columnconfigure(1, weight=1)
+        ctk.CTkLabel(frame, text="Chave de API", anchor="w").grid(row=1, column=0, padx=10, pady=4, sticky="w")
+        estado = api_keys.stored_key_state(pid)
+        do_ambiente = os.environ.get(google_cloud_translation.ENV_VAR, "").strip()
+        if do_ambiente:
+            marcador = f"do ambiente ({google_cloud_translation.ENV_VAR}) {api_keys.mask_api_key(do_ambiente)}"
+        elif estado == "ok":
+            marcador = f"gravada {api_keys.mask_api_key(api_keys.load_api_key(pid))}"
+        elif estado == "ilegivel":
+            marcador = "gravada, ilegível nesta conta — digite de novo"
+        else:
+            marcador = "sem chave"
+        self.key_entries[pid] = ctk.CTkEntry(frame, show="•", placeholder_text=marcador)
+        self.key_entries[pid].grid(row=1, column=1, padx=10, pady=4, sticky="ew")
+        self.clear_key_vars[pid] = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(frame, text="Apagar chave salva", variable=self.clear_key_vars[pid]).grid(
+            row=2, column=1, padx=10, sticky="w")
+        self.hint(frame, 3, (
+            "Serviço oficial e cobrado por caractere na sua conta do Google Cloud (edição Basic). "
+            "Crie uma chave de API restrita à Cloud Translation API no console do projeto. "
+            f"A variável de ambiente {google_cloud_translation.ENV_VAR} tem precedência. "
+            + key_storage_description()))
+        self.google_cloud_test_button = ctk.CTkButton(
+            frame, text="Testar chave e idiomas", command=self.test_google_cloud_key)
+        self.google_cloud_test_button.grid(row=4, column=0, padx=10, pady=(6, 4), sticky="w")
+        self.google_cloud_test_label = ctk.CTkLabel(
+            frame, text="", anchor="w", justify=tk.LEFT, wraplength=self.HINT_WRAP)
+        self.google_cloud_test_label.grid(row=5, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+
+    def test_google_cloud_key(self):
+        """Consulta só a lista de idiomas, fora da thread da interface; o que
+        está digitado vale para o teste, sem gravar."""
+        pid = google_cloud_translation.KEY_ID
+        chave = self.key_entries[pid].get().strip() or api_keys.load_api_key(
+            pid, google_cloud_translation.ENV_VAR)
+        source = self.app.source_language.get()
+        target = self.app.target_language.get()
+        self._google_cloud_results = queue.Queue()
+        results = self._google_cloud_results
+        self.google_cloud_test_button.configure(state="disabled")
+        self.google_cloud_test_label.configure(text="Testando a chave…", text_color=MUTED_TEXT_COLOR)
+
+        def run():
+            try:
+                results.put(google_cloud_translation.check_credentials(chave, source, target))
+            except Exception:
+                results.put((False, "Não foi possível testar a chave do Google Cloud Translation."))
+
+        threading.Thread(target=run, daemon=True).start()
+        self.win.after(100, self._poll_google_cloud_test)
+
+    def _poll_google_cloud_test(self):
+        try:
+            ok, message = self._google_cloud_results.get_nowait()
+        except queue.Empty:
+            try:
+                self.win.after(100, self._poll_google_cloud_test)
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.google_cloud_test_button.configure(state="normal")
+            self.google_cloud_test_label.configure(text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
+        except tk.TclError:
+            pass
 
     def test_libre_instance(self):
         """Executa a consulta de idiomas fora da thread da interface."""
@@ -802,6 +913,10 @@ class SettingsWindow:
         actions.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
         self.status_label = ctk.CTkLabel(actions, text="", anchor="w")
         self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.btn_commands = ctk.CTkButton(
+            actions, text="Comandos (Ctrl+K)", width=145, command=self.open_command_palette
+        )
+        self.btn_commands.pack(side=tk.LEFT, padx=(0, 6))
         self.btn_cancel = ctk.CTkButton(
             actions, text="Cancelar", width=100, command=self.win.destroy
         )

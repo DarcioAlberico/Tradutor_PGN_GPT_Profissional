@@ -1,4 +1,17 @@
-﻿# Benchmark de extração PGN
+﻿# Benchmarks
+
+## Gate do CI (RG-040)
+
+```powershell
+uv run --locked python -m benchmarks.gate --samples 5
+```
+
+Roda os quatro benchmarks em tamanho pequeno e falha se alguma mediana passar
+do teto de `orcamento-ci.json` (cerca de 15× a medição local de referência).
+Serve para pegar regressões de ordem de grandeza no CI, não microvariações.
+Ao mudar um teto, registre o motivo e a medição que o justifica.
+
+# Benchmark de extração PGN
 
 Execute na raiz do projeto, com as dependências instaladas:
 

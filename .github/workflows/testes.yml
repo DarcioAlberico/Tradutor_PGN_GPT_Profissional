@@ -9,7 +9,8 @@
 # apertado — por isso o `timeout-minutes` e por passo, para o log dizer QUAL
 # passo estourou.
 #
-# Falhas de tipagem ou da suite de janelas impedem concluir a validacao.
+# Testes de interface sao marcados `gui`, inclusive os de modulos menores.
+# A verificacao inicial do Tk impede um runner sem display de passar por skips.
 name: testes
 
 on:
@@ -32,15 +33,28 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, upstream ref verified 2026-10-29
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: uv
-        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           enable-cache: true
 
       - name: Dependencias (com o extra do tabuleiro, para os testes dele rodarem)
-        run: uv sync --extra tabuleiro --extra llm
+        run: uv sync --locked --extra tabuleiro --extra llm
+
+      - name: Instalacao pip em ambiente limpo
+        shell: pwsh
+        run: |
+          uv run --locked python -m venv "$env:RUNNER_TEMP\pgn-pip-smoke"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pipPython = "$env:RUNNER_TEMP\pgn-pip-smoke\Scripts\python.exe"
+          & $pipPython -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pipPython -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $pipPython -W error -c 'import requests,chardet,customtkinter,deep_translator,spylls;import tradutor_pgn.app'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Instalacao pip em ambiente limpo
         shell: pwsh
@@ -66,11 +80,22 @@ jobs:
 
       - name: Suite headless
         timeout-minutes: 10
-        run: uv run python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_editor_windows.py --ignore=tests/test_main_window.py
+        run: uv run python -m pytest tests -q -p no:cacheprovider --strict-markers -m "not gui"
+
+      # RG-040: tetos de ~15x a medicao local; pega regressao de ordem de
+      # grandeza, nao ruido do runner. Ver benchmarks/orcamento-ci.json.
+      - name: Gate de benchmarks
+        timeout-minutes: 5
+        run: uv run python -m benchmarks.gate --samples 5
 
       - name: Suite de janelas
         timeout-minutes: 25
-        run: uv run python -m pytest tests/test_editor_windows.py tests/test_main_window.py -q -p no:cacheprovider
+        shell: pwsh
+        run: |
+          uv run python -c 'import tkinter as tk; root = tk.Tk(); root.withdraw(); root.update(); root.destroy()'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run python -m pytest tests -q -p no:cacheprovider --strict-markers -m gui
+          exit $LASTEXITCODE
 
   build:
     name: Release autocontido (manual)
@@ -129,7 +154,7 @@ jobs:
           if (-not (Test-Path "dist/PGN_Tradutor_Pro/PGN_Tradutor_Pro.exe")) { throw "sem exe" }
           if (-not (Test-Path "dist/PGN_Tradutor_Pro/_internal/tradutor_pgn/Substituicoes-inicial.txt")) { throw "sem glossario inicial" }
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: PGN_Tradutor_Pro-dist
           path: dist/PGN_Tradutor_Pro

@@ -37,7 +37,7 @@ class TranslationApiTests(unittest.TestCase):
             def __init__(self):
                 self.calls = []
 
-            def get(self, url, params=None, timeout=None):
+            def get(self, url, params=None, timeout=None, allow_redirects=None):
                 self.calls.append((url, params, timeout))
                 return FakeResponse()
 
@@ -69,7 +69,7 @@ class CancelReachesTheRetryLoopTests(unittest.TestCase):
             self.status = status
             self.ligar_flag = ligar_flag
 
-        def get(self, _url, params=None, timeout=None):
+        def get(self, _url, params=None, timeout=None, allow_redirects=None):
             self.chamadas += 1
             if self.ligar_flag is not None:
                 self.ligar_flag.set()

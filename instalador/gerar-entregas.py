@@ -3,6 +3,7 @@
 
     python instalador/gerar-entregas.py            # executavel, instalador e portatil
     python instalador/gerar-entregas.py --so-exe   # so o dist/ do PyInstaller
+    python instalador/gerar-entregas.py --sem-google-experimental  # desabilita ambos os motores não oficiais
 
 Tres passos, nesta ordem, parando no primeiro que falhar:
 
@@ -24,6 +25,7 @@ Tudo sai em `instalador/saida/`. So usa a biblioteca padrao: roda com qualquer
 Python 3, e o `uv` tem de estar no PATH.
 """
 import os
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,7 +34,12 @@ import time
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, RAIZ)
+from tradutor_pgn import __version__  # noqa: E402
+from tradutor_pgn.delivery_hashes import (  # noqa: E402
+    build_provenance, export_runtime_sbom, write_checksums, write_provenance,
+)
 from ferramentas.preparar_languagetool import validate_bundle, validate_distribution  # noqa: E402
+
 AMBIENTE = os.path.join(RAIZ, "build", "venv-exe")
 SAIDA = os.path.join(RAIZ, "instalador", "saida")
 EXE = os.path.join(RAIZ, "dist", "PGN_Tradutor_Pro", "PGN_Tradutor_Pro.exe")
@@ -61,6 +68,14 @@ def _rodar(passo, comando, env=None):
         raise SystemExit(f"\nFALHOU em: {passo} (codigo {resultado.returncode})")
 
 
+def _assinatura(caminho):
+    try:
+        info = os.stat(caminho)
+    except FileNotFoundError:
+        return None
+    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+
+
 def main(argv):
     inicio = time.time()
     try:
@@ -74,7 +89,9 @@ def main(argv):
         print("ERRO: `uv` nao esta no PATH (https://docs.astral.sh/uv/).")
         return 1
 
+    provenance = build_provenance(RAIZ, __version__) if "--so-exe" not in argv else None
     env = dict(os.environ, UV_PROJECT_ENVIRONMENT=AMBIENTE)
+    env["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] = "1" if "--sem-google-experimental" in argv else "0"
     # Um `.venv` ativado deixa o VIRTUAL_ENV apontando para ele, e o uv avisa
     # que vai ignora-lo. Tirar a variavel so tira o aviso.
     env.pop("VIRTUAL_ENV", None)
@@ -100,8 +117,24 @@ def main(argv):
     # confere a pasta do programa (so o `.exe` e o `_internal`, garantia I11):
     # se ela tiver uma chave de API, um banco ou um marcador, nenhuma das duas
     # entregas sai.
+    prefixo = f"PGN-Tradutor-Pro-{__version__}"
+    entregas = [os.path.join(SAIDA, prefixo + "-instalador.exe"),
+                os.path.join(SAIDA, prefixo + "-portatil.zip")]
+    anteriores = [_assinatura(caminho) for caminho in entregas]
     _rodar("portatil (zip)", [sys.executable, os.path.join("instalador", "empacotar-portatil.py")])
     _rodar("instalador (Inno Setup)", [iscc, "/Q", os.path.join("instalador", "PGN_Tradutor_Pro.iss")])
+    if any((atual := _assinatura(caminho)) is None or atual == anterior
+           for caminho, anterior in zip(entregas, anteriores)):
+        raise SystemExit("FALHOU: uma entrega não foi criada ou atualizada nesta execução")
+    sbom = os.path.join(SAIDA, prefixo + "-sbom-lock.json")
+    export_runtime_sbom(RAIZ, sbom)
+    with open(sbom, "rb") as stream:
+        provenance["sbom_sha256"] = hashlib.sha256(stream.read()).hexdigest()
+    checksums = os.path.join(SAIDA, prefixo + "-SHA256SUMS.txt")
+    write_checksums([*entregas, sbom], checksums)
+    with open(checksums, "rb") as stream:
+        provenance["checksums_sha256"] = hashlib.sha256(stream.read()).hexdigest()
+    write_provenance(provenance, os.path.join(SAIDA, prefixo + "-proveniencia.json"))
 
     # So o que ESTA rodada gravou: a pasta guarda as entregas de versoes
     # anteriores, e lista-las junto misturaria o novo com o velho.

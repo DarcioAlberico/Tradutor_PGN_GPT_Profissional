@@ -1334,7 +1334,87 @@ def glossary_conflicts(entries):
                 "contexts": contextos,
             }
 
+    _add_contained_pattern_conflicts(
+        conflicts, patterns, replacements, rule_types, scopes, rules
+    )
     return conflicts
+
+
+def _add_contained_pattern_conflicts(conflicts, patterns, replacements, rule_types, scopes, rules):
+    """A regra longa que uma curta PRIORIZADA consome por dentro (S9, 2026-12-02).
+
+    O agrupamento por `casefold` so enxerga padroes iguais. Mas com prioridade
+    (S10) uma regra curta roda antes de uma longa que a contem, congela o trecho
+    (S4) e a longa nunca dispara: `('Black', 'as pretas')` com prioridade 1 mata
+    `('de Black', 'das pretas')`, e a janela nao dizia nada. Sem prioridade isso
+    nao acontece, porque o comprimento ja poe a longa na frente (S3).
+
+    Quem decide se a longa perde e a aplicacao, nao uma imitacao dela: as
+    candidatas que casam dentro do padrao sao aplicadas a ele, na ordem de
+    producao, e so ha perda se o resultado difere do que a longa produziria.
+
+    A vencedora NAO entra em `group`: "Manter esta" apagaria uma regra que vale
+    para todos os outros textos. A saida e "Priorizar esta", que poe a longa
+    acima dela. Tambem so a perdedora e marcada — a curta continua valendo.
+    """
+    levels = {}
+    for index, pattern in enumerate(patterns):
+        if pattern:
+            levels.setdefault(rule_priority(rules[index]), []).append(index)
+    if len(levels) < 2:
+        return
+
+    folded = [pattern.casefold() for pattern in patterns]
+    shadowers = {}
+    ordered_levels = sorted(levels)
+    for low_position, low in enumerate(ordered_levels):
+        higher = [index for level in ordered_levels[low_position + 1:] for index in levels[level]]
+        for long_index in levels[low]:
+            for short_index in higher:
+                if (len(patterns[short_index]) >= len(patterns[long_index])
+                        or folded[short_index] not in folded[long_index]
+                        or not scopes_overlap(scopes[short_index], scopes[long_index])):
+                    continue
+                if find_glossary_matches(patterns[long_index], patterns[short_index]):
+                    shadowers.setdefault(long_index, []).append(short_index)
+
+    for long_index, candidates in shadowers.items():
+        own = case_adjusted_replacement(patterns[long_index], replacements[long_index])
+        info = conflicts.get(long_index)
+        existing = {context["key"]: context for context in info["contexts"]} if info else {}
+        contexts = []
+        lost = False
+        for key, label, context_types in GLOSSARY_RULE_CONTEXTS:
+            if rule_types[long_index] not in context_types:
+                continue
+            context = dict(existing.get(key) or {
+                "key": key, "label": label, "members": [long_index],
+                "winner": long_index, "disputed": False,
+            })
+            rivals = [index for index in candidates if rule_types[index] in context_types]
+            if rivals and context["winner"] == long_index:
+                members = sorted(rivals + [long_index])
+                order = [members[position]
+                         for position in _specificity_order([rules[index] for index in members])]
+                produced = apply_all_substitutions(
+                    patterns[long_index], [rules[index] for index in order],
+                    order_by_specificity=False,
+                )
+                if produced != own:
+                    winner = next(index for index in order
+                                  if find_glossary_matches(patterns[long_index], patterns[index]))
+                    context["members"] = sorted(set(context["members"]) | {winner})
+                    context["winner"] = winner
+                    context["disputed"] = True
+                    lost = True
+            contexts.append(context)
+        if not lost:
+            continue
+        conflicts[long_index] = {
+            "pattern": patterns[long_index],
+            "group": info["group"] if info else [long_index],
+            "contexts": contexts,
+        }
 
 
 def describe_glossary_conflict(entries, index, conflicts=None):
@@ -1353,7 +1433,11 @@ def describe_glossary_conflict(entries, index, conflicts=None):
     def alvo(winner):
         if winner == index:
             return "esta regra"
-        _, novo = glossary_entry_pair(entries[winner])
+        padrao, novo = glossary_entry_pair(entries[winner])
+        if padrao.casefold() != info["pattern"].casefold():
+            # Padrao contido e priorizado: sem o padrao, "vence 'as pretas'"
+            # numa regra de 'de Black' nao explica de onde veio a disputa.
+            return f"a regra #{winner + 1} ({padrao!r} -> {novo!r}, prioridade maior)"
         return f"a regra #{winner + 1} -> {novo!r}"
 
     contexts = info["contexts"]

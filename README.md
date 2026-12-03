@@ -29,7 +29,8 @@ os contiver, a regeneração é interrompida e o motivo é informado.
 No editor, o painel **Revisão linguística** lista as ocorrências na ordem do
 texto, mostra explicação e até cinco sugestões. Clique numa ocorrência para
 revelar o trecho; use **F7** para avançar e **Shift+F7** para voltar. Sem ocorrência
-linguística ativa, F7 mantém a navegação dos avisos QA. O cabeçalho recolhe o
+linguística ativa, F7 mantém a navegação dos avisos QA; **Ctrl+F7** vai ao
+outro aviso QA pendente mais frequente. O cabeçalho recolhe o
 painel, que também se recolhe em telas estreitas.
 
 **Aplicar** altera a ocorrência selecionada; **Ctrl+Z** desfaz. A tradução é
@@ -202,6 +203,39 @@ qualquer — ele leva tudo o que o interpretador tiver e a analise alcancar, e o
 `--so-exe` ele para depois do executavel. A receita do PyInstaller esta em
 [PGN_Tradutor_Pro.spec](PGN_Tradutor_Pro.spec), com o motivo de cada decisao.
 
+Para gerar a distribuição com os dois motores Google não oficiais desabilitados,
+adicione `--sem-google-experimental` ao comando de geração. A opção vale para o
+executável produzido; outras opções de provedor continuam disponíveis conforme
+suas próprias configurações.
+
+O build completo também grava, em `instalador\saida`, um arquivo
+`*-sbom-lock.json` com o inventário do lock, um arquivo `*-SHA256SUMS.txt`
+com os hashes do instalador, do portátil e do inventário e um arquivo
+`*-proveniencia.json` com o commit, estado do repositório antes do build e hash
+do `uv.lock`. Para conferir cópias colocadas na mesma pasta do manifesto:
+
+```powershell
+python .\instalador\verificar-entregas.py 'C:\pasta\PGN-Tradutor-Pro-0.4.0-SHA256SUMS.txt'
+```
+
+Para conferir também o vínculo do manifesto e do inventário com a proveniência,
+acrescente `--proveniencia 'C:\pasta\PGN-Tradutor-Pro-0.4.0-proveniencia.json'`
+e `--sbom 'C:\pasta\PGN-Tradutor-Pro-0.4.0-sbom-lock.json'`. Isso detecta
+inconsistências entre os arquivos, mas não impede alterações coordenadas em
+todos eles.
+
+Obtenha o manifesto por um canal confiável: hashes detectam alterações, mas não
+autenticam a origem. A proveniência não substitui assinatura e não comprova que
+os arquivos de código permaneceram iguais durante o build. O comando abaixo
+gera um inventário CycloneDX do lock de execução, incluindo o extra LLM:
+
+```powershell
+python .\instalador\gerar-sbom.py 'C:\pasta\dependencias-lock.json'
+```
+
+Esse inventário não é inspeção do executável: inclui dependências condicionais
+de outras plataformas e não cobre todos os binários nativos ou recursos.
+
 Sai em `dist\PGN_Tradutor_Pro\`, e **a pasta esta completa** — nao copie
 nada para dentro dela. O glossario, o dicionario de grafias, a semente e a lista
 de termos suspeitos ja vao embutidos em `_internal\`.
@@ -302,6 +336,15 @@ intervalo pode deslocar o horário em que o serviço recebe a requisição.
 Antes do primeiro uso de cada um desses motores não oficiais, o programa pede
 consentimento para enviar os comentários e idiomas ao Google. Recusar impede
 o início da tradução; a escolha aceita é registrada para aquele motor.
+
+Para Anthropic, OpenAI, DeepSeek e LibreTranslate, o programa mostra o destino
+e os dados enviados antes da tradução. Você pode recusar, permitir uma execução
+ou lembrar a autorização para a versão do aviso. No LibreTranslate, uma URL
+diferente exige nova autorização, e HTTP é indicado como não criptografado. Em
+**Configurações**, a opção **Esquecer consentimentos de provedores** faz os
+avisos voltarem a aparecer, sem apagar chaves nem interromper uma execução já
+iniciada. Versões antigas abertas ao mesmo tempo não participam da proteção
+contra uma confirmação concorrente após a revogação.
 
 ### Instalador
 
@@ -506,8 +549,11 @@ reconciliar o espelho. Apagar o espelho divergente nao resolve o hash pendente.
 Nunca apague o V2 para forcar uma reconstrucao a partir do texto.
 
 **Deduplicar** usa identidade completa e revisao global em uma transacao.
-As acoes em massa **Excluir duplicadas exibidas** e **Manter esta regra**
-continuam desabilitadas enquanto nao houver operacao atomica correspondente.
+**Manter esta** (barra de conflito) e **Excluir regras marcadas** (paleta,
+`Ctrl+K`) apagam varias regras numa unica transacao, com backup criado antes da
+confirmacao; se o catalogo mudou em outra janela, nada e excluido. **Excluir
+duplicadas exibidas** nao aparece no V2: o indice unico da identidade completa
+impede duplicatas exatas.
 
 O `@casa@` no padrao vale pelas **64 casas do tabuleiro**: a linha acima e uma
 no arquivo e 64 regras na aplicacao (`a1-torre`, ... `h8-torre`). As regras que

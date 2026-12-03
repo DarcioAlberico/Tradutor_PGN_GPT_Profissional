@@ -21,7 +21,7 @@ def window(item=None, target="pt"):
 
 @pytest.fixture(autouse=True)
 def isolated_decisions():
-    with patch("tradutor_pgn.repeated_edits_window.ignored_keys", return_value=set()), \
+    with patch("tradutor_pgn.repeated_edits_window.decision_keys", return_value=(set(), set())), \
          patch("tradutor_pgn.repeated_edits_window.available_candidate", side_effect=lambda *_args: nullcontext()):
         yield
 
@@ -171,7 +171,7 @@ def test_restore_all_only_targets_ignored_candidates_from_this_list():
         all_items=[{"old": "a", "new": "b", "ignored": True},
                    {"old": "c", "new": "d", "ignored": False}],
         source_file="work.pgn", source_language="en", target_language="pt",
-        ignored_available=True, refresh=Mock(), win=object(),
+        ignored_available=True, decision_revision=0, refresh=Mock(), win=object(),
         search_var=SimpleNamespace(get=lambda: ""), uncovered_var=SimpleNamespace(get=lambda: False),
         frequency_var=SimpleNamespace(get=lambda: "Todas as frequências"),
     )
@@ -187,7 +187,7 @@ def test_bulk_restore_respects_search_and_uncovered_filter_across_pages():
     items += [{"old": "term-other", "new": "novo", "ignored": True, "rule_produces": "novo"},
               {"old": "not-matching", "new": "novo", "ignored": True, "rule_produces": None}]
     editor = SimpleNamespace(all_items=items, source_file="work.pgn", source_language="en", target_language="pt",
-                             ignored_available=True, refresh=Mock(), win=object(),
+                             ignored_available=True, decision_revision=0, refresh=Mock(), win=object(),
                              search_var=SimpleNamespace(get=lambda: "term"), uncovered_var=SimpleNamespace(get=lambda: True),
                              frequency_var=SimpleNamespace(get=lambda: "Todas as frequências"))
     with patch("tradutor_pgn.repeated_edits_window.restore_ignored") as restore:
@@ -200,7 +200,7 @@ def test_bulk_restore_respects_minimum_frequency():
     items = [{"old": "rook", "new": "torre", "count": 3, "ignored": True},
              {"old": "bishop", "new": "bispo", "count": 10, "ignored": True}]
     editor = SimpleNamespace(all_items=items, source_file="work.pgn", source_language="en", target_language="pt",
-                             ignored_available=True, refresh=Mock(), win=object(),
+                             ignored_available=True, decision_revision=0, refresh=Mock(), win=object(),
                              search_var=SimpleNamespace(get=lambda: ""), uncovered_var=SimpleNamespace(get=lambda: False),
                              frequency_var=SimpleNamespace(get=lambda: "Ao menos 10 ocorrências"))
     with patch("tradutor_pgn.repeated_edits_window.restore_ignored") as restore:
@@ -208,11 +208,25 @@ def test_bulk_restore_respects_minimum_frequency():
     assert restore.call_args.args[0] == [repeated_edits_window.candidate_key("work.pgn", "en", "pt", "bishop", "bispo")]
 
 
+def test_bulk_restore_respects_structured_search_and_passes_revision():
+    items = [{"old": f"torre {i}", "new": "rook", "count": i, "lines": i,
+              "ignored": True, "rule_produces": None} for i in range(60)]
+    editor = SimpleNamespace(all_items=items, source_file="work.pgn", source_language="en", target_language="pt",
+                             ignored_available=True, decision_revision=17, refresh=Mock(), win=object(),
+                             search_var=SimpleNamespace(get=lambda: "antes:torre frequência:>=55"),
+                             uncovered_var=SimpleNamespace(get=lambda: False),
+                             frequency_var=SimpleNamespace(get=lambda: "Todas as frequências"))
+    with patch("tradutor_pgn.repeated_edits_window.restore_ignored") as restore:
+        RepeatedEditsWindow.restore_all_ignored(editor)
+    assert len(restore.call_args.args[0]) == 5
+    assert restore.call_args.kwargs == {"expected_revision": 17}
+
+
 def test_an_ignored_candidate_cannot_be_created_from_a_stale_window():
     editor = window()
     editor.source_file = "work.pgn"
     key = repeated_edits_window.candidate_key("work.pgn", "en", "pt", "rook", "torre")
-    with patch("tradutor_pgn.repeated_edits_window.ignored_keys", return_value={key}), \
+    with patch("tradutor_pgn.repeated_edits_window.decision_keys", return_value=({key}, set())), \
          patch("tradutor_pgn.repeated_edits_window.messagebox.showwarning"):
         RepeatedEditsWindow.create_suggestion_rule(editor)
     editor.catalog.add.assert_not_called()
@@ -225,7 +239,7 @@ def test_automatic_creation_rechecks_curadoria_after_the_preview():
     key = repeated_edits_window.candidate_key("work.pgn", "en", "pt", "rook", "torre")
     def preview(_app, _entry, *, parent, on_decision):
         on_decision(True)
-    with patch("tradutor_pgn.repeated_edits_window.ignored_keys", side_effect=[set(), {key}]), \
+    with patch("tradutor_pgn.repeated_edits_window.decision_keys", side_effect=[(set(), set()), ({key}, set())]), \
          patch("tradutor_pgn.repeated_edits_window.preview_automatic_rule_impact", side_effect=preview), \
          patch("tradutor_pgn.repeated_edits_window.messagebox.showwarning"):
         RepeatedEditsWindow.create_automatic_rule(editor)

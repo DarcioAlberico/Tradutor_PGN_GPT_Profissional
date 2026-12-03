@@ -253,6 +253,79 @@ class LastRunRecordTests(unittest.TestCase):
     def rodar(self, app, alvo="pt"):
         translation_worker.run_translation(app, str(self.pgn), alvo, False)
 
+    def test_optional_observer_receives_published_event(self):
+        from tradutor_pgn.translation_events import BatchStarted, OutputWritten, RunFinished
+        app = FakeApp(self.db_path)
+        events = []
+        translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        self.assertEqual([type(event) for event in events], [BatchStarted, OutputWritten, RunFinished])
+        self.assertEqual(events[0].comments, 2)
+        self.assertEqual(events[1].target_language, "pt")
+        self.assertEqual(events[1].failed_comments, 0)
+        self.assertEqual(events[2].outcome, "completed")
+        self.assertTrue(events[2].record_saved)
+
+    def test_observer_failure_does_not_prevent_publication(self):
+        app = FakeApp(self.db_path)
+        def fail(_event):
+            raise RuntimeError("observer")
+        translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=fail)
+        self.assertTrue(app.last_run["completed"])
+        self.assertTrue(Path(app.last_run["generated"][0]).is_file())
+
+    def test_finish_event_reports_unwritten_run_record(self):
+        from tradutor_pgn.translation_events import RunFinished
+        app = FakeApp(self.db_path)
+        events = []
+        with unittest.mock.patch.object(translation_worker, "finish_translation_run", side_effect=OSError("disco")):
+            translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        final = [event for event in events if isinstance(event, RunFinished)]
+        self.assertEqual(len(final), 1)
+        self.assertEqual(final[0].outcome, "completed")
+        self.assertFalse(final[0].record_saved)
+        self.assertTrue(Path(app.last_run["generated"][0]).is_file())
+
+    def test_finish_event_reports_cancellation(self):
+        from tradutor_pgn.translation_events import RunFinished
+        from tradutor_pgn.translation_output import TranslationBundleResult
+        app = FakeApp(self.db_path)
+        events = []
+        with unittest.mock.patch.object(translation_worker, "publish_translation_bundle",
+                                        return_value=TranslationBundleResult(status="canceled")):
+            translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        final = [event for event in events if isinstance(event, RunFinished)]
+        self.assertEqual(len(final), 1)
+        self.assertEqual(final[0].outcome, "canceled")
+        self.assertTrue(final[0].record_saved)
+
+    def test_finish_event_reports_exception_after_run_started(self):
+        from tradutor_pgn.translation_events import RunFinished
+        app = FakeApp(self.db_path)
+        events = []
+        with unittest.mock.patch.object(translation_worker, "publish_translation_bundle", side_effect=RuntimeError("erro")):
+            translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        final = [event for event in events if isinstance(event, RunFinished)]
+        self.assertEqual(len(final), 1)
+        self.assertEqual(final[0].outcome, "crashed")
+        self.assertTrue(final[0].record_saved)
+
+    def test_no_finish_event_if_run_record_was_never_created(self):
+        from tradutor_pgn.translation_events import RunFinished
+        app = FakeApp(self.db_path)
+        events = []
+        with unittest.mock.patch.object(translation_worker, "begin_translation_run", side_effect=OSError("erro")):
+            translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        self.assertFalse(any(isinstance(event, RunFinished) for event in events))
+
+    def test_missing_record_is_not_reported_as_saved(self):
+        from tradutor_pgn.translation_events import RunFinished
+        app = FakeApp(self.db_path)
+        events = []
+        with unittest.mock.patch.object(translation_worker, "finish_translation_run", return_value=0):
+            translation_worker.run_translation(app, str(self.pgn), "pt", False, on_event=events.append)
+        final = next(event for event in events if isinstance(event, RunFinished))
+        self.assertFalse(final.record_saved)
+
     def test_a_completed_run_is_recorded_with_its_files_and_target(self):
         app = FakeApp(self.db_path)
         app.last_run = None
@@ -391,6 +464,64 @@ class TranslationWorkerTests(unittest.TestCase):
             self.assertEqual(app.progress.value, 1)
             self.assertFalse(app.is_processing)
             self.assertTrue(app.reset_called)
+
+    def test_batch_failure_emits_aggregate_without_comment_text(self):
+        from tradutor_pgn.translation_events import BatchStarted, CommentsFailed, RunFinished
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pgn = base / "private.pgn"
+            pgn.write_text('[Event "Test"]\n\n1. e4 {secret one} e5 {secret two}\n', encoding="utf8")
+            app = FakeApp(base / "cache.db")
+            events = []
+            with unittest.mock.patch.object(translation_worker, "translate_text", return_value=None):
+                translation_worker.run_translation(app, str(pgn), "pt", False, on_event=events.append)
+            self.assertEqual([type(event) for event in events[:2]], [BatchStarted, CommentsFailed])
+            self.assertEqual(events[1].count, 2)
+            self.assertEqual(events[1].reason, "provider_no_response")
+            final = [event for event in events if isinstance(event, RunFinished)]
+            self.assertEqual((final[0].outcome, final[0].failed_comments), ("failed", 2))
+            self.assertNotIn("secret", repr(events))
+            self.assertNotIn("private", repr(events))
+
+    def test_worker_forwards_google_rate_limit_events(self):
+        from test_google_shared_network import Response, Shared
+        from tradutor_pgn.translation_events import RateLimited
+        class SharedWithLimits(Shared):
+            def get_limits(self):
+                return (60, 3000)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pgn = base / "game.pgn"
+            pgn.write_text('[Event "Test"]\n\n1. e4 {secret comment}\n', encoding="utf8")
+            app = FakeApp(base / "cache.db")
+            events = []
+            with unittest.mock.patch.object(translation_worker, "GoogleCooldown", return_value=SharedWithLimits()), \
+                 unittest.mock.patch("requests.sessions.Session.get", return_value=Response(429)) as request, \
+                 unittest.mock.patch("tradutor_pgn.translation_api.wait_for_server_delay", return_value=False), \
+                 unittest.mock.patch.object(translation_worker.time, "sleep"):
+                translation_worker.run_translation(app, str(pgn), "pt", False, on_event=events.append)
+            limited = [event for event in events if isinstance(event, RateLimited)]
+            self.assertEqual(len(limited), request.call_count)
+            self.assertEqual([event.signal for event in limited], ["http_429"] * request.call_count)
+            self.assertTrue(limited, repr(app.logs))
+            self.assertNotIn("secret", repr(limited))
+
+    def test_individual_breaker_reports_attempted_and_unattempted_counts(self):
+        from tradutor_pgn.translation_events import CommentsFailed
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pgn = base / "game.pgn"
+            pgn.write_text('[Event "Test"]\n\n1. e4 {alpha} e5 {beta} 2. Nf3 {gamma} Nc6 {delta} 3. Bb5 {epsilon}\n', encoding="utf8")
+            app = FakeApp(base / "cache.db")
+            events = []
+            def translate(text, *_args, **_kwargs):
+                return "resposta desalinhada" if "|||" in text else None
+            with unittest.mock.patch.object(translation_worker, "translate_text", side_effect=translate), \
+                 unittest.mock.patch.object(translation_worker.time, "sleep"):
+                translation_worker.run_translation(app, str(pgn), "pt", False, on_event=events.append)
+            failures = [event for event in events if isinstance(event, CommentsFailed)]
+            self.assertEqual(sum(event.count for event in failures), 5)
+            self.assertEqual(sum(event.count for event in failures if event.reason == "not_attempted"), 2)
 
     def test_output_publication_failure_marks_the_run_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -565,6 +696,7 @@ class TranslationWorkerTests(unittest.TestCase):
 
     def test_run_translation_reports_failed_comments_instead_of_silent_success(self):
         # Garantia T2: uma falha parcial nao pode ser apresentada como sucesso.
+        from tradutor_pgn.translation_events import CommentsFailed
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             db_path = tmp_path / "cache.db"
@@ -577,6 +709,7 @@ class TranslationWorkerTests(unittest.TestCase):
 
             app = FakeApp(db_path)
             dialogs = []
+            events = []
 
             original_translate_text = translation_worker.translate_text
             original_showinfo = translation_worker.messagebox.showinfo
@@ -606,7 +739,7 @@ class TranslationWorkerTests(unittest.TestCase):
                     lambda title, msg, *a, **k: dialogs.append(("warning", title, msg))
                 )
 
-                translation_worker.run_translation(app, str(pgn), "pt", False)
+                translation_worker.run_translation(app, str(pgn), "pt", False, on_event=events.append)
             finally:
                 translation_worker.translate_text = original_translate_text
                 translation_worker.messagebox.showinfo = original_showinfo
@@ -618,6 +751,8 @@ class TranslationWorkerTests(unittest.TestCase):
             self.assertEqual(kind, "warning")
             self.assertIn("falha", title.lower())
             self.assertIn("Falharam: 1", message)
+            failures = [event for event in events if isinstance(event, CommentsFailed)]
+            self.assertEqual([(event.reason, event.count) for event in failures], [("provider_no_response", 1)])
 
             # O log precisa registrar a falha e nomear o arquivo afetado.
             log = "\n".join(app.logs)

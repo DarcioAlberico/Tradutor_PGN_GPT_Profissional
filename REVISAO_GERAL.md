@@ -1,7 +1,7 @@
 # Revisão Geral — PGN Tradutor Pro
 
-Data da revisão: 23 de outubro de 2026
-Estado: proposta consolidada; nenhuma ação abaixo deve ser considerada implementada sem teste e medição.
+Data da revisão: 23 de outubro de 2026  
+Estado: proposta consolidada; nenhuma ação abaixo deve ser considerada implementada sem teste e medição.  
 Escopo: aplicação, pipeline, Google e LLMs, glossário, banco, interface, ícones, produtividade, empacotamento, testes e operação.
 
 ## 1. Resumo executivo
@@ -123,6 +123,20 @@ Há uma segunda inconsistência: a linha-base do formulário e `find_glossary_en
 
 ### RG-000B — publicação do PGN não é atômica
 
+**Recuperação e quarentena (02/12/2026):** a paleta da Biblioteca oferece
+**Recuperar temporários antigos verificados** e **Mover temporários antigos
+para quarentena** (`staging_maintenance.py`), ambos com confirmação. A
+recuperação publica, com nome livre e sob o mesmo bloqueio da publicação
+normal, somente pastas com pelo menos 24 horas cujos hashes conferem com o
+manifesto; se o nome final já existir, pasta e PGN traduzido recebem o sufixo
+numérico e o manifesto é regravado. As demais pastas ficam no lugar. A
+quarentena move as pastas antigas para `.temporarios-descartados/<data UTC>/`
+dentro da biblioteca, nunca as apaga e não aparece como pacote. A idade não
+prova abandono: uma instância que ainda escreva numa pasta antiga pode perder
+a publicação (no Windows, pasta com arquivo aberto não é movida). Hashes
+coincidentes não autenticam o manifesto. Limpeza automática na inicialização e
+durabilidade após queda de energia continuam fora do escopo.
+
 **Progresso (13/11/2026):** a geração escreve em temporário exclusivo no
 mesmo diretório e só substitui o PGN de destino após concluir a gravação;
 falhas preservam o arquivo anterior e removem o temporário da tentativa. A
@@ -144,6 +158,30 @@ pendentes.
 O relatório também informa quantas pastas reconhecidas são recentes e quantas
 possuem data futura; essas contagens não provam se estão em uso.
 
+**Detalhes por metadados (28/11/2026):** pela paleta da Biblioteca, a ação
+**Inspecionar detalhes dos temporários** conta PGNs, presença de manifesto e
+outras entradas em até 20 pastas antigas. Ela não abre os arquivos, não segue
+links de arquivos e não altera o acervo; detecta algumas mudanças da pasta
+durante a consulta e informa quando não consegue inspecioná-la. A presença dos
+arquivos não demonstra integridade, abandono ou possibilidade de recuperação.
+Recuperação e limpeza seguras continuam pendentes.
+Uma segunda ação explícita na paleta, **Verificar integridade dos temporários**,
+compara os hashes dos arquivos com o manifesto em até 20 pastas antigas,
+em segundo plano e com cancelamento. Pastas sem manifesto válido são indicadas
+como não verificáveis. Mesmo hashes coincidentes não autenticam a procedência
+nem provam que o trabalho foi abandonado; nada é publicado ou removido.
+Os relatórios detalhados e de integridade são exibidos em janela rolável e
+copiável. A paleta também permite listar temporários de qualquer idade,
+inclusive recentes; a lista limita os exemplos e alerta que podem estar ativos.
+A inspeção detalhada e a verificação de hashes também oferecem opções explícitas
+para pastas de qualquer idade, com até 20 exemplos mais antigos. Os relatórios
+podem ser salvos como texto UTF-8 em arquivo novo, sem substituir um existente;
+podem conter nomes de pastas e devem ser compartilhados com cuidado. Em caso de
+falha de escrita, um relatório incompleto pode permanecer no destino escolhido.
+A ação **Abrir pasta da biblioteca** abre a pasta existente no gerenciador de
+arquivos, sem criá-la se estiver ausente; arquivos ocultos dependem das
+configurações do gerenciador do sistema.
+
 `write_pgn_pieces` abre e trunca diretamente o caminho final (`pgn_utils.py:912-937`). Crash, disco cheio ou erro pode deixar um arquivo parcial; a execução seguinte vê o nome ocupado e cria `-2`. No pacote novo, a pasta nasce antes, enquanto a cópia do original ocorre apenas após a geração.
 
 **Plano:** escrever no mesmo volume como `.tmp`, concluir/fechar, opcionalmente `flush` + `fsync`, validar tamanho/estrutura mínima e publicar com `os.replace`. Copiar o original por temporário, gravar manifesto por último e remover pacote incompleto ou marcá-lo explicitamente como incompleto.
@@ -151,6 +189,39 @@ possuem data futura; essas contagens não provam se estão em uso.
 **Aceite:** falha injetada em cada etapa nunca deixa um arquivo final parcial; reinício limpa/recupera temporários com segurança.
 
 ### RG-001 — `google-gtx` é um endpoint não documentado
+
+**API oficial (02/12/2026):** o motor **Google Cloud Translation (oficial,
+cobrado)** usa a edição Basic (v2) com a chave de API do usuário, enviada no
+cabeçalho `x-goog-api-key` e nunca na URL. A v2 foi escolhida porque o preço
+por caractere é o mesmo da v3 para texto, e a v3 exige OAuth de conta de
+serviço (pacote `google-auth` e uma chave privada para guardar). A chave fica
+em Configurações (DPAPI/chaveiro, ou `GOOGLE_TRANSLATE_API_KEY`), com teste
+que só consulta a lista de idiomas. Sem chave, o motor aparece desligado e o
+worker recusa a execução sem cair no gtx. O consentimento é próprio
+(`privacy-v1:google-cloud`); comentários vão como lista estruturada, sem
+contexto de lances nem glossário, em grupos de até 128 textos e ~5 mil
+caracteres. O log mostra uma estimativa indicativa (US$ 20/milhão de
+caracteres, sem descontar a cota gratuita) e o total enviado. Ainda não há
+cota local nem retry com espera para este motor: um 429 falha o lote e cai no
+reprocessamento normal. Não foi exercitado contra a API real nesta sessão.
+**Novas tentativas (02/12/2026):** HTTP 429/5xx e erros de rede repetem o
+grupo até quatro vezes, com o recuo exponencial do gtx; um `Retry-After` do
+servidor manda, e uma espera pedida acima de cinco minutos interrompe o lote
+em vez de bloquear. A espera pode ser cancelada. 400/403 falham na hora. Não
+há cota compartilhada entre instâncias para este motor: a cota é a do projeto
+no Google Cloud.
+
+**Opção de build (30/11/2026):** `instalador/gerar-entregas.py
+--sem-google-experimental` gera uma política que desabilita tanto `google`
+quanto `deep-translator` no pacote PyInstaller. O seletor mostra ambos como
+indisponíveis e não escolhe outro automaticamente; a escolha e o worker
+revalidam a política antes de iniciar. No executável, política ausente ou
+inválida desabilita esses motores; a execução pelo código-fonte mantém o
+comportamento anterior. A política é um arquivo de dados do pacote onedir e
+pode ser alterada por quem modifica a instalação: não é uma fronteira contra
+adulteração nem impede chamadas diretas às bibliotecas fora do worker. O fluxo
+da receita foi testado com PyInstaller simulado; o executável real ainda
+precisa ser reconstruído e inspecionado antes da distribuição.
 
 **Avanço em 07/11/2026:** o adaptador `google-gtx` respeita `Retry-After`
 em segundos ou data HTTP nas respostas de erro temporário e mantém a espera
@@ -213,7 +284,7 @@ fazem parte do RG-050.
 teoricamente, 500–1.500 requisições por minuto, sem cota compartilhada,
 tratamento de `Retry-After`, cooldown persistente ou limite diário.
 
-**Plano:**
+**Plano:** 
 
 1. adicionar adaptador oficial Google Cloud Translation v3 (v2 apenas se houver razão de custo/implantação documentada);
 2. renomear o motor atual para “Google experimental (não oficial)” e nunca escolhê-lo silenciosamente;
@@ -226,6 +297,15 @@ tratamento de `Retry-After`, cooldown persistente ou limite diário.
 **Aceite:** uma simulação com duas instâncias não ultrapassa a cota configurada; `Retry-After` é honrado; o motor experimental nunca é selecionado sem consentimento; falha do endpoint não perde dados nem gera tempestade de rede.
 
 ### RG-002 — CI tem guardas vencidas e não bloqueantes
+
+**Progresso local (26/11/2026):** o workflow usa `uv sync --locked` e torna
+mypy e testes de janela bloqueantes. Os testes Tk são marcados `gui` e as duas
+etapas selecionam categorias complementares, incluindo janelas fora dos dois
+arquivos originalmente listados. Antes da etapa gráfica, o CI confirma que Tk
+consegue criar uma janela, evitando uma aprovação composta apenas de skips.
+A coleta local encontrou 716 testes GUI e 2.091 demais. Ainda é necessário
+validar a mudança no runner remoto; no acervo local, duas verificações do
+glossário continuam falhando e seus dados não foram alterados.
 
 **Atualização de 06/11/2026:** na branch do PR #7, Ruff, mypy e testes de janela
 são bloqueantes. A execução 42128412406 passou: 1.982 testes sem interface e
@@ -432,6 +512,59 @@ Isso permite que worker, preview, QA, importação e editor usem exatamente a me
 
 ### RG-022 — caixa de entrada de curadoria
 
+**Produtividade da curadoria (28/11/2026):** a busca aceita `antes:`,
+`depois:`, `regra:`, `situação:ativa|ignorada|adiada`, `frequência:`,
+`comentários:` e `cobertura:sim|não`, combinados com termos livres, negação
+e filtros existentes. Contagens aceitam `=`, `<`, `<=`, `>` e `>=` seguidos
+de até 18 dígitos; valores inválidos não correspondem. Para localizar uma
+troca ignorada ou adiada, é necessário habilitar sua exibição. Prefixos não
+reconhecidos continuam literais.
+
+A opção **Mostrar adiadas** inclui as adiadas junto às ativas sem alterar
+decisões. A paleta permite copiar um resumo agregado das trocas filtradas,
+sem textos ou caminhos; os comentários somados podem se sobrepor. Outra ação
+copia até 200 pares na ordenação selecionada, com no máximo 200 caracteres por
+texto e indicação dos cortes. Essa segunda ação inclui os textos das trocas e
+deve ser usada com cuidado ao compartilhar; ela mostra a fotografia carregada.
+A ordenação e a frequência mínima são lembradas entre aberturas; a busca e os
+textos não são salvos. Limpar filtros também limpa a frequência lembrada. A
+ordenação **Depois A–Z** ordena pelo texto resultante, sem diferenciar acentos.
+
+A restauração em lote de ignoradas agora confere a revisão de decisões sob
+bloqueio, como já ocorria com adiadas. Se qualquer decisão mudar em outra
+instância, a operação é recusada e a lista atualizada. Versões antigas que não
+participam desse protocolo continuam fora dessa garantia. A caixa agregada
+entre obras e demais fontes de candidatos permanece pendente.
+
+**Adiar trocas (27/11/2026):** em **Trocas repetidas**, uma troca pode ser
+adiada por obra e par de idiomas e retomada individualmente ou em lote para a
+busca, regra e frequência filtradas, inclusive em outras páginas. O filtro
+**Somente adiadas** e a paleta permitem localizar e gerir essas decisões; o
+resumo copiado identifica a situação. Adiar não altera traduções nem regras.
+
+As decisões de adiar e ignorar são distintas e mutuamente exclusivas. Uma
+janela atualizada não sobrescreve uma decisão individual modificada em outra;
+a retomada em lote recusa uma fotografia desatualizada. A criação de regra
+confere a decisão sob bloqueio, inclusive após a prévia. As decisões persistem
+como identificadores derivados, sem armazenar textos ou caminhos em claro;
+mover a obra altera sua identidade. Versões antigas não reconhecem a nova
+decisão ou a revisão e não participam dessas garantias. Esta entrega não cria
+ainda uma caixa de entrada agregada entre obras ou outras fontes de candidatos.
+
+**Comandos e resumo (26/11/2026):** a janela de trocas repetidas oferece
+paleta contextual com `Ctrl+K`, incluindo busca, filtros, exemplos e criação
+de sugestões pelo fluxo existente. A opção **Copiar resumo da troca** inclui
+os textos da troca, frequências e estado da regra, sem caminhos ou comentários
+completos. A fila continua limitada à obra aberta.
+
+**Exemplos de curadoria (17/11/2026):** a contagem de comentários distintos
+agora deduplica o identificador ao longo de todas as edições, preservando a
+contagem de ocorrências. Cada troca oferece até cinco comentários distintos;
+é possível escolher um, abrir a linha atual no editor ou consultar e copiar o
+antes/depois da primeira edição histórica registrada para aquela troca e
+comentário. O relatório indica truncamento e esclarece que a tradução atual
+pode ter mudado. A consulta não altera histórico, traduções ou regras.
+
 **Progresso (13/11/2026):** a janela de trocas repetidas permite criar uma
 sugestão no catálogo para o par de idiomas, sem alterar traduções; conflitos
 concorrentes e duplicatas são informados. A lista tem busca sem acento e
@@ -463,14 +596,6 @@ ignorar ou restaurar candidatos, evitando uma corrida entre essas ações.
 A lista completa de fontes e as demais ações de curadoria seguem
 pendentes.
 
-**Exemplos de curadoria (17/11/2026):** a contagem de comentários distintos
-agora deduplica o identificador ao longo de todas as edições, preservando a
-contagem de ocorrências. Cada troca oferece até cinco comentários distintos;
-é possível escolher um, abrir a linha atual no editor ou consultar e copiar o
-antes/depois da primeira edição histórica registrada para aquela troca e
-comentário. O relatório indica truncamento e esclarece que a tradução atual
-pode ter mudado. A consulta não altera histórico, traduções ou regras.
-
 Adicionar uma fila “Sugestões para o glossário” produzida por:
 
 - edições humanas repetidas;
@@ -482,6 +607,101 @@ Adicionar uma fila “Sugestões para o glossário” produzida por:
 Cada candidato mostra frequência, arquivos/pares afetados, exemplos antes/depois e colisões. Ações: aceitar como sugestão, promover para automática após simulação, ignorar, mesclar ou adiar.
 
 ### RG-023 — revisão em lote e facetas
+
+**Exclusão em lote e “Manter esta” (02/12/2026):** `GlossaryCatalog.delete_many`
+remove as regras pedidas numa única transação condicionada à revisão global:
+seleção vazia, IDs repetidos, regra inexistente ou catálogo alterado em outra
+janela recusam tudo, sem exclusão parcial. A paleta oferece **Excluir regras
+marcadas**; a confirmação informa quantas serão excluídas, quantas estão fora do
+filtro e quantas são automáticas (afetam traduções futuras). **Manter esta**, na
+barra de conflito, voltou a funcionar e remove as concorrentes pela mesma
+operação. Nos dois casos o backup SQLite é criado antes da pergunta e o caminho
+aparece nela (S22). O botão “Excluir cópias repetidas exibidas” continua sem
+uso: o índice único da identidade completa no V2 impede duplicatas exatas, e
+**Deduplicar** cobre o que restar de dados antigos. Desfazer da sessão e
+histórico de alterações continuam pendentes.
+
+**Alteração de metadados em lote (01/12/2026):** a paleta permite alterar
+prioridade, escopo ou tipo das regras marcadas. A confirmação informa quantas
+serão alteradas e quantas estão fora do filtro. A operação valida as entradas,
+recusa duplicatas e revisão desatualizada e grava tudo em uma transação. Regras
+automáticas e promoção para automática continuam exigindo revisão individual de
+impacto; outras operações em lote e o histórico continuam pendentes.
+
+**Seleção múltipla (30/11/2026):** o editor do glossário permite marcar ou
+desmarcar a regra aberta com `Ctrl+M` ou pela paleta, marcar todas as regras do
+filtro em todas as páginas, limpar a marcação e copiar um resumo agregado sem
+textos das regras. As marcas usam IDs estáveis e permanecem ao trocar página,
+ordem ou filtro; a contagem informa quantas ficaram fora do filtro. A regra
+aberta para edição e as regras marcadas são estados distintos, e marcar não
+descarta rascunhos nem altera o catálogo. Ao carregar outra revisão do catálogo
+ou se a leitura falhar, as marcas são limpas. Mudanças externas fora do
+protocolo de revisão podem não ser detectadas. Alterações de escopo, tipo e
+prioridade em lote estão disponíveis pela paleta, conforme descrito acima.
+
+**Prévia de importação (28/11/2026):** a janela oferece filtro por situação,
+busca sem acentos, paginação de 50 linhas, navegação por `Alt+←`/`Alt+→`,
+limpeza de filtros e cópia da página atual. Duplicatas e conflitos mostram a
+entrada importada e referências ao catálogo ou a entradas anteriores da
+própria prévia, com fase, escopo e prioridade. São exibidas até dez referências
+por linha e textos de até 500 caracteres, com indicação de cortes; a busca
+considera somente as referências exibíveis. Os filtros alteram apenas a visão:
+a confirmação continua importando todas as linhas novas da fotografia, e uma
+mudança concorrente do catálogo ainda cancela a operação. A comparação da
+importação também pode ser examinada lado a lado, uma linha por vez.
+
+**Comparação de importação (28/11/2026):** o botão da prévia abre a linha
+importada e as referências capturadas em painéis separados. A janela começa
+na primeira linha da página atual e percorre todas as linhas do filtro que
+estava ativo ao abrir, inclusive outras páginas; a posição é indicada e
+`Alt+←`/`Alt+→` também navegam. É possível copiar a comparação exibida.
+Entradas inválidas mostram os dados e a mensagem; referências indicam se vêm
+do catálogo ou de linha anterior e avisam quando há referências omitidas.
+Os textos continuam limitados e os painéis são somente leitura. A janela
+mantém a fotografia do filtro inicial mesmo se ele mudar na prévia; fechá-la
+e abri-la novamente aplica o novo filtro. Filtrar ou comparar não restringe
+as linhas importadas na confirmação.
+
+**Prévia de restauração SQLite (28/11/2026):** antes de restaurar, uma cópia
+temporária do backup é validada em segundo plano e comparada ao catálogo atual
+por ID. A janela apresenta os dois lados, adições, remoções, alterações e escopo
+padrão; permite buscar, filtrar, paginar e copiar o resumo agregado. Texto longo
+é marcado como truncado. As colunas representam a fotografia mostrada e os
+filtros não restringem a restauração: ela substitui o catálogo inteiro.
+Revisões e outros metadados não são comparados visualmente. A operação exige
+confirmação final, recusa mudança da revisão do catálogo e confere uma impressão
+digital do conteúdo lógico validado do backup antes de publicar. Essa impressão
+digital detecta mudanças, mas não autentica a procedência do arquivo; chamadas
+antigas da API que não passam a impressão digital não recebem essa proteção.
+O cancelamento é observado antes e depois da cópia/validação; uma operação SQLite
+já iniciada pode demorar. A prévia usa uma cópia temporária de dados sensíveis,
+que pode permanecer após encerramento abrupto. O backup de segurança criado na
+confirmação não executa a retenção automática nessa etapa. As demais operações
+em lote continuam pendentes.
+
+**Diagnósticos combináveis (28/11/2026):** a busca estruturada aceita
+`diagnóstico:duplicada`, `diagnóstico:conflito`, `diagnóstico:aviso` e
+`diagnóstico:sem-aviso`, com negação e combinação com outros campos.
+`diagnóstico:validação` seleciona avisos distintos das duas mensagens de
+duplicidade e conflito; uma regra pode ter ambas as categorias. Valores
+desconhecidos não encontram regras. As contagens continuam mostrando o total
+do catálogo e, quando o filtro reduz a lista, acrescentam os totais de
+duplicatas, conflitos e avisos no resultado completo, inclusive outras páginas.
+Avisos incluem validação e conflitos; não são uma classificação de risco.
+Pela paleta, **Copiar resumo do filtro** copia contagens de tipos, escopos,
+prioridades e diagnósticos da lista filtrada inteira, sem os textos das regras
+ou o texto buscado. As categorias de aviso podem se sobrepor.
+As demais facetas e operações em lote seguem pendentes.
+
+**Busca estruturada (27/11/2026):** o editor aceita `original:`,
+`substituição:`, `tipo:`, `escopo:` e `prioridade:` em combinação com os
+filtros existentes. Exemplos: `original:"rei bispo" tipo:automática`,
+`prioridade:>=2 -escopo:en>pt` e `escopo:*` para regras globais. Os valores
+textuais são procurados por trecho, sem exigir acentos; o sinal `-` antes de
+um campo exclui correspondências. A prioridade admite inteiro de até 18
+dígitos e comparações `=`, `<`, `<=`, `>` e `>=`; valor inválido não encontra
+regras. Prefixos desconhecidos permanecem termos literais. As demais facetas
+e operações em lote deste item continuam pendentes.
 
 **Progresso (13/11/2026):** o editor oferece filtros persistentes por tipo e
 escopo global, específico ou compatível com o par atual,
@@ -509,6 +729,14 @@ O editor atual tem busca, filtros, ordenação, paginação e diagnóstico, mas 
 
 ### RG-024 — UX do formulário
 
+**Entender esta regra (17/11/2026):** uma análise rolável e copiável explica a
+fase, o escopo e a prioridade do rascunho; aplica a regra isolada ao texto de
+teste e compara o catálogo carregado antes e depois da edição, incluindo
+concorrência e sobreposições na fase escolhida. A análise roda em segundo plano,
+pode ser cancelada e não grava dados. Sugestões são identificadas como não
+automáticas; regras de semente, outras fases e textos futuros não entram nessa
+comparação. Quando o tipo muda, a fase anterior ainda requer análise separada.
+
 **Avanço:** o editor explica a fase selecionada com exemplos e oferece atalhos
 de prioridade baixa/normal/alta sem remover o campo numérico. Os atalhos de
 escopo usam todos os idiomas, o destino atual ou o par declarado; se faltar um
@@ -530,14 +758,6 @@ comando de priorização de conflito, também pedem simulação antes de salvar.
 O diálogo mostra ambos os valores e informa que a regra é simulada
 isoladamente, sem calcular concorrência com outras regras.
 
-**Entender esta regra (17/11/2026):** uma análise rolável e copiável explica a
-fase, o escopo e a prioridade do rascunho; aplica a regra isolada ao texto de
-teste e compara o catálogo carregado antes e depois da edição, incluindo
-concorrência e sobreposições na fase escolhida. A análise roda em segundo plano,
-pode ser cancelada e não grava dados. Sugestões são identificadas como não
-automáticas; regras de semente, outras fases e textos futuros não entram nessa
-comparação. Quando o tipo muda, a fase anterior ainda requer análise separada.
-
 - trocar `Idioma:` livre por controles de origem/destino com opção “todos”, mantendo modo avançado textual;
 - explicar tipo com exemplos diretamente na tela;
 - substituir prioridade numérica crua por “normal/alta/baixa” com valor avançado opcional;
@@ -558,6 +778,95 @@ Meta de fluxo: criar ou corrigir uma regra em até 20 segundos sem conhecer o fo
 
 ### RG-026 — integridade e migração
 
+**Propriedades do glossário (02/12/2026):** `tests/test_glossary_properties.py`
+sorteia glossários com semente fixa (40 sementes × 25 casos, sem dependência
+nova) e confere: o vencedor anunciado por `glossary_conflicts` é o que a
+aplicação produz em cada contexto (S9); a ordem do arquivo só desempata
+prioridade e comprimento (S3/S10); `scope_matches`, o carregamento por par e
+`scopes_overlap` batem com uma definição de S11 escrita no teste e com força
+bruta sobre os pares; texto em maiúsculas dá o resultado em maiúsculas e a
+inicial maiúscula passa para a substituição; reaplicar regras cujas
+substituições não contêm padrões não muda nada; validar um rascunho já validado
+e deduplicar duas vezes também não. Cinco mutações plantadas em memória (ordem
+sem prioridade, caixa não ajustada, escopo sem origem, subsunção sempre
+verdadeira, sobreposição sempre verdadeira) foram todas detectadas. Como as duas
+pontas do S9 usam o mesmo critério de ordenação, uma mutação nele só é pega pelo
+teste de ordem, não pelo de vencedor.
+
+**Achado da bateria:** o detector só agrupa padrões iguais por `casefold`. Uma
+regra curta com prioridade maior consome o trecho de uma longa que a contém, e
+a longa nunca dispara sem aviso. No glossário real, `Black` (prioridade 1, a
+única regra priorizada entre 6.169) anula assim seis regras, entre elas
+`de Black` e `E Black renuncia.`.
+
+**Corrigido no mesmo dia (garantia S23 da SPEC):** o detector ganhou uma passada
+para padrões contidos. A regra longa é anunciada como perdedora, com o padrão da
+vencedora na mensagem, só quando aplicar as candidatas ao padrão dela produz
+outra coisa; a redundância continua sem aviso. “Manter esta” não apaga a regra
+curta e orienta a usar “Priorizar esta”, que resolve sem apagar. No glossário
+real os conflitos passaram de 12 para 18, exatamente as seis regras acima (três
+delas perdem só nas sugestões do editor e continuam valendo nas automáticas).
+Custo: 19 ms contra 16 ms; 0,79 s num pior caso sintético de 6.000 regras com
+metade priorizada. A bateria confere o anúncio contra a aplicação para toda
+regra, e duas mutações (sem a passada; acusar sem consultar a aplicação) foram
+detectadas. O teste do glossário real que exige zero conflitos não decididos
+passa a listar também estas seis regras: é decisão de dados, não de código.
+
+**Inspeção de backup SQLite (30/11/2026):** a paleta do glossário permite
+inspecionar um backup sem iniciar uma restauração. Uma cópia temporária é
+validada em segundo plano e o relatório copiável mostra revisão, escopo padrão,
+contagens por fase e impressão digital lógica SHA-256 v1. O relatório não inclui
+textos das regras nem caminhos. Para detectar mudanças é preciso compará-lo a
+um registro anterior confiável; o hash não autentica a origem e não é um hash
+dos bytes do arquivo. A operação não gera manifesto lateral nem garante que o
+backup continue restaurável no futuro. O cancelamento é observado antes e após
+a cópia e validação; uma operação SQLite iniciada pode demorar. A cópia temporária
+contém dados do glossário e pode permanecer após encerramento abrupto.
+
+**Manifesto opcional da inspeção (30/11/2026):** o relatório permite salvar um
+JSON versionado com a impressão lógica, revisão, escopo e contagens por fase,
+e comparar a fotografia inspecionada com um manifesto escolhido. A gravação
+exige arquivo novo e não substitui arquivos existentes; uma falha de escrita
+pode deixar um arquivo incompleto. A leitura limita o tamanho e rejeita formato,
+contagens ou chaves duplicadas inválidos. A comparação aponta campos divergentes,
+mas não autentica o manifesto e não relê o backup após a inspeção: para conferir
+alterações posteriores é preciso inspecioná-lo de novo. O manifesto não contém
+textos das regras nem caminhos, mas expõe metadados agregados. Sua criação não é
+automática; manifestos persistentes para todos os backups continuam pendentes.
+
+**Relatório da prévia (30/11/2026):** a prévia de importação permite copiar
+um JSON versionado com todas as entradas da fotografia, classificações,
+revisão do catálogo, contagens, referências capturadas e omissões, sem depender
+dos filtros visuais. Um SHA-256 identifica o conteúdo canônico do relatório;
+IDs temporários de entradas ainda não gravadas não interferem no identificador.
+O relatório contém textos completos e pode incluir dados sensíveis. Os índices
+são posições das entradas lidas, não necessariamente números físicos de linhas
+do CSV. Ele registra a **prévia**, não comprova que a importação foi executada;
+até dez referências são capturadas por entrada e o restante é contabilizado.
+O hash identifica o conteúdo canônico da prévia, mas não autentica origem nem é
+o hash do arquivo. Para recalculá-lo, remova `id_previa_sha256` e serialize o
+objeto em JSON ASCII com chaves ordenadas, sem espaços entre elementos, antes
+de aplicar SHA-256.
+
+**Relatório da importação concluída (30/11/2026):** após a operação retornar
+com sucesso, a paleta do glossário oferece copiar um segundo JSON com um UUID
+da operação, quantidade inserida, revisão resultante, aviso e estado do espelho
+na conclusão da importação, além da prévia analisada na transação. O comando
+é desabilitado antes de uma importação concluída. O relatório mais recente
+fica na memória da janela até ser exportado, pode conter textos sensíveis e não é
+salvo automaticamente; outra importação concluída o substitui. Uma revisão
+posterior do espelho legado não é registrada nele. O UUID e o hash não provam
+autenticidade nem persistência; auditoria durável continua pendente.
+
+**Exportação dos relatórios (30/11/2026):** a prévia permite salvar seu JSON
+integral, e a paleta do glossário permite salvar o relatório da última importação
+concluída. Os dois exigem escolha explícita de um arquivo novo e não substituem
+arquivos existentes. Os filtros da prévia são apenas visuais; o relatório
+continua contendo todas as linhas da fotografia. Os arquivos incluem textos do
+glossário e podem conter dados sensíveis. A gravação não é automática e uma
+falha de escrita pode deixar um arquivo incompleto. O UUID e o hash não
+autenticam o relatório; auditoria automática e autenticada segue pendente.
+
 - schema versionado para o arquivo, não apenas para o cache SQLite;
 - importação com relatório reproduzível e identificador da operação;
 - hashes e contagens no backup;
@@ -566,6 +875,19 @@ Meta de fluxo: criar ou corrigir uma regra em até 20 segundos sem conhecer o fo
 - edição concorrente detectada por versão/hash antes de gravar.
 
 ### RG-027 — contexto faz parte da decisão de tradução
+
+**Diagnóstico das ocorrências (30/11/2026):** a paleta do editor oferece
+**Comparar contextos registrados** para a linha selecionada. Em segundo plano,
+com cancelamento, ela conta ocorrências registradas, posições com FEN
+estruturalmente reconhecível, dados ausentes ou inválidos e posições distintas
+pelos quatro primeiros campos da FEN, ignorando os relógios. O total de posições
+distintas é limitado a 10.000; se houver mais, o relatório informa um mínimo.
+A consulta é agregada, não mostra textos ou caminhos e não grava dados. Um
+resultado cuja linha selecionada mudou é descartado. A presença de FEN depende
+do registro anterior de ocorrências e da opção de cálculo de posições. A
+verificação não comprova legalidade, não examina lances vizinhos e não infere
+se os sentidos são diferentes. A chave da memória e a política de tradução
+continuam inalteradas; corpus semântico e política de contexto seguem pendentes.
 
 Hoje comentários textualmente iguais são traduzidos uma vez e o contexto de leitura vem apenas da primeira ocorrência (`pgn_utils.py:500-512`). Uma frase curta como “Better is…” pode precisar de traduções diferentes conforme o lance. Para LLMs, definir explicitamente uma destas políticas:
 
@@ -578,6 +900,12 @@ Não alterar a chave da memória de tradução sem migração e medição de cus
 ### RG-028 — eliminar o delimitador `|||` da interface interna
 
 Um comentário legítimo contendo `|||` é repartido como se fossem vários itens antes da saída JSON. O provider deve receber uma lista estruturada de itens com IDs e contextos. O adaptador Google experimental pode fazer chamadas separadas ou usar escaping inequívoco; o domínio nunca deve depender de um separador presente no texto do usuário.
+
+**Interface legada (02/12/2026):** `LLMTranslator.translate` passou a tratar o
+texto como um único comentário; um `|||` legítimo não o reparte mais. Lotes vão
+somente por `translate_batch`, como lista. O separador continua existindo no
+adaptador gtx, onde o worker já isola comentários que o contêm, e na QA de
+marcador literal.
 
 **Progresso (13/11/2026):** o worker envia listas estruturadas aos modelos de linguagem, incluindo na tentativa individual, e isola comentários com `|||` nos provedores Google. A estimativa Google considera esses envios. A interface textual legada de `LLMTranslator.translate` permanece por compatibilidade; a remoção completa do delimitador das interfaces legadas e dos adaptadores textuais continua pendente.
 
@@ -623,6 +951,13 @@ Mudanças:
 
 ### RG-031 — biblioteca de traduções
 
+**Detalhes e cancelamento (17/11/2026):** a consulta também mostra quantos
+pendentes estão em dúvida ou rejeitados e quantos possuem ou não alerta QA.
+Esses números são subconjuntos dos pendentes e podem se sobrepor. É possível
+cancelar a consulta; resultados que chegam depois do cancelamento são
+descartados. A leitura em blocos observa o cancelamento; uma consulta SQLite ou
+operação de sistema já iniciada pode precisar terminar antes.
+
 **Publicação concorrente:** instâncias que usam o novo protocolo escolhem o nome
 final sob bloqueio curto e preservam ambos os pacotes em caso de colisão. O
 arquivo lateral `.publicacao.lock` deve permanecer enquanto houver instâncias
@@ -631,9 +966,8 @@ ativas. A coordenação não cobre alterações feitas por programas externos.
 **Busca:** aceita termos em qualquer ordem entre nome, idiomas e motor, sem
 exigir acentos nem diferenciar maiúsculas de minúsculas.
 Os idiomas podem ser pesquisados pelo código ou pelo nome exibido no programa;
-idiomas ausentes não são presumidos.
-A busca também reconhece a situação e a data do pacote exibidas na Biblioteca;
-datas podem ser digitadas como `AAAA-MM-DD` ou `DD/MM/AAAA`.
+idiomas ausentes não são presumidos. A busca também reconhece a situação e a
+data do pacote; datas podem ser digitadas como `AAAA-MM-DD` ou `DD/MM/AAAA`.
 Quando disponíveis, os nomes dos arquivos original e traduzido também são
 pesquisáveis; caminhos completos não entram na busca. A contagem de falhas da
 geração pode ser pesquisada quando informada, sem presumir zero nos pacotes antigos.
@@ -710,13 +1044,6 @@ estado atual do banco, podem abranger traduções compartilhadas com outras obra
 e não representam falhas de tradução nem o número de ocorrências no PGN.
 Pacotes sem vínculo confiável não recebem um progresso presumido.
 
-**Detalhes e cancelamento (17/11/2026):** a consulta também mostra quantos
-pendentes estão em dúvida ou rejeitados e quantos possuem ou não alerta QA.
-Esses números são subconjuntos dos pendentes e podem se sobrepor. É possível
-cancelar a consulta; resultados que chegam depois do cancelamento são
-descartados. A leitura em blocos observa o cancelamento; uma consulta SQLite ou
-operação de sistema já iniciada pode precisar terminar antes.
-
 **Regerar PGN:** a Biblioteca cria um novo pacote usando as traduções salvas
 no banco, sem consultar o motor de tradução e sem substituir o pacote anterior.
 Se faltar alguma tradução para o par de idiomas, a geração é interrompida e a
@@ -786,6 +1113,26 @@ Plano:
 
 ### RG-034 — acessibilidade
 
+**Tabuleiro no tamanho mínimo corrigido (02/12/2026):** o quadro aberto passa
+a medir o espaço que sobra no painel de sugestões (com a lista reduzida a
+40 px) e encolhe até 12 px por casa; com espaço, volta aos 24 px. O teste
+`test_open_at_the_minimum_size_no_button_leaves_the_pane` falhava sem a
+correção e passa com ela, numa tela de 1366×768. As duas seções continuam
+visíveis. Escalas de 125–200% e Narrator não foram verificados.
+
+**Investigação adicional (01/12/2026):** na configuração de teste, o painel
+dispunha de 357 px; o cabeçalho e os botões ocupavam 152 px, o tabuleiro
+aberto 230 px e a seção de semelhantes mais 32 px. Aumentar a altura mínima
+declarada não alterou a altura medida nessa configuração e a tentativa foi
+revertida. Uma solução precisa manter acessíveis as duas seções e ser
+verificada em tamanhos e escalas diferentes; a falha continua pendente.
+
+**Falha reproduzida no tamanho mínimo (01/12/2026):** o teste
+`EditorBoardTests.test_open_at_the_minimum_size_no_button_leaves_the_pane`
+falha nesta máquina: com o tabuleiro aberto, o fim da linha fica em 382 px
+num painel de 357 px. A correção e sua validação em diferentes tamanhos e
+escalas continuam pendentes; a reprodução não estabelece a causa completa.
+
 **Posição textual (17/11/2026):** no editor, **Descrição (F8)** abre texto
 selecionável e copiável com peças e casas, vez, direitos de roque, casa en
 passant e contadores informados pela FEN. Campos ausentes ou inválidos são
@@ -807,6 +1154,103 @@ Backlog:
 
 ### RG-035 — command palette e ações contextuais
 
+**Estados de revisão pela paleta (01/12/2026):** sete comandos permitem
+rejeitar, marcar em dúvida, limpar o estado, rejeitar e avançar, marcar dúvida
+e avançar, salvar a nota ou localizar a próxima ocorrência no texto. As
+ações exigem linha aberta, reavaliada ao executar, e usam os métodos existentes
+de gravação, avanço e busca. Os comandos com avanço mostram seus atalhos. A
+validação com tecnologias assistivas continua pendente.
+
+**Sete comandos de revisão (01/12/2026):** a paleta do editor oferece marcar
+as traduções da página ou de todo o filtro, limpar a seleção, verificar ou
+exportar as marcadas, aplicar a sugestão selecionada e abrir a prévia de todas
+as sugestões. Os comandos reavaliam as condições ao executar e reutilizam os
+fluxos existentes, inclusive a confirmação da verificação e a prévia das
+substituições. A seleção pode incluir linhas fora do filtro; o fluxo de
+verificação informa esse caso. A validação com tecnologias assistivas continua
+pendente.
+
+**Sete ações da biblioteca (01/12/2026):** a paleta permite limpar
+individualmente os filtros de origem, destino e motor, preservando a busca e
+as demais facetas; inspecionar temporários antigos; e solicitar o cancelamento
+da leitura da biblioteca, da verificação individual de integridade ou da
+consulta de progresso. A disponibilidade é conferida de novo ao executar;
+uma solicitação anterior não é repetida. A verificação de pacotes em lote usa
+o cancelamento do seu próprio diálogo. O cancelamento é cooperativo: um
+adaptador externo pode demorar a retornar. A inspeção não remove temporários.
+A validação com tecnologias assistivas continua pendente.
+
+**Mais quatro comandos do glossário (01/12/2026):** a paleta dá acesso à
+comparação da edição no texto de teste, à comparação nas traduções pendentes,
+à explicação da prévia e à restauração de backup. São atalhos para os fluxos
+existentes, incluindo validações, prévia e confirmação da restauração; a
+validação com tecnologias assistivas continua pendente.
+
+**Navegação em configurações (28/11/2026):** sete comandos da paleta rolam
+até gravação, aparência, tabuleiro, modelos, pasta de dados, limites Google
+e LibreTranslate. A ação não modifica os campos. A paleta também respeita a
+indisponibilidade do botão de limites quando a consulta inicial falha.
+A exposição de nomes e estados a tecnologias assistivas ainda requer validação.
+
+**Configurações (28/11/2026):** a paleta acessível pelo botão ou `Ctrl+K`
+oferece salvar configurações, salvar limites Google, testar LibreTranslate,
+testar credenciais, abrir a pasta de dados, esquecer consentimentos e fechar.
+Os testes em andamento ficam indisponíveis e o estado é conferido novamente
+ao executar; os diálogos e verificações originais continuam responsáveis por
+cada ação. Outras janelas e a validação com tecnologias assistivas seguem
+pendentes.
+
+**Mais comandos no glossário (28/11/2026):** a paleta permite aplicar o
+catálogo à prévia, entender a regra, copiar a prévia, limpar filtros, criar
+backup, exportar CSV e importar CSV. As ações seguem os fluxos existentes,
+inclusive a prévia de importação. A validação com tecnologias assistivas e a
+expansão para outras janelas continuam pendentes.
+
+**Mais comandos no editor (28/11/2026):** a paleta oferece marcar pendente,
+copiar original, restaurar texto salvo, marcar linha para lote, limpar busca,
+abrir glossário e exportar relatório de qualidade. Ações sobre a linha exigem
+seleção e são verificadas novamente antes da execução; os métodos existentes
+mantêm suas próprias confirmações e regras. A expansão a outras janelas e a
+validação com tecnologias assistivas continuam pendentes.
+
+**Editor de traduções (28/11/2026):** a paleta acrescenta sete comandos:
+linha anterior, próxima linha, voltar ao ponto anterior, verificar e avançar,
+descrição textual da posição, posições do comentário e trocas repetidas da
+obra. A disponibilidade é conferida novamente na execução; as ações usam os
+fluxos existentes de navegação, gravação e abertura de janelas. A navegação
+por linha mantém a mensagem do editor ao atingir o limite da lista. A validação
+com tecnologias assistivas e a expansão a outras janelas continuam pendentes.
+
+**Curadoria (27/11/2026):** a paleta de Trocas repetidas oferece também
+navegação para a página anterior, próxima, primeira e última; restauração das
+ignoradas e retomada das adiadas que correspondem aos filtros; e criação de
+regra automática. A disponibilidade é conferida ao executar e as ações usam
+os fluxos existentes, inclusive as prévias e confirmações da regra automática.
+Esses sete comandos ampliam RG-035; outras janelas e a validação com
+tecnologias assistivas permanecem pendentes.
+
+**Biblioteca (26/11/2026):** a paleta contextual é acessível pelo botão ou
+`Ctrl+K`. Ela reúne busca, limpeza de filtros, atualização, navegação por
+páginas e verificação dos pacotes filtrados; indica indisponibilidade durante
+operações e nas bordas da paginação. As condições são conferidas novamente ao
+executar, mantendo os mecanismos de leitura e verificação existentes.
+
+**Editor de traduções (26/11/2026):** a paleta contextual abre pelo botão ou
+`Ctrl+K` e permite localizar busca na lista e no texto, salvar, verificar,
+histórico, próximo aviso e lista de atalhos. Os atalhos existentes são
+pesquisáveis; ações que precisam de uma linha selecionada são verificadas ao
+executar. Os métodos de revisão originais continuam responsáveis pela gravação.
+
+**Glossário (26/11/2026):** o botão **Comandos (Ctrl+K)** abre uma paleta
+contextual com sete ações: nova regra, salvar, buscar, focar e limpar o teste,
+ir à regra anterior e ir à próxima. Os atalhos existentes aparecem na lista e
+também podem ser pesquisados. As ações passam pelos métodos do editor, com as
+mesmas confirmações e navegação pela lista filtrada. É um avanço de RG-035;
+outras janelas e a validação com tecnologias assistivas seguem pendentes.
+Salvar respeita o estado do botão do editor; navegação explica quando o filtro
+está vazio ou a seleção já está no limite. As condições são verificadas de
+novo ao executar o comando.
+
 **Primeiro recorte (17/11/2026):** na janela principal, **Comandos (Ctrl+K)**
 oferece busca sem acentos, navegação por setas, Enter e Escape e cinco ações:
 selecionar arquivo, iniciar tradução, abrir Biblioteca, glossário e configurações.
@@ -826,12 +1270,6 @@ mecanismos existentes e indicam quando o estado atual não permite executá-las;
 o estado é conferido novamente na execução. Reprocessar mantém o diálogo e a
 seleção de idiomas do fluxo existente. A paleta continua restrita à janela
 principal.
-
-**Acesso a arquivos e dados (17/11/2026):** a paleta também oferece abrir
-Minhas Traduções, abrir a pasta da última execução, exportar e importar CSV e
-criar backup do banco. A importação fica indisponível durante tradução, e a
-pasta da última execução exige arquivos registrados; as condições são
-conferidas novamente ao executar. Os fluxos existentes mantêm seus diálogos.
 
 Uma command palette pesquisável reduz a densidade sem esconder capacidade. Deve oferecer “Abrir arquivo”, “Iniciar”, “Ir para pendentes”, “Nova regra”, “Exportar TMX”, “Verificar dados” e configurações, mostrando atalhos e recusando ações inválidas com motivo.
 
@@ -876,6 +1314,15 @@ Os contratos, classes de ocorrência, interface, corpus e critérios de aceite e
 ## 8. Desempenho
 
 ### RG-040 — benchmarks como contrato
+
+**Gate no CI (02/12/2026):** `python -m benchmarks.gate` roda extração e
+geração de 1 MiB, banco de 10 mil linhas (cache completo, parcial e busca) e
+6 mil regras de glossário, com cinco amostras, e compara cada mediana com os
+tetos de `benchmarks/orcamento-ci.json` — cerca de 15× a medição local, com
+piso de 50 ms. Roda em ~2 s e é uma etapa bloqueante do job de testes. Só
+pega regressão de ordem de grandeza; microvariações e os cenários grandes
+(10/100 MiB, 1 milhão de linhas, 50 mil regras) continuam manuais, e ainda não
+foi visto rodando no runner remoto.
 
 **Avanço:** `benchmarks/pgn_extraction.py` mede a leitura e extração de
 comentários com PGNs sintéticos temporários. O relatório registra amostras,
@@ -971,6 +1418,32 @@ principal da Biblioteca ainda não possui índice persistente.
 
 ### RG-050 — consentimento e política por provedor
 
+**Consentimento adicional (26/11/2026):** Anthropic, OpenAI e DeepSeek exibem
+aviso com destino, dados enviados, custos dependentes do provedor e referência
+às políticas. O aviso informa que regras automáticas do glossário do par e
+sugestões aplicáveis ao lote podem acompanhar os comentários e o contexto de
+lances. LibreTranslate informa o endereço da instância e que o operador define
+sua política; o consentimento lembrado é vinculado ao endereço validado por um
+hash. O endereço aceito é fixado para a execução, inclusive reprocessamento.
+
+O diálogo permite aceitar somente a execução, lembrar a versão do aviso ou
+cancelar. Em Configurações é possível esquecer todas as escolhas lembradas,
+inclusive as dos motores Google, sem apagar chaves nem interromper uma execução
+já iniciada. Avisos lembrados não acompanham automaticamente mudanças nas
+políticas externas; é necessário atualizar a versão do aviso no aplicativo.
+Continua pendente a validação integral de todos os caminhos que possam iniciar
+chamadas fora da interface e a revisão das políticas e estimativas por versão.
+
+**Revisão adicional (27/11/2026):** a autorização e a opção de lembrar são
+perguntas separadas: recusar o envio impede a tradução. Em LibreTranslate, HTTP
+é identificado como transporte sem criptografia. O banco de consentimentos usa
+uma geração transacional para não recriar, após revogação, uma escolha que
+estava sendo confirmada em outra instância atualizada; versões antigas que não
+usam essa proteção ficam fora da garantia. As APIs de tradução e as verificações
+de credenciais não seguem redirecionamentos, e o SDK da Anthropic usa o endereço
+declarado no aviso mesmo se houver `ANTHROPIC_BASE_URL`. Falhas HTTP e de rede
+dos adaptadores envolvidos deixam de incluir o corpo ou a exceção no registro.
+
 **Progresso (17/11/2026):** o LibreTranslate diferencia falhas de conexão,
 tempo esgotado, certificado, acesso recusado e limite do servidor, sem registrar
 o conteúdo das exceções. Em Configurações, **Testar conexão e idiomas** consulta
@@ -992,6 +1465,17 @@ Não enviar nomes de arquivos, caminhos locais, FEN ou metadados que não sejam 
 
 ### RG-051 — segredos fora do Windows
 
+**Chaveiro do sistema (02/12/2026):** fora do Windows, se o pacote opcional
+`keyring` estiver instalado com um chaveiro real (Keychain, Secret Service), a
+chave vai para ele e `chaves-api.json` guarda só a marca `"cifra": "keyring"`
+e a conta (provedor + resumo do caminho da pasta de dados). Os chaveiros
+"fail"/"null" não contam. Apagar a chave remove também a entrada do chaveiro;
+chaveiro trancado recusa a gravação sem alterar o arquivo. Sem chaveiro, o
+arquivo continua em base64 com `"cifra": "nenhuma"`, criado com permissão
+0600 em sistemas POSIX, e Configurações avisa. Os testes usam um chaveiro
+falso; nenhum chaveiro real foi exercitado (a máquina de desenvolvimento é
+Windows). Permissões específicas de ACL no Windows continuam pendentes.
+
 **Progresso (13/11/2026):** as configurações informam quando a gravação ocorre
 sem criptografia, indicam corretamente a chave de ambiente ativa e ocultam
 inteiramente chaves com até quatro caracteres. Alterações de chaves são
@@ -1005,6 +1489,42 @@ Plano: usar keyring do sistema quando houver; caso contrário, exigir variável 
 
 ### RG-052 — cadeia de suprimentos
 
+**Actions fixadas por SHA (02/12/2026):** os dois workflows usam
+`actions/checkout`, `astral-sh/setup-uv` e `actions/upload-artifact` pelo SHA
+do commit, com a versão em comentário; o Dependabot atualiza os dois juntos. Um
+teste recusa qualquer `uses:` que não termine num SHA de 40 dígitos.
+
+**Ampliação (26/11/2026):** a auditoria agendada também possui runners de Linux
+e macOS; cada um considera os marcadores do Python instalado nele, sem cobrir
+todas as versões e arquiteturas. O build completo gera o inventário CycloneDX
+do lock e inclui seu hash no manifesto de entregas e na proveniência. O
+verificador pode conferir também o vínculo entre proveniência, manifesto e
+inventário. Isso não autentica a origem de nenhum dos arquivos; a execução
+remota da matriz e a inspeção do executável distribuído seguem pendentes.
+
+**Avanço (26/11/2026):** Dependabot está configurado para propor atualizações
+agrupadas do lock do uv e de ações do GitHub semanalmente; o lock usa a opção
+`lockfile-only`, portanto mudanças que exigem editar requisitos diretos seguem
+manuais. A configuração depende de publicação no repositório para operar.
+Um workflow separado audita semanalmente ou sob demanda as versões aplicáveis
+ao sistema de cada runner no lock exportado com todos os extras e grupos. O relatório usa
+`pip-audit`; marcadores que não correspondem ao runner ficam fora. Na execução
+local, a ferramenta apontou `PYSEC-2022-252` para `deep-translator 1.11.4` sem
+versão corrigida indicada. O aviso descreve um comprometimento de publicação
+em 2022 e seu intervalo cadastrado também alcança 1.11.4; isso não demonstra
+que essa versão específica contenha o código malicioso. O caso requer análise.
+
+O roteiro de entregas produz SHA-256 do instalador e do portátil recém-gerados
+e um JSON de proveniência com commit, estado sujo/limpo antes do build e hash
+do lock. Se Git estiver indisponível, commit e estado são nulos. Esses dados
+não comprovam autoria nem garantem que o código não mudou durante o build;
+assinatura e procedência verificável continuam pendentes. O comando
+`python instalador/verificar-entregas.py <manifesto-SHA256>` confere as cópias
+vizinhas, sem autenticar a origem do manifesto. `python instalador/gerar-sbom.py
+<arquivo.json>` exporta um CycloneDX 1.5 do lock de execução com o extra LLM:
+é um inventário do lock, não do executável, e não inclui os ativos ou binários
+nativos. A validação de um SBOM completo do artefato permanece pendente.
+
 - Dependabot/Renovate com PRs agrupados e teste completo;
 - auditoria de vulnerabilidades no lock;
 - SBOM do artefato;
@@ -1016,6 +1536,36 @@ Plano: usar keyring do sistema quando houver; caso contrário, exigir variável 
 ## 10. Qualidade de tradução e produtividade
 
 ### RG-060 — métrica humana como norte
+
+**Seleção estratificada (28/11/2026):** a preparação permite sortear uma
+quantidade igual por valor de um estrato declarado, com semente opcional.
+Recusa dados sem o estrato ou grupos menores que a cota. O resultado global
+não é ponderado e a seleção não garante representatividade; plano amostral e
+leitura humana continuam pendentes. Detalhes em `docs/AVALIACAO_HUMANA.md`.
+O comando `inspecionar` mostra contagens por estrato e ausências antes do
+sorteio, sem imprimir os textos das amostras. A preparação também aceita
+estratos repetidos para balancear as combinações observadas; a inspeção pode
+contar as combinações possíveis que estão ausentes. A inspeção informa ainda
+quantos originais se repetem, com comparação textual exata. A chave registra
+os parâmetros e totais da seleção, sem incluí-los nas fichas cegas.
+O relatório mostra acordos de aceitação e rejeição e progresso por ficha,
+além das contagens de pares completos e incompletos.
+O revisor pode consultar o progresso das fichas sem receber a chave; essa
+consulta não autentica textos, que são conferidos no relatório final.
+Quando a chave registra seleção por estratos, o relatório avisa que o
+resultado global não é ponderado e pode não representar a população.
+
+**Ferramenta local (27/11/2026):** `python -m tradutor_pgn.human_evaluation`
+prepara fichas cegas embaralhadas e uma chave separada para duas traduções por
+original. Após julgamento humano de aceitação sem edição, produz taxas por
+motor, intervalos marginais de Wilson, contagens e diferença pareadas, totais
+e por estratos informados. A diferença pareada inclui intervalo conservador
+de 95% pela desigualdade de Hoeffding. Pares incompletos ficam fora das taxas e são
+contados separadamente. Identificadores e hashes detectam fichas trocadas ou
+textos modificados; não autenticam alterações coordenadas na chave. O formato,
+uso e limites estão em `docs/AVALIACAO_HUMANA.md`. Seleção representativa,
+leitura humana e estudo realizado continuam
+pendentes; não há envio automático de dados.
 
 A taxa “aceita sem editar” é a métrica principal. Executar leitura cega por par de idiomas, estratificada por comprimento, fragmento, citação, notação e presença de glossário. Reportar intervalo de confiança e comparação pareada entre motores.
 
@@ -1033,9 +1583,75 @@ O usuário escolhe política (“econômica”, “equilibrada”, “qualidade�
 
 ### RG-062 — fila de revisão por valor
 
+**Aviso pendente mais frequente (30/11/2026):** na paleta do editor, o comando
+**Outro aviso QA pendente mais frequente** procura em segundo plano outra linha
+não verificada com aviso QA dentro dos filtros atuais. Também pode ser acionado
+por `Shift+F7`. A busca prioriza a quantidade de
+ocorrências registradas no arquivo escolhido ou, sem arquivo, em todos os
+arquivos; empates usam ID crescente. Linhas sem ocorrências registradas ficam
+depois das demais e têm frequência desconhecida, pois o banco pode estar
+incompleto. A busca permite cancelamento, preserva rascunhos e verifica a
+elegibilidade da linha antes de navegar. A frequência reflete a consulta e pode
+mudar em concorrência; ela não mede gravidade nem impacto real. Uma fila que
+combine gravidade, frequência e outros sinais continua pendente.
+
 Ordenar pendências por risco × frequência × impacto. Uma frase repetida em 200 posições deve vir antes de uma frase única; divergência de âncora, QA grave e regra automática recém-promovida vêm primeiro.
 
 ### RG-063 — reduzir gestos
+
+**Meta da sessão (30/11/2026):** a paleta do editor permite definir ou alterar
+uma meta de 1 a 10.000 itens, consultar e copiar o progresso e reiniciar a
+contagem mediante confirmação. Após definir a meta, cada ID distinto verificado
+individualmente nesta janela conta uma vez depois da gravação bem-sucedida;
+reverificações contam, mas verificações em lote e propagadas não entram.
+Alterar a meta preserva a contagem. Retornar um item a pendente ou alterá-lo
+em outra janela não reduz a contagem: ela registra ações da sessão, não o
+estado atual dos itens.
+
+**Retomada de meta e progresso (30/11/2026):** **Guardar ponto de revisão**
+salva também a meta e os IDs já contados; **Retomar ponto de revisão** restaura
+essa fotografia após validar o ponto. Uma sessão ativa diferente exige
+confirmação antes de ser substituída. Pontos antigos sem sessão preservam a
+sessão atual; dados de sessão inválidos impedem a retomada. O salvamento é
+manual: alterações posteriores só entram ao guardar novamente. A fotografia
+fica nas configurações locais; fechar a janela sem guardá-la perde o progresso
+posterior.
+
+**Conferência dos itens contados (30/11/2026):** ao guardar, o editor lê uma
+fotografia do banco e armazena hashes do original e dos idiomas de cada ID
+contado. Se um item não existir, o ponto anterior é preservado. Ao retomar,
+os hashes são conferidos antes de alterar a sessão; item removido ou com
+identidade diferente impede a retomada. Pontos antigos com contagem sem hashes
+exigem confirmação específica. Mudanças na tradução não invalidam a identidade.
+Os hashes refletem o momento em que o ponto foi guardado, não comprovam a
+identidade no instante de cada verificação, não autenticam o banco e podem ser
+reproduzidos por conteúdo igual. Alterações concorrentes após a consulta não
+são impedidas. Isso não garante retomada exata de rascunhos, rolagem ou estado
+do banco.
+
+**Atalhos existentes:** `Alt+1` a `Alt+9` aplicam sugestões numeradas no editor,
+quando disponíveis; o comando existente ainda respeita o contexto da linha.
+
+**Ponto de revisão (28/11/2026):** a paleta permite guardar, retomar e apagar
+um ponto manual de revisão. Ele inclui linha, filtros e busca; a retomada é
+explícita, confere banco, texto original e par de idiomas e recusa linha ou
+obra indisponível. A gravação usa as configurações locais e mantém um único
+ponto, substituído ao guardar outro; caminhos e texto de busca ficam nessas
+configurações. A posição não é autenticada contra alterações coordenadas e a
+consulta não impede alterações concorrentes no banco após a conferência.
+
+**Painel de sugestões recolhível (28/11/2026):** o botão do editor oculta ou
+mostra o painel lateral inteiro, preservando seu conteúdo e a posição do
+divisor. A escolha é lembrada entre sessões; as outras ações do editor
+continuam disponíveis. O mesmo comando pode ser encontrado pela paleta. A
+validação com tecnologias assistivas permanece devida.
+
+**Salvar e avançar (28/11/2026):** a opção do editor mantém o comportamento
+anterior desligada por padrão e é lembrada entre sessões. Quando ligada, o
+botão Salvar e `Ctrl+S` gravam a tradução sem verificá-la e avançam para a
+próxima linha, inclusive entre páginas. Se a gravação remover a linha do filtro
+QA, a seleção continua na linha que ocupou seu lugar. A opção não altera
+Salvar e verificar; as demais melhorias desta seção permanecem pendentes.
 
 - salvar e avançar configurável;
 - aceitar sugestão por atalho;
@@ -1060,6 +1676,24 @@ Preservar os testes GUI valiosos, mas migrar lógica para presenters/módulos pr
 
 ### RG-071 — testes que faltam
 
+**Falhas de publicação e manifesto (28/11/2026):** sete cenários adicionais
+exercitam três interrupções abruptas reais de processo (após gerar o PGN,
+após copiar o original e após escrever o manifesto), dois casos de manifesto
+parcial e falhas de cópia simuladas por permissão negada e disco cheio. Os
+testes verificam que o original e pacotes anteriores são preservados e que a
+biblioteca não apresenta pacote parcial como pronto. Nas interrupções abruptas,
+os temporários permanecem disponíveis à inspeção; não são limpos pelo processo
+encerrado. As falhas de sistema de arquivos foram injetadas, e a interrupção
+de processo não comprova durabilidade após queda de energia. Os demais cenários
+de RG-071 continuam pendentes.
+
+**Preservação em PGNs gerados (28/11/2026):** um teste com semente fixa gera
+150 arquivos sintéticos com múltiplos comentários, lances, variantes e fins
+de linha, e compara os bytes completos com a saída esperada construída junto
+ao corpus. Ele cobre traduções não vazias em UTF-8 sem BOM e sem requebra;
+não é fuzzing exaustivo nem cobre todas as codificações ou remoção de comentários.
+Os demais cenários abaixo continuam pendentes.
+
 - concorrência de duas instâncias traduzindo e editando glossário;
 - disco cheio, permissão negada e caminho longo durante saída/cópia;
 - crash entre PGN gerado e cópia do original;
@@ -1072,6 +1706,68 @@ Preservar os testes GUI valiosos, mas migrar lógica para presenters/módulos pr
 - fuzzing do parser de comentários e do importador de glossário.
 
 ### RG-072 — eventos estruturados
+
+**Publicação do relatório de métricas (01/12/2026):** a exportação grava
+primeiro um arquivo temporário na pasta de destino e publica o relatório por
+link físico, sem substituir um arquivo existente. Falhas de escrita não deixam
+um relatório parcial no destino; a limpeza do temporário é feita em melhor
+esforço e ele pode permanecer após falha ou encerramento abrupto. A operação
+depende de suporte a links físicos no sistema de arquivos e não garante
+durabilidade após queda de energia.
+
+**Exportação local de métricas (30/11/2026):** a janela principal agrega os
+eventos disponíveis da execução iniciada ou reprocessada e oferece, na
+paleta, **Exportar métricas locais da execução**. O JSON é criado somente por
+ação do usuário e em arquivo novo, sem substituir outro arquivo. Ele contém contagens agregadas, sem textos,
+caminhos ou identificadores dos pacotes, e indica se a execução estava em
+andamento ao consultar a fotografia. Os dados ficam em memória até outra
+execução substituí-los ou a janela fechar; nada é enviado automaticamente.
+As contagens de comentários incluem cache e podem repetir textos entre
+arquivos; falhas por motivo refletem eventos do worker e não incluem falhas de
+entrega nem tentativas HTTP. Os sinais de limite cobrem apenas os motores
+Google experimentais. Ausência de eventos não comprova ausência de falhas.
+Cobertura completa de eventos e métricas continua pendente.
+
+**Desfecho observado (30/11/2026):** quando a execução chega a criar seu
+registro, o worker pode emitir `RunFinished` com o desfecho calculado, novas
+traduções inseridas, comentários com falha e falhas de entrega separadas. O
+evento também informa se o registro final foi atualizado e confirmado no banco.
+O relatório local incorpora essa fotografia; desfecho nulo significa que o
+evento não foi observado, inclusive quando o processamento terminou antes de
+criar o registro. Os eventos são entregues em melhor esforço, não autenticam
+o relatório e não comprovam que o estado do banco permaneceu inalterado depois.
+
+**Sinal de limite Google experimental (30/11/2026):** o observador opcional do
+worker pode receber `RateLimited` para cada HTTP 429 observado nos motores gtx
+e deep-translator. Uma exceção genérica de limite da biblioteca é identificada
+separadamente, sem afirmar que houve HTTP 429. O evento não contém texto,
+endereço ou espera presumida e é emitido após a tentativa de registrar o
+cooldown compartilhado, inclusive quando essa gravação falha e bloqueia a
+execução. HTTP 403 e outros provedores não geram esse evento. A entrega é
+síncrona e de melhor esforço, não persiste dados nem confirma que o prazo de
+espera foi cumprido. A integração geral e os demais provedores permanecem
+pendentes.
+
+**Lotes e falhas (30/11/2026):** um observador opcional do worker também pode
+receber `BatchStarted` para cada lote lógico, inclusive itens recuperados do
+cache, e `CommentsFailed` com contagem e motivo agregado: resposta recusada,
+provedor sem resposta ou itens não tentados após o disjuntor. Os eventos usam
+índices de arquivo e lote, sem textos ou caminhos; contagens de falha seguem os
+mesmos incrementos do worker e não equivalem a tentativas HTTP. Um formatador
+produz mensagens humanas. A entrega é síncrona e de melhor esforço: exceções do
+observador são ignoradas, mas um observador lento pode atrasar o worker. Não há
+persistência nem envio automático; a integração geral ainda está pendente.
+
+**Publicação (30/11/2026):** a publicação de pacotes pode entregar a um
+observador opcional o evento imutável `OutputWritten`, com identificador do
+pacote, idioma de destino e quantidade de comentários que falharam na geração,
+quando informada. O evento é emitido somente depois da publicação concluída e
+fora do bloqueio de publicação; falha ou cancelamento não o emitem. Exceções do
+observador são ignoradas para não desfazer ou classificar como falha um pacote
+já publicado. O worker aceita encaminhar um observador, e há um formatador para
+texto humano. O evento não inclui caminhos nem comentários; não é persistido,
+enviado automaticamente nem garante entrega ao observador. As demais etapas,
+tipos de evento e integração geral continuam pendentes.
 
 Substituir strings como contrato de observabilidade por eventos tipados: `BatchStarted`, `RateLimited`, `CommentFailed`, `OutputWritten`. Um formatador produz log humano. Métricas locais agregadas podem ser exportadas pelo usuário; nada deve ser enviado automaticamente sem consentimento.
 
