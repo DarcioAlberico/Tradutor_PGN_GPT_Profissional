@@ -8186,17 +8186,40 @@ class EditorBoardTests(EditorWindowTestCase):
         )
 
     @needs_room
-    def test_the_squeezed_board_stays_legible(self):
-        """RG-034: no tamanho minimo o quadro encolhe, mas nao abaixo do
-        minimo legivel, e fecha-lo e reabri-lo nao o devolve ao lado cheio
-        que nao cabe."""
-        self.win.geometry(f"{edit_window.MIN_WIDTH}x{edit_window.MIN_HEIGHT}")
+    def dar_altura(self, altura):
+        """Poe a janela na largura minima e na `altura` pedida, fora da vista.
+
+        Os `after` pendentes saem antes: o `bring_window_to_front` da abertura
+        devolveria a geometria dele por cima da nossa, e o painel nao apertaria
+        (medido: pedidos 460 px, a janela ficava em 705). O `minsize` sai para
+        a janela poder descer abaixo do minimo.
+        """
+        cancel_pending_after(self.win)
+        self.win.minsize(1, 1)
+        self.win.state("normal")
+        self.win.geometry(f"{edit_window.MIN_WIDTH}x{altura}+3000+3000")
+        self.win.deiconify()
         self.pump()
+        self.assertEqual(self.win.winfo_height(), altura)
+
+    def test_the_squeezed_board_stays_legible(self):
+        """RG-034: num painel apertado o quadro encolhe, mas nao abaixo do
+        minimo legivel, e fecha-lo e reabri-lo nao o devolve ao lado cheio
+        que nao cabe.
+
+        O painel era apertado ja no tamanho minimo: o rodape media 322 px. Com
+        ele em 116 o quadro cabe inteiro ali (o teste seguinte), entao este
+        desce a janela ABAIXO do minimo, 150 px. Nem tanto que o lado encoste
+        no piso `MIN_SQUARE * 8` (220 px abaixo ja encosta), porque ai o
+        `assertLess` passaria mesmo com o ajuste quebrado.
+        """
+        self.dar_altura(edit_window.MIN_HEIGHT - 150)
         self.abrir("com posicao")
         self.editor.board_toggle.invoke()
         self.pump()
         self.pump()
         apertado = int(self.editor.board_canvas.cget("width"))
+        self.assertGreater(apertado, board_widget.MIN_SQUARE * 8, "aperto no piso nao mede o ajuste")
         self.assertLess(apertado, board_widget.BOARD_SIDE)
         self.assertGreaterEqual(apertado, board_widget.MIN_SQUARE * 8)
         self.editor.board_toggle.invoke()
@@ -8205,6 +8228,16 @@ class EditorBoardTests(EditorWindowTestCase):
         self.pump()
         self.pump()
         self.assertEqual(int(self.editor.board_canvas.cget("width")), apertado)
+
+    def test_at_the_minimum_size_the_board_fits_whole(self):
+        """O ganho do rodape compacto, medido onde ele importa: no tamanho
+        minimo o quadro abre no lado cheio, sem encolher."""
+        self.dar_altura(edit_window.MIN_HEIGHT)
+        self.abrir("com posicao")
+        self.editor.board_toggle.invoke()
+        self.pump()
+        self.pump()
+        self.assertEqual(int(self.editor.board_canvas.cget("width")), board_widget.BOARD_SIDE)
 
     def test_the_board_canvas_resizes_within_bounds(self):
         quadro = board_widget.BoardCanvas(self.win)
@@ -9199,6 +9232,24 @@ class ReviewStatusShortcutTests(EditorWindowTestCase):
         self.assertLess(coluna(self.editor.btn_redo), coluna(sep))
         self.assertLess(coluna(sep), coluna(self.editor.btn_next_qa))
         self.assertEqual(int(sep.cget("width")), 2)
+
+    def test_the_separator_does_not_stretch_the_button_row(self):
+        """O `CTkFrame` pede 200 px de altura por padrao: sem `height` o
+        separador fazia a fileira medir 208 px e o rodape 322, tirados do
+        original e da traducao. A fileira dos botoes de QA tem de ter a altura
+        da fileira dos botoes principais, que nao tem separador."""
+        self.editor.win.update_idletasks()
+        self.assertEqual(
+            self.editor.secondary_actions.winfo_reqheight(),
+            self.editor.primary_actions.winfo_reqheight(),
+        )
+
+    def test_save_and_advance_sits_in_the_button_row_after_save(self):
+        """Numa fileira propria a caixa custava ~30 px de altura do rodape."""
+        caixa = self.editor.save_and_advance_checkbox
+        self.assertIs(caixa.master, self.editor.primary_actions)
+        coluna = lambda w: int(w.grid_info()["column"])  # noqa: E731
+        self.assertEqual(coluna(caixa), coluna(self.editor.btn_save_plain) + 1)
 
 
 if __name__ == "__main__":

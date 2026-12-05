@@ -1917,11 +1917,6 @@ class TranslationEditor:
         self.save_and_advance_var = tk.BooleanVar(
             master=self.win, value=self.editor_settings.get("save_and_advance") is True
         )
-        self.save_and_advance_checkbox = ctk.CTkCheckBox(
-            self.status_frame, text="Avançar ao salvar", variable=self.save_and_advance_var,
-            command=self.save_editor_settings,
-        )
-        self.save_and_advance_checkbox.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 6))
 
         self.btn_save_verify = ctk.CTkButton(
             self.primary_actions,
@@ -1929,6 +1924,14 @@ class TranslationEditor:
             width=150,
         )
         self.btn_save_plain = ctk.CTkButton(self.primary_actions, text="Salvar", width=90)
+        # A caixa mora na fileira dos botoes, logo depois do "Salvar" cujo
+        # comportamento ela muda (criada aqui para o Tab passar por ela nessa
+        # ordem). Numa fileira propria (row=3) ela custava 30 px de altura do
+        # rodape inteiro para um controle de 130 px de largura.
+        self.save_and_advance_checkbox = ctk.CTkCheckBox(
+            self.primary_actions, text="Avançar ao salvar", variable=self.save_and_advance_var,
+            command=self.save_editor_settings,
+        )
         self.btn_mark = ctk.CTkButton(
             self.primary_actions,
             text="Marcar como verificada",
@@ -1946,12 +1949,18 @@ class TranslationEditor:
             [
                 self.btn_save_verify,
                 self.btn_save_plain,
+                self.save_and_advance_checkbox,
                 self.btn_mark,
                 self.btn_pending,
                 self.btn_prev,
                 self.btn_next,
             ]
         ):
+            if button is self.save_and_advance_checkbox:
+                # Sem peso: a caixa fica do tamanho do texto e a sobra vai
+                # para os botoes.
+                button.grid(row=0, column=index, sticky="w", padx=(4, 10), pady=2)
+                continue
             button.grid(row=0, column=index, sticky="ew", padx=(0, 6), pady=2)
             self.primary_actions.columnconfigure(index, weight=1)
 
@@ -1981,8 +1990,14 @@ class TranslationEditor:
         # familias com o mesmo tamanho de botao, e sem a linha a fileira le
         # como oito acoes iguais (ROADMAP 28.9, item 6). Uma coluna de 2 px sem
         # peso: nao custa largura que os botoes sentiriam.
+        #
+        # `height=1` NAO e cosmetico: o `CTkFrame` pede 200 px de altura quando
+        # ninguem diz outra coisa, e o `sticky="ns"` so estica, nunca encolhe.
+        # Sem ele a fileira media 208 px para botoes de 28 e o rodape inteiro
+        # 322 px — espaco tirado do original e da traducao. Com 1 px pedido, o
+        # `sticky` o estica ate a altura dos botoes e para ai.
         self.secondary_separator = ctk.CTkFrame(
-            self.secondary_actions, width=2, fg_color=MUTED_TEXT_COLOR
+            self.secondary_actions, width=2, height=1, fg_color=MUTED_TEXT_COLOR
         )
         coluna = 0
         for grupo in (
