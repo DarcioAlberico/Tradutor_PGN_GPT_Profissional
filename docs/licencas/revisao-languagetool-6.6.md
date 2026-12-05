@@ -1,5 +1,12 @@
 # Revisão de licenças — LanguageTool 6.6 no PGN Tradutor Pro
 
+> **Aprovado em 2026-12-05 por Darcio Alberico.** A decisão de cada um dos 288 componentes — licença
+> (expressão SPDX), código-fonte correspondente (link https e SHA-256) e avisos — está em
+> `recursos/languagetool-release-approval.json`, e a evidência principal em
+> `LICENSES/LanguageTool-6.6-evidence.json`. A licença provável das bibliotecas sem declaração, que esta
+> lista trazia de memória, foi substituída pela do `.pom` no Maven Central (com a cadeia de pais) ou pelo
+> texto oficial da licença na tag da versão. As tabelas abaixo são o levantamento que serviu de base.
+
 Gerado em 2026-12-03 a partir de `build/vendor/license-audit.json` (o mesmo inventário que bloqueia a entrega). Serve para você decidir o que pode ir no executável distribuído e preencher `recursos/languagetool-release-approval.json`. **Nada aqui é a decisão**: a coluna *Licença provável* das bibliotecas sem declaração vem de memória e precisa ser conferida no projeto de origem.
 
 ## Resumo

@@ -572,7 +572,7 @@ def sbom(vendor: Path) -> None:
     components: list[dict[str, Any]] = []
     audit: dict[str, Any] = {"schema": 1, "artifacts": license_artifacts(vendor),
                              "jars": [], "dictionaries": [], "native_files": [], "runtime_notices": [],
-                             "unresolved": ["Corresponding source availability and dictionary-specific redistribution terms require review."]}
+                             "unresolved": [GENERAL_REVIEW_ITEM]}
     ns = {"p": "http://maven.apache.org/POM/4.0.0"}
     for jar in sorted((vendor / "languagetool").rglob("*.jar")):
         relative = jar.relative_to(vendor).as_posix()
@@ -657,8 +657,44 @@ def sbom(vendor: Path) -> None:
                                           {"name": "license-evidence", "value": "runtime/legal/ and LICENSES/; redistribution review incomplete"}]})
     if (vendor / "LICENSES/LanguageTool-6.6-evidence.json").is_file():
         audit["additional_primary_evidence"] = "LICENSES/LanguageTool-6.6-evidence.json"
+    _resolve_by_review(vendor, audit)
     for name, value in (("license-audit.json", audit), ("sbom.json", {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components})):
         (vendor / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+GENERAL_REVIEW_ITEM = "Corresponding source availability and dictionary-specific redistribution terms require review."
+
+
+def _resolve_by_review(vendor: Path, audit: dict[str, Any]) -> None:
+    """Move to `resolved_by_review` only what an approved human decision covers.
+
+    The inventory alone never clears an item: what the bytes do not prove stays
+    unresolved. The bundle's own `release-approval.json` (the repository decision,
+    copied by fetch) resolves an item only when it is approved, attributed, and
+    has an approved decision for that exact component id; the general item needs
+    every component covered. Hashes and evidence are checked later, by
+    `validate_release_approval` — here only coverage decides.
+    """
+    try:
+        approval = json.loads((vendor / "release-approval.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if (approval.get("status") != "approved" or not approval.get("reviewed_by")
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(approval.get("reviewed_on", "")))):
+        return
+    approved = {item.get("id") for item in approval.get("components", []) if isinstance(item, dict)
+                and item.get("decision") == "approved"}
+    stamp = {"reviewed_by": approval["reviewed_by"], "reviewed_on": approval["reviewed_on"]}
+    resolved, remaining = [], []
+    for item in audit["unresolved"]:
+        if item == GENERAL_REVIEW_ITEM:
+            covered = set(approval_components(vendor)) <= approved
+        else:
+            covered = item.split(": ", 1)[0] in approved
+        (resolved if covered else remaining).append({"item": item, **stamp} if covered else item)
+    audit["unresolved"] = remaining
+    if resolved:
+        audit["resolved_by_review"] = resolved
 
 
 def preserve_evidence(staged: Path, build: Path) -> None:

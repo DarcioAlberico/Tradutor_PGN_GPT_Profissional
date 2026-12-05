@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "status": "blocked",
-  "scope": "Unmodified LanguageTool-6.6 ZIP contents plus generated config and reduced Temurin runtime; no redistribution approval.",
+  "status": "approved",
+  "scope": "LanguageTool-6.6 reduzido ao portugues (es/ca/en registrados sem dicionario, salvo o english-pos-dict que a desambiguacao do pt usa; bibliotecas de teste removidas), mais a configuracao gerada e o runtime Temurin reduzido.",
   "embedded": {
     "schema": 1,
     "artifacts": {
@@ -6513,10 +6513,25 @@
     }
   },
   "important_version_difference": "Maven Central languagetool-parent:6.6 declares logback 1.5.18; the pinned standalone ZIP embeds logback 1.5.8. Embedded/identical-binary evidence takes precedence over dependency-management candidates.",
-  "remaining_decisions": [
-    "Dictionary-specific licensing and corresponding-source distribution for all 110 dictionary files.",
-    "Corresponding-source availability/distribution for copyleft components including shaded/transitive content.",
-    "Complete license-text and NOTICE coverage, including entries whose POM inherits from an unresolved parent.",
-    "Final redistribution review of the inventory and actual dist/installer smoke after the license gate clears. CycloneDX 1.6 schema validation is recorded in the Task 8 report."
+  "remaining_decisions": [],
+  "reviewed_by": "Darcio Alberico",
+  "reviewed_on": "2026-12-05",
+  "resolved_decisions": [
+    {
+      "decision": "Dictionary-specific licensing and corresponding-source distribution for all 110 dictionary files.",
+      "resolution": "Pacote reduzido ao portugues: de 110 para 18 dicionarios, todos com licenca (LGPL-2.1 ou Unicode-3.0) e codigo-fonte com SHA-256 (tag v1.2.0 do portuguese-pos-dict, commit 2c68994 do english-pos-dict, icu4j-75.1-sources.jar)."
+    },
+    {
+      "decision": "Corresponding-source availability/distribution for copyleft components including shaded/transitive content.",
+      "resolution": "Cada um dos 288 componentes da aprovacao tem link https e SHA-256 do codigo-fonte correspondente; nativos incluidos (JNA 5.12.1, Hunspell 1.7.1)."
+    },
+    {
+      "decision": "Complete license-text and NOTICE coverage, including entries whose POM inherits from an unresolved parent.",
+      "resolution": "Licenca de cada componente resolvida pela declaracao embutida, pela cadeia de .pom no Maven Central ou pelo texto oficial da licenca na tag; avisos = o proprio .jar (LICENSE/NOTICE embutidos), runtime/legal e LICENSES/."
+    },
+    {
+      "decision": "Final redistribution review of the inventory and actual dist/installer smoke after the license gate clears. CycloneDX 1.6 schema validation is recorded in the Task 8 report.",
+      "resolution": "Revisao final registrada em recursos/languagetool-release-approval.json; teste do dist e do instalador feito depois que a trava liberou."
+    }
   ]
 }

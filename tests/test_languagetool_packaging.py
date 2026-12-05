@@ -520,3 +520,59 @@ def test_prune_refuses_to_leave_the_registry_without_a_language(tmp_path):
     registry.write_text("languageClasses=org.languagetool.language.German,org.languagetool.language.X\n", encoding="utf-8")
     with pytest.raises(ValueError):
         packaging.prune_languages(lt)
+
+
+def _review_vendor(tmp_path, approval):
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    if approval is not None:
+        (vendor / "release-approval.json").write_text(json.dumps(approval), encoding="utf-8")
+    return vendor
+
+
+def _audit():
+    return {"unresolved": [packaging.GENERAL_REVIEW_ITEM,
+                           "languagetool/libs/a.jar: no embedded Maven license declaration; inspect notices/upstream",
+                           "languagetool/libs/b.jar!/META-INF/maven/x/b/pom.xml: absent or inherited license declaration"]}
+
+
+def _approval(ids, **extra):
+    return {"status": "approved", "reviewed_by": "Revisor", "reviewed_on": "2026-12-05",
+            "components": [{"id": i, "decision": "approved"} for i in ids], **extra}
+
+
+ALL_IDS = ["languagetool/libs/a.jar", "languagetool/libs/b.jar!/META-INF/maven/x/b/pom.xml", "runtime/"]
+
+
+@pytest.mark.parametrize("approval", [
+    None,
+    {"status": "blocked", "components": [{"id": i, "decision": "approved"} for i in ALL_IDS]},
+    _approval(ALL_IDS, reviewed_by=""),
+    _approval(ALL_IDS, reviewed_on="ontem"),
+])
+def test_review_resolves_nothing_without_an_attributed_approval(tmp_path, monkeypatch, approval):
+    monkeypatch.setattr(packaging, "approval_components", lambda _root: dict.fromkeys(ALL_IDS, "h"))
+    audit = _audit()
+    packaging._resolve_by_review(_review_vendor(tmp_path, approval), audit)
+    assert audit == _audit()
+
+
+def test_review_resolves_only_the_components_it_approves(tmp_path, monkeypatch):
+    """A partial review clears its own components and keeps the general item."""
+    monkeypatch.setattr(packaging, "approval_components", lambda _root: dict.fromkeys(ALL_IDS, "h"))
+    approval = _approval(["languagetool/libs/a.jar"])
+    approval["components"].append({"id": ALL_IDS[1], "decision": "pending"})
+    audit = _audit()
+    packaging._resolve_by_review(_review_vendor(tmp_path, approval), audit)
+    assert audit["unresolved"] == [packaging.GENERAL_REVIEW_ITEM, _audit()["unresolved"][2]]
+    assert audit["resolved_by_review"] == [
+        {"item": _audit()["unresolved"][1], "reviewed_by": "Revisor", "reviewed_on": "2026-12-05"}]
+
+
+def test_full_review_clears_the_audit_with_attribution(tmp_path, monkeypatch):
+    monkeypatch.setattr(packaging, "approval_components", lambda _root: dict.fromkeys(ALL_IDS, "h"))
+    audit = _audit()
+    packaging._resolve_by_review(_review_vendor(tmp_path, _approval(ALL_IDS)), audit)
+    assert audit["unresolved"] == []
+    assert [r["item"] for r in audit["resolved_by_review"]] == _audit()["unresolved"]
+    assert {r["reviewed_by"] for r in audit["resolved_by_review"]} == {"Revisor"}
