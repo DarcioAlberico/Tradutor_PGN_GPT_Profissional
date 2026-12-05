@@ -6166,4 +6166,6 @@ substituicoes = [
     ('verificação perpétua', 'xeque perpétuo', 'automatic'),
     ('nos jogos dos mestres', 'nas partidas dos mestres'),
     ('em um jogo de xadrez', 'em uma partida de xadrez'),
+    ('será mal colocado', 'estará mal colocado'),
+    ('o agressor', 'o atacante'),
 ]
