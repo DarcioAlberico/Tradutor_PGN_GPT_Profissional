@@ -5213,6 +5213,11 @@ class LabelsAndWidthsFitTests(EditorWindowTestCase):
         self.editor = edit_window.open_translation_editor(self.app)
         self.pump()
         self.win = self.editor.win
+        # Esta classe mede TODAS as fileiras do painel na largura minima, entao
+        # abre o quadro "Filtros e acoes", que nasce fechado: fechado, os botoes
+        # dele nao sao mapeados e todo `winfo_width` responderia 1.
+        self.editor.list_tools_collapsed = False
+        self.editor.update_list_tools()
 
     # ------------------------------------------------------------- medida
 
@@ -5593,6 +5598,103 @@ class LabelsAndWidthsFitTests(EditorWindowTestCase):
         self.assertEqual(
             self.editor.msg_label.cget("text"), "Marcada como verificada"
         )
+
+
+class ListToolsPanelTests(EditorWindowTestCase):
+    """O quadro "Filtros e acoes": a lista ganha a altura, nada some sem aviso.
+
+    Na tela de 1360x768 do usuario, com a janela no minimo, a lista mostrava uma
+    linha e meia — doze fileiras de controles empilhadas em cima dela. As cinco
+    de uso raro (idiomas, arquivo, ferramentas do arquivo e selecao em lote)
+    foram para um quadro que nasce fechado.
+    """
+
+    module = edit_window
+
+    def setUp(self):
+        super().setUp()
+        conn = initialize_database(self.db_path)
+        cur = conn.cursor()
+        for i in range(6):
+            save_translation(cur, f"the rook {i}", f"a torre {i}", "pt", "en")
+        conn.commit()
+        conn.close()
+        self.editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.win = self.editor.win
+
+    def no_minimo(self):
+        """Janela no tamanho minimo, fora da vista; ver `LabelsAndWidthsFitTests.moldar`."""
+        cancel_pending_after(self.win)
+        self.win.geometry(f"{edit_window.MIN_WIDTH}x{edit_window.MIN_HEIGHT}+3000+3000")
+        self.win.deiconify()
+        self.assentar()
+
+    def assentar(self):
+        for _ in range(6):
+            self.win.update_idletasks()
+            self.root.update()
+
+    def test_it_is_born_collapsed_with_its_rows_inside(self):
+        self.assertTrue(self.editor.list_tools_collapsed)
+        self.assertFalse(self.editor.list_tools.winfo_manager(), "nasce fechado")
+        self.assertTrue(self.editor.list_tools_toggle.cget("text").startswith("▸"))
+        # As cinco fileiras moram no quadro, e nao soltas no painel: fechar o
+        # quadro precisa leva-las junto.
+        for nome in ("language_bar", "batch_bar"):
+            self.assertIs(getattr(self.editor, nome).master, self.editor.list_tools, nome)
+
+        self.editor.list_tools_toggle.invoke()
+        self.pump()
+        self.assertTrue(self.editor.list_tools.winfo_manager())
+        self.assertTrue(self.editor.list_tools_toggle.cget("text").startswith("▾"))
+
+    @needs_room
+    def test_collapsed_the_list_gets_the_height_of_the_five_rows(self):
+        """Medido na janela minima: 170 px a mais, de ~1,5 para ~4 linhas."""
+        self.no_minimo()
+        # A faixa VISIVEL e o canvas do `CTkScrollableFrame`; o proprio quadro
+        # mede o conteudo, que nao muda quando a faixa encolhe.
+        faixa = self.editor.rows_frame._parent_canvas
+        fechada = faixa.winfo_height()
+        self.editor.list_tools_toggle.invoke()
+        self.assentar()
+        aberta = faixa.winfo_height()
+        self.assertGreaterEqual(fechada - aberta, 150, (fechada, aberta))
+        linha = self.editor.row_buttons[0].winfo_height()
+        self.assertGreaterEqual(
+            fechada, 3 * linha, f"a lista de {fechada} px nao cabe tres linhas de {linha}"
+        )
+
+    def test_the_toggle_says_what_the_closed_panel_is_doing(self):
+        """Um filtro escondido corta a lista; o botao precisa dizer que ha um."""
+        self.assertEqual(self.editor.list_tools_toggle.cget("text"), "▸  Filtros e ações")
+
+        self.editor.source_menu.set("Inglês")
+        self.editor.change_language_filter()
+        self.pump()
+        self.assertIn("1 filtro", self.editor.list_tools_toggle.cget("text"))
+
+        self.editor.row_checkboxes[0].toggle()
+        self.editor.row_checkboxes[1].toggle()
+        self.pump()
+        texto = self.editor.list_tools_toggle.cget("text")
+        self.assertIn("2 marcadas", texto)
+        self.assertIn("1 filtro", texto)
+
+    def test_the_choice_is_remembered(self):
+        self.editor.list_tools_toggle.invoke()
+        self.pump()
+        self.editor.close_editor()
+        self.pump()
+        gravado = settings.load_settings(settings.default_settings_path())
+        self.assertFalse(gravado["editor"]["list_tools_collapsed"])
+
+        editor2 = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.addCleanup(editor2.win.destroy)
+        self.assertFalse(editor2.list_tools_collapsed)
+        self.assertTrue(editor2.list_tools.winfo_manager())
 
 
 class GestureCostTests(EditorWindowTestCase):
@@ -7529,6 +7631,8 @@ class DiscardUnreviewedInTheEditorTests(EditorWindowTestCase):
     def test_the_button_is_whole_inside_the_bar_at_the_minimum_width(self):
         """A mesma medicao de "Trocas repetidas": a faixa da lista tem 320 px."""
         cancel_pending_after(self.win)
+        self.editor.list_tools_collapsed = False
+        self.editor.update_list_tools()
         self.win.geometry(f"{edit_window.MIN_WIDTH}x{edit_window.MIN_HEIGHT}+3000+3000")
         self.win.deiconify()
         self.pump()
@@ -7969,6 +8073,8 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
     def test_the_button_is_whole_inside_the_bar_at_the_minimum_width(self):
         """A familia "correto e nao cabe na tela": a faixa da lista tem 320 px."""
         cancel_pending_after(self.win)
+        self.editor.list_tools_collapsed = False
+        self.editor.update_list_tools()
         self.win.geometry(f"{edit_window.MIN_WIDTH}x{edit_window.MIN_HEIGHT}+3000+3000")
         self.win.deiconify()
         self.pump()

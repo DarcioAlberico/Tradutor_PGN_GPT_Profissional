@@ -953,8 +953,9 @@ class TranslationEditor:
         )
         self.main_pane.add(self.list_frame, minsize=LIST_PANE_MIN)
         self.list_frame.columnconfigure(0, weight=1)
-        # A lista e a unica que cresce. Ela desceu para a linha 7 quando a barra da
-        # selecao em lote entrou na 6 (ROADMAP 19, item 9).
+        # A lista e a unica que cresce. Na linha 5 fica o botao "Filtros e acoes" e
+        # na 6 o quadro que ele recolhe, com os idiomas, o arquivo e a selecao em
+        # lote (`build_list_tools`).
         self.list_frame.rowconfigure(7, weight=1)
 
         self.header = ctk.CTkFrame(self.list_frame, fg_color="transparent")
@@ -1062,11 +1063,81 @@ class TranslationEditor:
         self.status_segment.set(saved_status)
         self.status_segment.grid(row=4, column=0, sticky="ew", padx=10, pady=(0, 6))
 
+        self.build_list_tools()
         self.build_language_bar()
         self.build_batch_bar()
+        self.update_list_tools()
 
         self.rows_frame = ctk.CTkScrollableFrame(self.list_frame, height=420)
         self.rows_frame.grid(row=7, column=0, sticky="nsew", padx=10, pady=(0, 10))
+
+    def build_list_tools(self):
+        """O botao "Filtros e acoes" e o quadro que ele abre e fecha.
+
+        Medido na tela de 1360x768 do usuario, com a janela no tamanho minimo
+        (1355x680): o painel tem 538 px de altura, as doze fileiras de controles
+        empilhadas levavam ~430 e a lista mostrava UMA linha e meia. As cinco
+        fileiras que vao para ca (idiomas, arquivo, as duas ferramentas do
+        arquivo e as duas da selecao em lote) sao as de uso raro: mudam uma vez
+        por livro, nao uma vez por linha.
+
+        Nasce FECHADO, como o tabuleiro e as semelhantes, e o estado e lembrado.
+        Um filtro escondido que corta a lista sem aviso seria pior do que a falta
+        de espaco, entao o rotulo diz quantos filtros estao ativos e quantas
+        linhas estao marcadas — as caixas de marcar continuam na lista, e quem
+        marca com o quadro fechado ve a contagem subir no botao.
+        """
+        self.list_tools_collapsed = bool(
+            self.editor_settings.get("list_tools_collapsed", True)
+        )
+        self.list_tools_toggle = ctk.CTkButton(
+            self.list_frame, text="", anchor="w", command=self.toggle_list_tools
+        )
+        self.list_tools_toggle.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.list_tools = ctk.CTkFrame(self.list_frame, fg_color="transparent")
+        self.list_tools.grid(row=6, column=0, sticky="ew")
+        self.list_tools.columnconfigure(0, weight=1)
+
+    def toggle_list_tools(self):
+        self.list_tools_collapsed = not self.list_tools_collapsed
+        self.update_list_tools()
+        self.save_editor_settings()
+
+    def active_list_filter_count(self):
+        """Os filtros do quadro recolhivel que estao cortando a lista agora.
+
+        O destino nao conta: ele nunca e "todos" — a janela edita um idioma de
+        destino por vez —, entao nao ha estado "sem filtro" para comparar.
+        """
+        ativos = 0
+        if self.source_menu.get() != SOURCE_FILTER_ALL:
+            ativos += 1
+        if self.selected_source_file():
+            ativos += 1
+        return ativos
+
+    def update_list_tools(self):
+        """Abre ou fecha o quadro e reescreve o rotulo do botao."""
+        partes = ["Filtros e ações"]
+        filtros = self.active_list_filter_count()
+        if filtros:
+            partes.append(f"{filtros} filtro" + ("s" if filtros > 1 else ""))
+        marcadas = len(self.state.selected_ids)
+        if marcadas:
+            partes.append(f"{marcadas} marcada" + ("s" if marcadas > 1 else ""))
+        seta = "▸" if self.list_tools_collapsed else "▾"
+        texto = f"{seta}  " + " · ".join(partes)
+        # So mexe no widget quando algo mudou. Esta funcao roda a cada recarga e
+        # a cada marcacao, e o `configure(text=)` de um CTkButton redesenha o
+        # botao e refaz a geometria do painel mesmo com o texto igual — nos
+        # testes do lote do assistente de escrita isso custou ~3 s por teste.
+        if self.list_tools_toggle.cget("text") != texto:
+            self.list_tools_toggle.configure(text=texto)
+        aberto = bool(self.list_tools.winfo_manager())
+        if self.list_tools_collapsed and aberto:
+            self.list_tools.grid_remove()
+        elif not self.list_tools_collapsed and not aberto:
+            self.list_tools.grid()
 
     def build_batch_bar(self):
         """A barra da selecao em lote, entre os filtros e a lista.
@@ -1090,8 +1161,8 @@ class TranslationEditor:
         "Página >" (que NAVEGAM) e "Limpar" (que desmarca) ao lado de outros dois
         "Limpar" que fazem outras coisas.
         """
-        self.batch_bar = ctk.CTkFrame(self.list_frame, fg_color="transparent")
-        self.batch_bar.grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.batch_bar = ctk.CTkFrame(self.list_tools, fg_color="transparent")
+        self.batch_bar.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 6))
         self.batch_bar.columnconfigure(0, weight=1)
 
         marcar = ctk.CTkFrame(self.batch_bar, fg_color="transparent")
@@ -1146,8 +1217,8 @@ class TranslationEditor:
         o titulo e a aplicacao das regras automaticas sao todos por idioma de
         destino.
         """
-        self.language_bar = ctk.CTkFrame(self.list_frame, fg_color="transparent")
-        self.language_bar.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 6))
+        self.language_bar = ctk.CTkFrame(self.list_tools, fg_color="transparent")
+        self.language_bar.grid(row=0, column=0, sticky="ew", padx=10, pady=(0, 6))
         self.language_bar.columnconfigure(1, weight=1)
         self.language_bar.columnconfigure(3, weight=1)
 
@@ -2247,6 +2318,7 @@ class TranslationEditor:
                 "board_collapsed": self.board_collapsed,
                 "similar_collapsed": self.similar_collapsed,
                 "suggestions_collapsed": self.suggestions_collapsed,
+                "list_tools_collapsed": self.list_tools_collapsed,
                 "save_and_advance": bool(self.save_and_advance_var.get()),
             },
             window=self.win,
@@ -4494,6 +4566,9 @@ class TranslationEditor:
         self.btn_batch_verify.configure(state=estado)
         self.btn_batch_export.configure(state=estado)
         self.btn_batch_clear.configure(state=estado)
+        # A contagem tambem vai para o botao do quadro: com ele fechado, e o
+        # unico lugar da tela que diz que ha linhas marcadas.
+        self.update_list_tools()
 
     def reload_rows(self):
         if self._writing_action_blocked():
@@ -4562,6 +4637,7 @@ class TranslationEditor:
         }
         self.render_rows()
         self.refresh_repeated_edits_button()
+        self.update_list_tools()
 
     def refresh_repeated_edits_button(self):
         """Os dois botoes "desta obra" so com um arquivo escolhido.
