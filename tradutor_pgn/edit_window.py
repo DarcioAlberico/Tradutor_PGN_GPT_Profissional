@@ -107,6 +107,7 @@ from .editor_common import (
     window_safe_geometry,
 )
 from .editor_widgets import (
+    SegmentedRows,
     attach_tooltip,
     flash_message,
     render_row_buttons,
@@ -1044,9 +1045,14 @@ class TranslationEditor:
         self.btn_go_id = ctk.CTkButton(self.jump_bar, text="Ir", width=46)
         self.btn_go_id.grid(row=0, column=5)
 
-        self.status_segment = ctk.CTkSegmentedButton(
+        # Duas fileiras de tres, e nao uma de seis: numa coluna de 300 px cada
+        # segmento ficava com ~50 px e todos os seis rotulos saiam cortados
+        # ("oda", "endente", "m dúvic"). Um menu caberia numa fileira, mas
+        # esconderia as opcoes e poria dois cliques em cada troca de filtro.
+        self.status_segment = SegmentedRows(
             self.list_frame,
             values=list(STATUS_FILTER_LABELS),
+            per_row=3,
         )
         saved_status = self.initial_status_filter or self.editor_settings.get(
             "status_filter", "Todas"
@@ -1155,36 +1161,40 @@ class TranslationEditor:
         )
         self.file_menu.set(FILE_FILTER_ALL)
         self.file_menu.grid(
-            row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0), pady=(6, 0)
+            row=1, column=1, columnspan=3, sticky="ew", padx=(6, 0), pady=(6, 0)
         )
-        # Ao lado do arquivo porque e DELE que a ferramenta fala: os pares que a
-        # revisao mais trocou nas linhas desta obra (garantia S21, ROADMAP 28.5).
-        # Desabilitado em "Todos os arquivos" — sem obra nao ha "nesta obra" —, e
-        # `refresh_repeated_edits_button` acompanha o filtro a cada recarga.
+        # As duas ferramentas DO ARQUIVO numa fileira propria, logo abaixo do
+        # menu dele. "Trocas repetidas" ficava ao lado do menu e, com o painel
+        # no minimo, o `grid` dividia a falta entre os dois: o botao saia com o
+        # rotulo cortado ("rocas repetida"). Aqui os dois pedem 120 + 170 px
+        # numa faixa de 300 e cabem inteiros.
+        self.file_tools = ctk.CTkFrame(self.language_bar, fg_color="transparent")
+        self.file_tools.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self.file_tools.columnconfigure((0, 1), weight=1)
+        # Os pares que a revisao mais trocou nas linhas desta obra (garantia
+        # S21, ROADMAP 28.5). Desabilitado em "Todos os arquivos" — sem obra nao
+        # ha "nesta obra" —, e `refresh_repeated_edits_button` acompanha o
+        # filtro a cada recarga.
         self.btn_repeated_edits = ctk.CTkButton(
-            self.language_bar,
+            self.file_tools,
             text="Trocas repetidas",
             width=120,
             state="disabled",
         )
-        self.btn_repeated_edits.grid(row=1, column=3, sticky="e", padx=(6, 0), pady=(6, 0))
-        # A rede de seguranca do ROADMAP 28.6 (garantia Z4), tambem sob o
-        # arquivo, porque tambem fala DELE: joga fora o que a maquina deixou
-        # neste livro e nenhum humano tocou. Em vermelho, como os "Zerar" da
-        # janela principal — a palavra digitada e a defesa, a cor e o aviso.
-        # Numa linha propria: ao lado de "Trocas repetidas" os dois esmagariam
-        # o menu na faixa de 320 px.
+        self.btn_repeated_edits.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        # A rede de seguranca do ROADMAP 28.6 (garantia Z4): joga fora o que a
+        # maquina deixou neste livro e nenhum humano tocou. Em vermelho, como os
+        # "Zerar" da janela principal — a palavra digitada e a defesa, a cor e o
+        # aviso.
         self.btn_discard_unreviewed = ctk.CTkButton(
-            self.language_bar,
+            self.file_tools,
             text="Descartar não revisadas",
             width=170,
             state="disabled",
             fg_color=DESTRUCTIVE_COLOR,
             hover_color=DESTRUCTIVE_HOVER_COLOR,
         )
-        self.btn_discard_unreviewed.grid(
-            row=2, column=1, columnspan=3, sticky="e", padx=(6, 0), pady=(6, 0)
-        )
+        self.btn_discard_unreviewed.grid(row=0, column=1, sticky="ew")
 
         ctk.CTkLabel(self.language_bar, text="Origem").grid(row=0, column=0, sticky="w")
         self.source_menu = ctk.CTkOptionMenu(
@@ -4355,6 +4365,14 @@ class TranslationEditor:
             font=self.row_font,
             command=lambda i=index: self.select_row_from_click(i),
         )
+        # O `anchor="w"` do CTkButton so posiciona o `Label` interno; o texto
+        # DENTRO dele continua centrado. Com o painel estreito o `Label` fica
+        # menor que o texto e o Tk corta dos DOIS lados — a linha mostrava
+        # "ites. Isto foi feito", sem o comeco. Ancorado a esquerda, o corte
+        # fica so no fim, que e onde quem le ainda nao chegou.
+        rotulo = getattr(botao, "_text_label", None)
+        if rotulo is not None:
+            rotulo.configure(anchor="w", justify="left")
         botao.grid(row=0, column=1, sticky="ew")
 
         self.row_buttons.append(botao)

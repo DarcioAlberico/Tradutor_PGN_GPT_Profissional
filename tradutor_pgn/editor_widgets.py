@@ -273,3 +273,69 @@ def render_row_buttons(frame, items, build, empty_text):
         botao.pack(fill=tk.X, padx=2, pady=2)
         botoes.append(botao)
     return botoes
+
+
+class SegmentedRows(ctk.CTkFrame):
+    """Um botao segmentado quebrado em fileiras, com UMA escolha so.
+
+    O `CTkSegmentedButton` nao quebra linha: com seis rotulos numa coluna de
+    300 px cada segmento ficava com ~50 px e o texto saia cortado dos dois
+    lados ("oda", "endente", "m dúvic"). Aqui cada fileira e um segmentado
+    proprio, as colunas das fileiras tem a mesma largura, e escolher numa
+    fileira apaga a escolha da outra — para quem clica, e um controle so.
+
+    Fala o mesmo protocolo dos outros seletores da janela (`get`, `set`,
+    `cget("values")`, `configure(command=...)`), porque o editor os percorre
+    juntos para restaurar a vista aplicada. Como no `CTkSegmentedButton`, o
+    `set` nao chama o `command`: so o clique chama.
+    """
+
+    def __init__(self, master, values, per_row, **kwargs):
+        kwargs.setdefault("fg_color", "transparent")
+        super().__init__(master, **kwargs)
+        self._values = list(values)
+        self._command = None
+        self._current = ""
+        self.columnconfigure(0, weight=1)
+        self.segments = []
+        for linha, inicio in enumerate(range(0, len(self._values), per_row)):
+            fatia = self._values[inicio:inicio + per_row]
+            segmento = ctk.CTkSegmentedButton(
+                self, values=fatia,
+                command=self._clicked,
+            )
+            # Mesma largura para toda coluna, em todas as fileiras: sem o
+            # `uniform` cada segmento cresce com o proprio texto e as divisorias
+            # das duas fileiras nao se alinham.
+            for coluna in range(per_row):
+                segmento.grid_columnconfigure(coluna, weight=1, uniform="segmento")
+            segmento.grid(row=linha, column=0, sticky="ew", pady=(0 if linha == 0 else 4, 0))
+            self.segments.append(segmento)
+
+    def _clicked(self, valor):
+        self._select(valor)
+        if self._command is not None:
+            self._command(valor)
+
+    def _select(self, valor):
+        self._current = valor
+        for segmento in self.segments:
+            # Valor fora da fileira desmarca o que ela tinha (`set` do CTk).
+            segmento.set(valor if valor in segmento.cget("values") else "")
+
+    def get(self):
+        return self._current
+
+    def set(self, valor):
+        self._select(valor)
+
+    def cget(self, attribute_name):
+        if attribute_name == "values":
+            return list(self._values)
+        return super().cget(attribute_name)
+
+    def configure(self, require_redraw=False, **kwargs):
+        if "command" in kwargs:
+            self._command = kwargs.pop("command")
+        if kwargs or require_redraw:
+            super().configure(require_redraw=require_redraw, **kwargs)

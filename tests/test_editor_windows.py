@@ -3574,6 +3574,36 @@ class ReviewStatusEditorTests(EditorWindowTestCase):
             self.editor.status_segment.set(rotulo)
             self.assertEqual(self.editor.selected_status_filter(), codigo, rotulo)
 
+    def test_the_two_status_rows_are_one_choice(self):
+        """O filtro sao duas fileiras, mas uma escolha so: clicar numa fileira
+        apaga a marca da outra, e o clique — so ele — refaz a lista.
+
+        Parte de uma escolha na PRIMEIRA fileira e clica na segunda, que e o
+        caso em que duas marcas ficariam acesas se as fileiras nao se falassem.
+        """
+        filtro = self.editor.status_segment
+        primeira, segunda = filtro.segments
+        recargas = []
+        original = self.editor.toggle_filter
+        self.editor.toggle_filter = lambda: recargas.append(filtro.get()) or original()
+        self.addCleanup(setattr, self.editor, "toggle_filter", original)
+
+        filtro.set("Pendentes")
+        self.assertEqual(recargas, [], "set nao e clique")
+        self.assertEqual((primeira.get(), segunda.get()), ("Pendentes", ""))
+
+        segunda._buttons_dict["Verificadas"].invoke()
+        self.pump()
+        self.assertEqual(recargas, ["Verificadas"])
+        self.assertEqual(filtro.get(), "Verificadas")
+        self.assertEqual((primeira.get(), segunda.get()), ("", "Verificadas"))
+        self.assertEqual(self.editor.selected_status_filter(), "verified")
+
+        primeira._buttons_dict["Todas"].invoke()
+        self.pump()
+        self.assertEqual(recargas, ["Verificadas", "Todas"])
+        self.assertEqual((primeira.get(), segunda.get()), ("Todas", ""))
+
 
 class DraftOffThreadTests(EditorWindowTestCase):
     """O rascunho grava fora da thread da interface (ROADMAP 19, item 10)."""
@@ -5332,6 +5362,59 @@ class LabelsAndWidthsFitTests(EditorWindowTestCase):
                 f"{nome} ({botao.cget('text')!r}) ficou com "
                 f"{botao.winfo_width()} de {botao.winfo_reqwidth()}",
             )
+
+    def assert_text_whole(self, botao, nome):
+        """O rotulo INTERNO do botao tem a largura que o texto pede.
+
+        A largura do `CTkButton` nao basta: espremido, ele encolhe junto com o
+        rotulo de dentro, e o Tk corta o texto dos dois lados — "oda" no lugar
+        de "Todas". O que denuncia o corte e o `Label` interno com menos do que
+        pediu.
+        """
+        rotulo = botao._text_label
+        self.assertGreaterEqual(
+            rotulo.winfo_width(), rotulo.winfo_reqwidth(),
+            f"{nome} ({botao.cget('text')!r}): texto com {rotulo.winfo_width()} "
+            f"de {rotulo.winfo_reqwidth()} px",
+        )
+
+    def test_the_six_status_filters_are_whole_at_the_minimum_width(self):
+        """Numa fileira so, os seis saiam cortados: "oda", "endente", "m dúvic"."""
+        self.moldar(sash=edit_window.LIST_PANE_MIN)
+        filtro = self.editor.status_segment
+        for segmento in filtro.segments:
+            for valor, botao in segmento._buttons_dict.items():
+                self.assert_text_whole(botao, valor)
+        self.assertEqual(len(filtro.segments), 2)
+
+    def test_the_file_tools_are_whole_at_the_minimum_width(self):
+        """"Trocas repetidas" saia como "rocas repetida" ao lado do menu."""
+        self.moldar(sash=edit_window.LIST_PANE_MIN)
+        for nome in ("btn_repeated_edits", "btn_discard_unreviewed"):
+            self.assert_text_whole(getattr(self.editor, nome), nome)
+
+    def test_a_squeezed_list_row_keeps_the_start_of_its_text(self):
+        """No painel minimo o texto da linha nao cabe, e o Tk corta conforme a
+        ancora do `Label` interno: centrado, sumia o COMECO ("ites. Isto foi").
+        O corte tem de ficar so no fim."""
+        self.moldar(sash=edit_window.LIST_PANE_MIN)
+        self.assertTrue(self.editor.row_buttons, "a lista precisa de uma linha")
+        botao = self.editor.row_buttons[0]
+        # O texto curto da amostra cabe; o de um livro de verdade, nao. Trocar
+        # pelo `configure` e tambem o caminho de quem atualiza a linha depois
+        # de gravar, entao a ancora precisa sobreviver a ele.
+        botao.configure(text=edit_window.row_label(
+            (1, "and mates. This was done in a training session where the other",
+             "e mates. Isto foi feito em uma sessão de treinamento onde os outros", 0)
+        ))
+        self.assentar()
+        rotulo = botao._text_label
+        self.assertLess(
+            rotulo.winfo_width(), rotulo.winfo_reqwidth(),
+            "o caso so existe com o texto maior que a linha",
+        )
+        self.assertEqual(str(rotulo.cget("anchor")), "w")
+        self.assertEqual(str(rotulo.cget("justify")), "left")
 
     def test_no_batch_button_lands_outside_the_bar(self):
         """Com o divisor no minimo, que e onde `pack` jogava dois deles fora.
