@@ -18,6 +18,7 @@ deixava de reproduzir a corrida.
 
 
 import sys
+import time
 import unittest
 
 import customtkinter as ctk
@@ -46,6 +47,35 @@ class CtkToplevelGuardTests(GuiTestCase):
             lambda tipo, valor, _tb: self.erros.append(f"{tipo.__name__}: {valor}")
         )
 
+    def _pump_until(self, condicao, timeout=10.0):
+        """Roda o `mainloop()` de verdade ate a condicao valer (ou o prazo).
+
+        Prazo, e nao um tempo fixo: numa area de trabalho oculta
+        (`ferramentas/rodar_oculto.py`) cada esconder/mostrar de janela leva ~2 s,
+        e um `after(300, quit)` encerrava o laco antes de o CTk sequer agendar o
+        `deiconify` — o controle "nao reproduzia" e a janela viva ficava
+        `withdrawn`. Na tela visivel tudo acaba em poucos milissegundos.
+        """
+        limite = time.monotonic() + timeout
+        alcancada = {"ok": False}
+
+        def checar():
+            if condicao():
+                alcancada["ok"] = True
+                self.root.quit()
+            elif time.monotonic() > limite:
+                self.root.quit()
+            else:
+                self.root.after(10, checar)
+
+        self.root.after(0, checar)
+        self.root.mainloop()
+        return alcancada["ok"]
+
+    def _pump_for(self, segundos):
+        fim = time.monotonic() + segundos
+        self._pump_until(lambda: time.monotonic() >= fim, timeout=segundos + 1)
+
     def _fechar_durante_o_recolor(self, classe):
         """Abre a janela e a fecha no mesmo tique do recolor agendado.
 
@@ -56,9 +86,6 @@ class CtkToplevelGuardTests(GuiTestCase):
         janela = classe(self.root)
         janela.resizable(False, False)
         janela.after(10, janela.destroy)
-
-        self.root.after(300, self.root.quit)
-        self.root.mainloop()
         return janela
 
     def test_without_the_guard_the_race_is_real(self):
@@ -67,6 +94,7 @@ class CtkToplevelGuardTests(GuiTestCase):
         SemGuarda = _toplevel_sem_guarda()
 
         self._fechar_durante_o_recolor(SemGuarda)
+        self._pump_until(lambda: self.erros)
 
         self.assertTrue(
             any("bad window path name" in erro for erro in self.erros),
@@ -78,6 +106,10 @@ class CtkToplevelGuardTests(GuiTestCase):
 
         self.assertTrue(guard_ctk_toplevel_titlebar(ComGuarda))
         janela = self._fechar_durante_o_recolor(ComGuarda)
+        self.assertTrue(self._pump_until(lambda: not janela.winfo_exists()))
+        # O `update()` do recolor ja voltou; os `after` de +5/+10 ms que ele
+        # agendou precisam de tempo para disparar (e, com a guarda, nao fazer nada).
+        self._pump_for(1.0)
 
         self.assertFalse(janela.winfo_exists())
         self.assertEqual(self.erros, [])
@@ -88,11 +120,24 @@ class CtkToplevelGuardTests(GuiTestCase):
         ComGuarda = _toplevel_sem_guarda()
 
         guard_ctk_toplevel_titlebar(ComGuarda)
+        # Conta os "mostrar de volta": um do recolor do construtor, outro do
+        # recolor que o `resizable` agenda — e e esse segundo que interessa.
+        voltas = []
+        revert_original = ComGuarda._revert_withdraw_after_windows_set_titlebar_color
+
+        def contar(janela_):
+            revert_original(janela_)
+            voltas.append(janela_.state())
+
+        ComGuarda._revert_withdraw_after_windows_set_titlebar_color = contar
         janela = ComGuarda(self.root)
         janela.resizable(False, False)
 
-        self.root.after(300, self.root.quit)
-        self.root.mainloop()
+        self.assertTrue(
+            self._pump_until(lambda: len(voltas) >= 2),
+            f"o CTk nao mostrou a janela de volta depois do recolor: {voltas}",
+        )
+        self.assertEqual(voltas[-1], "normal")
 
         self.assertEqual(self.erros, [])
         self.assertEqual(janela.state(), "normal")
