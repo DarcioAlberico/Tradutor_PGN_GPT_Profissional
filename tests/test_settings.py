@@ -932,6 +932,7 @@ class DataDirRuleTests(unittest.TestCase):
         self.assertEqual(app_paths.data_dir(), app_paths.program_dir())
         self.assertFalse(app_paths.running_frozen())
 
+    @unittest.skipUnless(sys.platform == "win32", "%APPDATA% so existe no Windows; Mac e Linux no teste seguinte")
     def test_frozen_puts_the_data_in_appdata_and_not_beside_the_exe(self):
         os.environ.pop(app_paths.DATA_DIR_ENV, None)
         sys.frozen = True

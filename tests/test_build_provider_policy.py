@@ -135,7 +135,9 @@ def test_spec_embeds_selected_policy_in_package(tmp_path, monkeypatch, flag, ena
         return SimpleNamespace(pure=[], scripts=[], binaries=[], datas=[])
     runpy.run_path(str(spec_path), init_globals={"Analysis": analysis, "PYZ": lambda *_a: None,
                                                 "EXE": lambda *_a, **_k: None,
-                                                "COLLECT": lambda *_a, **_k: None})
+                                                "COLLECT": lambda *_a, **_k: None,
+                                                # O `.app` do macOS; nos outros sistemas o spec nem o usa.
+                                                "BUNDLE": lambda *_a, **_k: None})
     policy_file = tmp_path / "build" / "_build_policy.json"
     assert json.loads(policy_file.read_text(encoding="utf-8")) == {"version": 1, "experimental_google": enabled}
     assert (str(Path("build") / "_build_policy.json"), "tradutor_pgn") in captured
