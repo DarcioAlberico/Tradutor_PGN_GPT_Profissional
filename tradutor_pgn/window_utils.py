@@ -1,3 +1,4 @@
+import functools
 import os
 import sqlite3
 import time
@@ -115,6 +116,87 @@ def install_callback_error_reporter(
 
     alvo.report_callback_exception = handler
     return handler
+
+
+def _widget_alive(widget):
+    """`False` so para um widget do Tk que ja foi destruido.
+
+    Qualquer outra coisa (`None`, um objeto que nao e widget) conta como viva:
+    a guarda abaixo so pode SUPRIMIR chamadas contra janela morta, nunca
+    engolir uma chamada legitima por nao saber classifica-la.
+    """
+    exists = getattr(widget, "winfo_exists", None)
+    if exists is None:
+        return True
+    try:
+        return bool(exists())
+    except Exception:
+        return False
+
+
+def guard_ctk_toplevel_titlebar(toplevel_class=None):
+    """Impede o CustomTkinter de mexer numa `CTkToplevel` que ja foi fechada.
+
+    O defeito e do CustomTkinter 5.2 no Windows. `CTkToplevel.resizable` agenda
+    `_windows_set_titlebar_color` para +10 ms; ele esconde a janela, chama
+    `update()` e, DEPOIS, agenda `deiconify` (+5 ms) e `focus` (+10 ms). Se o
+    fechamento da janela ja estiver na fila, e o proprio `update()` que o
+    processa — e os dois agendamentos seguintes nascem apontando para uma janela
+    morta. Disparam `TclError: bad window path name ".!ctktoplevel"`, que o
+    relator de erros transforma no dialogo "Erro inesperado".
+
+    Na pratica isso acontecia na PRIMEIRA abertura depois de instalar: a
+    reavaliacao de qualidade da abertura abre a janela de progresso, o banco
+    novo esta vazio, a tarefa acaba em milissegundos e a janela fecha bem no
+    meio desse `update()`. Fechar antes ou depois dele nao da erro — o Tk apaga
+    os callbacks registrados no widget ao destrui-lo —, por isso a corrida
+    escapou dos testes (ver ROADMAP 5.2, "uma suspeita que a medicao derrubou").
+
+    A correcao envolve o metodo: durante a chamada, todo `after` que ele agenda
+    passa a conferir, na hora de rodar, se a janela (e o widget cujo metodo sera
+    chamado) ainda existe. Com a janela viva, o comportamento e identico.
+
+    Idempotente. Devolve `True` quando a guarda esta instalada e `False` quando
+    a versao do CustomTkinter nao tem o metodo — e ai nao ha o que proteger.
+    """
+    if toplevel_class is None:
+        import customtkinter
+
+        toplevel_class = customtkinter.CTkToplevel
+
+    original = getattr(toplevel_class, "_windows_set_titlebar_color", None)
+    if original is None:
+        return False
+    if getattr(original, "_tradutor_pgn_guard", False):
+        return True
+
+    @functools.wraps(original)
+    def guarded(self, *args, **kwargs):
+        if not _widget_alive(self):
+            return None
+
+        agendar = self.after
+
+        def after_if_alive(ms, func=None, *func_args):
+            if func is None:
+                return agendar(ms)
+
+            def run():
+                if _widget_alive(self) and _widget_alive(getattr(func, "__self__", None)):
+                    func(*func_args)
+
+            return agendar(ms, run)
+
+        # Atributo de INSTANCIA, sombreando o metodo so durante esta chamada.
+        self.after = after_if_alive
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            self.__dict__.pop("after", None)
+
+    guarded._tradutor_pgn_guard = True
+    toplevel_class._windows_set_titlebar_color = guarded
+    return True
 
 
 # O icone do programa, ao lado do MODULO — dado de programa, como o

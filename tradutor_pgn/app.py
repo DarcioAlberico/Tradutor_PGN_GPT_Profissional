@@ -22,6 +22,7 @@ from .settings import (
 )
 from .window_utils import (
     apply_window_icon,
+    guard_ctk_toplevel_titlebar,
     install_callback_error_reporter,
     restore_or_maximize,
 )
@@ -98,6 +99,11 @@ class PGNTranslatorApp:
         # a operacao apenas nao acontece (ROADMAP 6.2). Instalado na raiz, vale
         # tambem para as janelas de edicao, que sao `Toplevel` dela.
         install_callback_error_reporter(self.root, log_message=self.log_message)
+        # Antes da primeira `CTkToplevel` (a janela de progresso da reavaliacao
+        # de qualidade, logo abaixo): sem isto, uma janela que fecha em poucos
+        # milissegundos vira o dialogo "Erro inesperado" com `bad window path
+        # name ".!ctktoplevel"` — o que toda instalacao nova via ao abrir.
+        guard_ctk_toplevel_titlebar()
 
         # Registrado ANTES da primeira carga: e justamente essa que pode falhar
         # (garantia S5). Sem o handler, o erro so existiria como print, que num
