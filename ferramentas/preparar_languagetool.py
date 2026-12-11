@@ -685,7 +685,8 @@ def _resolve_by_review(vendor: Path, audit: dict[str, Any]) -> None:
     approved = {item.get("id") for item in approval.get("components", []) if isinstance(item, dict)
                 and item.get("decision") == "approved"}
     stamp = {"reviewed_by": approval["reviewed_by"], "reviewed_on": approval["reviewed_on"]}
-    resolved, remaining = [], []
+    resolved: list[Any] = []
+    remaining: list[Any] = []
     for item in audit["unresolved"]:
         if item == GENERAL_REVIEW_ITEM:
             covered = set(approval_components(vendor)) <= approved
