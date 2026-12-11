@@ -23,6 +23,7 @@ So existe no Windows. Em outro sistema, o equivalente e um servidor X virtual
 import argparse
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,11 @@ def rodar_oculto(comando, area=AREA_PADRAO, saida=sys.stdout):
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         bloco = "".join(f"{k}={v}\0" for k, v in env.items()) + "\0"
         env_buffer = ctypes.create_unicode_buffer(bloco, len(bloco))
+        # O CreateProcessW nao acha `.venv/Scripts/python.exe` (relativo, com
+        # barras normais, como o Git Bash escreve): resolve antes, como o
+        # `subprocess` faria pelo PATH.
+        programa = shutil.which(comando[0]) or comando[0]
+        comando = [os.path.abspath(programa) if os.path.exists(programa) else programa, *comando[1:]]
         linha = ctypes.create_unicode_buffer(subprocess.list2cmdline(comando))
 
         ok = kernel32.CreateProcessW(
