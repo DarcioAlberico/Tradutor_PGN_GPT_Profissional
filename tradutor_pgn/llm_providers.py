@@ -37,6 +37,7 @@ from typing import Any, Protocol
 
 import requests
 
+from . import local_cli
 from .api_keys import load_api_key, mask_api_key
 from .llm_prompt import (
     ESQUEMA_DO_LOTE,
@@ -48,7 +49,8 @@ from .llm_prompt import (
 )
 from .provider_privacy import PROVIDER_ENDPOINTS
 from .settings import (LLM_DEFAULTS, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
-                       TRANSLATION_PROVIDER_IDS, TRANSLATION_PROVIDER_LIBRE)
+                       TRANSLATION_PROVIDER_IDS, TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_LOCAL_CLI,
+                       load_settings, read_llm_settings)
 from .translation_api import RETRYABLE_STATUS, CancelFlag, LogMessage, retry_delay_seconds
 
 GOOGLE_PROVIDER = TRANSLATION_PROVIDER_GOOGLE
@@ -80,7 +82,7 @@ class ProviderSpec:
     label: str
     env_var: str
     default_model: str
-    kind: str  # "anthropic" | "openai"
+    kind: str  # "anthropic" | "openai" | "cli"
     base_url: str = ""
     # O nome do campo de limite de saida no `chat/completions`: a OpenAI
     # aposentou `max_tokens` nos modelos novos; a DeepSeek ainda o usa.
@@ -117,8 +119,23 @@ PROVIDERS: dict[str, ProviderSpec] = {
         base_url=PROVIDER_ENDPOINTS["deepseek"],
         console_url="https://platform.deepseek.com/",
     ),
+    # Sem chave e sem rede: um programa instalado (LM Studio, Ollama...) recebe
+    # o prompt na entrada padrao e responde na saida (ver `local_cli`).
+    TRANSLATION_PROVIDER_LOCAL_CLI: ProviderSpec(
+        id=TRANSLATION_PROVIDER_LOCAL_CLI,
+        label="IA local (linha de comando)",
+        env_var="",
+        default_model=LLM_DEFAULTS["local_cli_model"],
+        kind="cli",
+    ),
 }
 PROVIDER_ORDER = tuple(PROVIDERS)
+# Os que se usam com chave de API — a secao "Modelos de linguagem" da tela de
+# Configuracoes e o "Testar chaves" so tratam destes.
+API_PROVIDERS: dict[str, ProviderSpec] = {
+    pid: spec for pid, spec in PROVIDERS.items() if spec.kind != "cli"
+}
+COMMAND_SETTING_KEY = "local_cli_command"
 # O arquivo de configuracoes valida o motor gravado sem importar este modulo;
 # as duas listas tem de dizer o mesmo.
 assert (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
@@ -148,11 +165,17 @@ def configured_providers() -> list[str]:
 
     google_cloud = [TRANSLATION_PROVIDER_GOOGLE_CLOUD] if load_api_key(
         TRANSLATION_PROVIDER_GOOGLE_CLOUD, GOOGLE_CLOUD_ENV) else []
-    return google_cloud + [
+    configurados = google_cloud + [
         spec.id
-        for spec in PROVIDERS.values()
+        for spec in API_PROVIDERS.values()
         if load_api_key(spec.id, spec.env_var)
     ]
+    # A IA local nao tem chave: esta "configurada" quando o comando esta
+    # gravado e o programa existe nesta maquina.
+    llm = read_llm_settings(load_settings())
+    if local_cli.command_available(llm[COMMAND_SETTING_KEY], llm[model_setting_key(TRANSLATION_PROVIDER_LOCAL_CLI)]):
+        configurados.append(TRANSLATION_PROVIDER_LOCAL_CLI)
+    return configurados
 
 
 def anthropic_sdk_available() -> bool:
@@ -218,10 +241,13 @@ class LLMTranslator:
         target_language: str,
         automatic_rules: list[Any] | None = None,
         suggestion_rules: list[Any] | None = None,
+        command: str = "",
     ) -> None:
         self.spec = spec
         self.model = model or spec.default_model
         self.api_key = api_key
+        # So a IA local usa: o modelo de comando, com `{modelo}` (ver `local_cli`).
+        self.command = command
         self.source_language = source_language
         self.target_language = target_language
         self.suggestion_rules = list(suggestion_rules or [])
@@ -247,6 +273,11 @@ class LLMTranslator:
 
     def describe(self) -> str:
         """A linha do log ao iniciar — com a chave mascarada (K1)."""
+        if self.spec.kind == "cli":
+            return (
+                f"Motor: {self.spec.label}, modelo {self.model or '(o do comando)'}, "
+                f"comando: {self.command}"
+            )
         return (
             f"Motor: {self.spec.label}, modelo {self.model}, "
             f"chave {mask_api_key(self.api_key)}."
@@ -369,7 +400,67 @@ class LLMTranslator:
         """`(texto, motivo)`: o texto da resposta e `REASON_OK`, ou `None` e por que."""
         if self.spec.kind == "anthropic":
             return self._call_anthropic(mensagem, log_message)
+        if self.spec.kind == "cli":
+            return self._call_cli(mensagem, log_message, cancel_flag)
         return self._call_chat_completions(mensagem, log_message, cancel_flag)
+
+    # ------------------------------------------------------------- IA local
+
+    def _call_cli(
+        self, mensagem: str, log_message: LogMessage | None, cancel_flag: CancelFlag | None
+    ) -> tuple[str | None, str]:
+        """O lote pela linha de comando: prompt na entrada, JSON na saida.
+
+        Uma resposta sem o JSON do lote e tratada como CORTADA: o lote e
+        dividido ao meio e tentado de novo (B1). E o que um modelo pequeno
+        precisa — ele se perde num lote de 30 itens e acerta um de 5.
+        """
+        try:
+            argv = local_cli.split_command(self.command, self.model)
+        except local_cli.CommandError as exc:
+            self._fatal(f"comando da IA local inválido: {exc}", log_message)
+            return None, REASON_ERROR
+        prompt = (
+            "\n\n".join(self.system_blocks)
+            + "\n\n"
+            + mensagem
+            + "\n\nResponda SOMENTE com o objeto JSON {\"itens\": [...]}, sem texto "
+            "antes ou depois e sem ```."
+        )
+        self.usage.requests += 1
+        try:
+            resultado = local_cli.run_cli(
+                argv, prompt,
+                should_cancel=(cancel_flag.is_set if cancel_flag is not None else None),
+            )
+        except FileNotFoundError:
+            self._fatal(f"programa '{argv[0]}' da IA local não encontrado", log_message)
+            return None, REASON_ERROR
+        except OSError as exc:
+            self._fatal(f"não foi possível iniciar a IA local ({exc})", log_message)
+            return None, REASON_ERROR
+        if resultado.canceled:
+            return None, REASON_ERROR
+        if resultado.timed_out:
+            self._failure(
+                f"a IA local não respondeu em {local_cli.CLI_TIMEOUT} s", log_message
+            )
+            return None, REASON_CUT
+        if resultado.returncode not in (0, None):
+            detalhe = local_cli.error_tail(resultado.stderr or resultado.stdout)
+            self._failure(
+                f"a IA local terminou com código {resultado.returncode}: {detalhe}", log_message
+            )
+            return None, REASON_ERROR
+        json_do_lote = local_cli.extract_batch_json(resultado.stdout)
+        if json_do_lote is None:
+            self._failure(
+                "a IA local não devolveu o JSON do lote: "
+                + (local_cli.error_tail(resultado.stdout) or "saída vazia"),
+                log_message,
+            )
+            return None, REASON_CUT
+        return json_do_lote, REASON_OK
 
     # ------------------------------------------------------------- anthropic
 
@@ -549,6 +640,7 @@ def check_credentials(
     api_key: str | None = None,
     session: ChatClient | None = None,
     client: Any = None,
+    command: str | None = None,
 ) -> tuple[bool, str]:
     """`(ok, texto)`: a chave e o nome do modelo, conferidos por uma requisicao
     GRATUITA — a API de modelos do provedor, que nao gera tokens.
@@ -565,6 +657,9 @@ def check_credentials(
     spec = PROVIDERS.get(provider_id)
     if spec is None:
         return False, f"provedor desconhecido: {provider_id!r}"
+    if spec.kind == "cli":
+        comando = command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
+        return local_cli.check_command(comando, model)
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         return False, "sem chave para testar"
@@ -642,15 +737,29 @@ def build_translator(
     automatic_rules: list[Any] | None = None,
     suggestion_rules: list[Any] | None = None,
     api_key: str | None = None,
+    command: str | None = None,
 ) -> LLMTranslator:
     """O provedor pronto, ou `ValueError`/`LookupError` dizendo o que falta.
 
-    `api_key` explicita e para os testes; sem ela, a chave vem do ambiente
-    ou do arquivo (`api_keys`).
+    `api_key` e `command` explicitos sao para os testes; sem eles, a chave vem
+    do ambiente ou do arquivo (`api_keys`) e o comando da IA local, das
+    configuracoes.
     """
     spec = PROVIDERS.get(provider_id)
     if spec is None:
         raise ValueError(f"provedor desconhecido: {provider_id!r}")
+    if spec.kind == "cli":
+        comando = command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
+        try:
+            argv = local_cli.split_command(comando, model)
+        except local_cli.CommandError as exc:
+            raise LookupError(f"IA local: {exc}") from exc
+        if local_cli.resolve_executable(argv) is None:
+            raise LookupError(f"IA local: programa '{argv[0]}' não encontrado no PATH")
+        return LLMTranslator(
+            spec, model, "", source_language, target_language,
+            automatic_rules, suggestion_rules, command=comando,
+        )
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         raise LookupError(f"sem chave de API para {spec.label}")

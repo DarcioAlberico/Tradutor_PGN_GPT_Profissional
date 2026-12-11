@@ -17,7 +17,8 @@ import customtkinter as ctk
 
 from .editor_common import MUTED_TEXT_COLOR
 from .build_provider_policy import provider_enabled
-from .llm_providers import GOOGLE_PROVIDER, PROVIDERS, model_setting_key
+from .llm_providers import COMMAND_SETTING_KEY, GOOGLE_PROVIDER, PROVIDERS, model_setting_key
+from .local_cli import CommandError, executable_name, split_command
 from .settings import TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE_CLOUD, TRANSLATION_PROVIDER_LIBRE
 from .window_utils import bring_window_to_front
 
@@ -99,9 +100,21 @@ class ProviderChoiceDialog:
         for spec in PROVIDERS.values():
             linha += 1
             modelo = self.models.get(model_setting_key(spec.id), spec.default_model)
+            if spec.kind == "cli":
+                try:
+                    programa = executable_name(split_command(self.models.get(COMMAND_SETTING_KEY, ""), "modelo"))
+                except CommandError:
+                    programa = ""
+                detalhe = f" — {programa}, modelo {modelo}" if programa and modelo else (
+                    f" — {programa}" if programa else "")
+                texto = f"{spec.label}{detalhe}"
+                falta = "sem comando — Configurações" if not programa else "programa não encontrado"
+            else:
+                texto = f"{spec.label} — modelo {modelo}"
+                falta = "sem chave — Configurações"
             radio = ctk.CTkRadioButton(
                 opcoes,
-                text=f"{spec.label} — modelo {modelo}",
+                text=texto,
                 variable=self.choice_var,
                 value=spec.id,
             )
@@ -111,16 +124,17 @@ class ProviderChoiceDialog:
                 radio.configure(state="disabled")
                 ctk.CTkLabel(
                     opcoes,
-                    text="sem chave — Configurações",
+                    text=falta,
                     text_color=MUTED_TEXT_COLOR,
                 ).grid(row=linha, column=1, sticky="w", padx=(10, 0))
 
         ctk.CTkLabel(
             self.win,
             text=(
-                "Um modelo de linguagem custa dinheiro por livro (centavos por "
-                "centena de comentários) e a execução fica registrada para "
-                "\"Reverter execução\" desfazer o que ele gravou."
+                "Um modelo de linguagem na nuvem custa dinheiro por livro (centavos "
+                "por centena de comentários); a IA local roda no seu computador, "
+                "sem custo por token. A execução fica registrada para "
+                "\"Reverter execução\" desfazer o que o modelo gravou."
             ),
             anchor="w",
             justify=tk.LEFT,

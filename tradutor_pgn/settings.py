@@ -455,8 +455,13 @@ TRANSLATION_PROVIDER_DEEP = "deep-translator"
 TRANSLATION_PROVIDER_LIBRE = "libretranslate"
 # A API oficial e cobrada do Google Cloud (RG-001), com a chave do usuario.
 TRANSLATION_PROVIDER_GOOGLE_CLOUD = "google-cloud"
+# Um modelo que roda no computador do usuario, chamado por linha de comando
+# (`local_cli`): LM Studio, Ollama ou qualquer programa que leia o prompt na
+# entrada padrao.
+TRANSLATION_PROVIDER_LOCAL_CLI = "local_cli"
 TRANSLATION_PROVIDER_IDS = (TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE,
-                            TRANSLATION_PROVIDER_GOOGLE_CLOUD, "anthropic", "openai", "deepseek")
+                            TRANSLATION_PROVIDER_GOOGLE_CLOUD, "anthropic", "openai", "deepseek",
+                            TRANSLATION_PROVIDER_LOCAL_CLI)
 
 MAIN_WINDOW_DEFAULTS = {
     "source_language": "",
@@ -738,7 +743,17 @@ LLM_DEFAULTS = {
     "anthropic_model": "claude-opus-5",
     "openai_model": "gpt-5",
     "deepseek_model": "deepseek-flash",
+    # A IA local (`local_cli`) nasce SEM comando e sem modelo: o programa e o
+    # modelo sao os que o usuario instalou, e um padrao inventado apontaria
+    # para algo que a maquina dele nao tem. Vazio = "nao configurado"; a tela
+    # de Configuracoes oferece os comandos prontos (`local_cli.PRESETS`).
+    "local_cli_model": "",
+    "local_cli_command": "",
 }
+
+# As chaves de `LLM_DEFAULTS` que sao NOME DE MODELO de um servico pago — as
+# que a tabela de precos (`llm_costs`) precisa conhecer.
+PRICED_MODEL_KEYS = ("anthropic_model", "openai_model", "deepseek_model")
 
 
 def read_llm_settings(settings):

@@ -42,7 +42,7 @@ from tradutor_pgn.database import (
 )
 from tradutor_pgn.review_quality import QUALITY_HEURISTICS_VERSION
 from tradutor_pgn import api_keys, app_actions, app_config, app_paths, confirm_dialog, settings
-from tradutor_pgn import llm_providers, provider_dialog
+from tradutor_pgn import llm_providers, local_cli, provider_dialog
 from tradutor_pgn import glossary_editor, settings_window
 from tradutor_pgn.editor_common import DESTRUCTIVE_COLOR
 from tradutor_pgn import main_window
@@ -3058,6 +3058,70 @@ class HarnessGateTests(unittest.TestCase):
                     gui_harness.criar_root()
 
 
+class SettingsKeyAndLocalCliTests(MainWindowTestCase):
+    """Chaves fora de `PROVIDERS` e a secao "IA local (linha de comando)"."""
+
+    def abre(self):
+        janela = self.app.open_settings_window()
+        self.pump()
+        self.addCleanup(lambda: janela.win.destroy() if janela.win.winfo_exists() else None)
+        return janela
+
+    def test_saving_a_libretranslate_or_google_cloud_key_does_not_raise(self):
+        """O `save` fazia `PROVIDERS[pid]` para toda chave gravada, e essas duas
+        nao estao la: a chave ia para o disco e o `save` morria num KeyError."""
+        for pid, esperado in (("libretranslate", "Deixe vazio para manter"),
+                              ("google-cloud", "gravada")):
+            with self.subTest(pid=pid):
+                janela = self.abre()
+                janela.key_entries[pid].insert(0, "chave-de-teste-1234")
+                self.assertTrue(janela.save())
+                self.assertEqual(janela.key_entries[pid].get(), "")
+                self.assertIn(esperado, janela.key_entries[pid].cget("placeholder_text"))
+                self.assertEqual(api_keys.load_api_key(pid), "chave-de-teste-1234")
+
+    def test_the_preset_fills_the_command_and_save_writes_command_and_model(self):
+        janela = self.abre()
+        self.assertEqual(janela.local_cli_preset_var.get(), local_cli.CUSTOM_PRESET_LABEL)
+        lms = local_cli.PRESETS[0]
+        janela.local_cli_preset_menu.set(lms.label)
+        janela.apply_local_cli_preset(lms.label)
+        self.assertEqual(janela.local_cli_command_var.get(), lms.command)
+        self.assertIn(lms.model_example, janela.local_cli_note_label.cget("text"))
+        janela.model_vars["local_cli"].set("  google/gemma-3-4b ")
+        self.assertTrue(janela.save())
+
+        gravadas = settings.read_llm_settings(settings.load_settings(settings.default_settings_path()))
+        self.assertEqual(gravadas["local_cli_command"], lms.command)
+        self.assertEqual(gravadas["local_cli_model"], "google/gemma-3-4b")
+        # Reaberta, a tela reconhece o preset pelo comando gravado.
+        self.assertEqual(self.abre().local_cli_preset_var.get(), lms.label)
+
+    def test_the_test_button_checks_what_is_typed_without_saving(self):
+        pedidos = []
+
+        def falso(provider_id, model, api_key=None, command=None, **_k):
+            pedidos.append((provider_id, model, command))
+            return False, "programa 'lms' não encontrado no PATH"
+
+        self.patch(settings_window, "check_credentials", falso)
+        janela = self.abre()
+        janela.local_cli_command_var.set("lms chat {modelo}")
+        janela.model_vars["local_cli"].set("hy-mt2-7b")
+        janela.local_cli_test_button.invoke()
+        for _ in range(50):
+            self.pump()
+            if janela.local_cli_test_button.cget("state") == "normal":
+                break
+            time.sleep(0.05)
+        self.assertEqual(pedidos, [("local_cli", "hy-mt2-7b", "lms chat {modelo}")])
+        self.assertIn("não encontrado", janela.local_cli_test_label.cget("text"))
+        self.assertEqual(
+            settings.read_llm_settings(settings.load_settings(settings.default_settings_path()))["local_cli_command"],
+            "", "testar nao grava",
+        )
+
+
 class ProviderDialogTests(MainWindowTestCase):
     """O dialogo do "Iniciar tradução" (ROADMAP 28.7): so com chave, sempre
     com chave, e a escolha nunca e um motor sem chave."""
@@ -3081,6 +3145,23 @@ class ProviderDialogTests(MainWindowTestCase):
         self.assertEqual(d.radios["google"].cget("state"), "normal")
         self.assertIn(settings.LLM_DEFAULTS["deepseek_model"], d.radios["deepseek"].cget("text"))
         self.assertEqual(d.choice_var.get(), "google")
+
+    def test_the_local_ai_radio_names_the_program_and_what_is_missing(self):
+        def textos(dialogo):
+            return [w.cget("text") for w in dialogo.radios["local_cli"].master.winfo_children()
+                    if isinstance(w, provider_dialog.ctk.CTkLabel)]
+
+        sem_comando = self.dialogo([])
+        self.assertEqual(sem_comando.radios["local_cli"].cget("state"), "disabled")
+        self.assertIn("sem comando — Configurações", textos(sem_comando))
+
+        modelos = dict(settings.LLM_DEFAULTS, local_cli_command="lms chat {modelo} -y", local_cli_model="hy-mt2-7b")
+        d = provider_dialog.ProviderChoiceDialog(self.app, ["local_cli"], modelos, "local_cli")
+        self.pump()
+        self.addCleanup(d.close)
+        self.assertEqual(d.radios["local_cli"].cget("state"), "normal")
+        self.assertIn("lms, modelo hy-mt2-7b", d.radios["local_cli"].cget("text"))
+        self.assertEqual(d.choice_var.get(), "local_cli")
 
     def test_the_remembered_provider_is_preselected_only_with_a_key(self):
         self.assertEqual(self.dialogo(["openai"], "openai").choice_var.get(), "openai")

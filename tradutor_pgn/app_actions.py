@@ -50,6 +50,7 @@ from .libre_translation import DEFAULT_URL
 from .settings import (
     TRANSLATION_PROVIDER_DEEP,
     TRANSLATION_PROVIDER_LIBRE,
+    TRANSLATION_PROVIDER_LOCAL_CLI,
     load_settings,
     read_llm_settings,
     write_main_window_settings,
@@ -488,8 +489,13 @@ def choose_translation_provider(app):
         config = settings.get("libretranslate", {})
         if not isinstance(config, dict):
             config = {}
+        if escolhido == TRANSLATION_PROVIDER_LOCAL_CLI:
+            # O aviso da IA local nomeia o PROGRAMA que vai receber o texto.
+            endereco = read_llm_settings(settings)["local_cli_command"]
+        else:
+            endereco = config.get("url", DEFAULT_URL)
         try:
-            notice = notice_for(escolhido, config.get("url", DEFAULT_URL))
+            notice = notice_for(escolhido, endereco)
         except (ValueError, TypeError):
             messagebox.showerror("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")
             return None

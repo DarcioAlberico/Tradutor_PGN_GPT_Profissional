@@ -48,6 +48,24 @@ def notice_for(provider, endpoint=None):
             + (" Este endereço usa HTTP: comentários e chave trafegam sem criptografia."
                if endpoint.lower().startswith("http://") else ""),
         )
+    if provider == "local_cli":
+        # O consentimento vale para o PROGRAMA: trocar `lms` por outro comando
+        # pergunta de novo; trocar so o modelo, nao.
+        from .local_cli import CommandError, executable_name, split_command
+        try:
+            programa = executable_name(split_command(endpoint or "", "modelo"))
+        except CommandError as exc:
+            raise ValueError(str(exc)) from exc
+        identity = hashlib.sha256(programa.encode("utf-8")).hexdigest()
+        return PrivacyNotice(
+            f"privacy-v1:local_cli:{identity}", programa, None,
+            f"O programa '{programa}' receberá, pela entrada padrão, os comentários a traduzir, "
+            "os idiomas, trechos de contexto dos lances, todas as regras automáticas do "
+            "glossário para o par de idiomas e as sugestões do glossário que coincidam com o "
+            "lote. Se ele roda o modelo neste computador (LM Studio, Ollama), nada sai da "
+            "máquina; se for o cliente de um serviço na nuvem, os dados vão para esse serviço, "
+            "conforme os termos dele.",
+        )
     if provider not in _LLM_POLICIES:
         raise ValueError("Provedor desconhecido")
     label, endpoint, policy = _LLM_POLICIES[provider]

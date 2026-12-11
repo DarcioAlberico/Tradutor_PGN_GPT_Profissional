@@ -658,7 +658,14 @@ def run_translation(
                 f"{sum(len(t) for t in a_enviar)} caracteres; custo indicativo "
                 f"US$ {google_cloud_estimate_usd(a_enviar):.4f} (sem a cota gratuita mensal)."
             )
-        if llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
+        ia_local = llm is not None and getattr(getattr(llm, "spec", None), "kind", "") == "cli"
+        if ia_local:
+            # Sem dialogo de custo: o modelo roda nesta maquina, sem tokens
+            # cobrados. O que ele custa e tempo — e isso o log da execucao mostra.
+            app.log_message(
+                "IA local: sem custo por token; o tempo depende do modelo e do computador."
+            )
+        elif llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
             a_enviar = [
                 clean_comment_for_translation(comentario, cleanup_rules)
                 for comentario in dict.fromkeys(comentarios_do_lote())
@@ -1504,7 +1511,12 @@ def run_translation(
         app.log_message(f"Arquivos PGN traduzidos gerados: {generated_files}")
         if provider == TRANSLATION_PROVIDER_GOOGLE_CLOUD and llm is not None:
             app.log_message(llm.usage_summary())
-        if llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
+        if llm is not None and getattr(getattr(llm, "spec", None), "kind", "") == "cli":
+            app.log_message(
+                f"{llm.spec.label} ({llm.model or llm.command}): {llm.usage.requests} "
+                f"chamada(s) ao programa, {llm.usage.failures} falha(s)."
+            )
+        elif llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
             # O que o modelo custou, em tokens e em dolares — estimado antes,
             # real agora: a fatura e do provedor, mas o numero que a explica
             # fica no log da execucao (ROADMAP 28.7).

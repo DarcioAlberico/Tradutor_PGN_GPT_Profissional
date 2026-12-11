@@ -96,7 +96,7 @@ class ApiKeysTests(unittest.TestCase):
 
     def test_configured_providers_follow_the_keys(self):
         with mock.patch.object(api_keys, "keys_path", return_value=self.path):
-            with mock.patch.dict(os.environ, {spec.env_var: "" for spec in PROVIDERS.values()}):
+            with mock.patch.dict(os.environ, {spec.env_var: "" for spec in llm_providers.API_PROVIDERS.values()}):
                 self.assertEqual(configured_providers(), [])
                 api_keys.save_api_key("deepseek", "ds", self.path)
                 self.assertEqual(configured_providers(), ["deepseek"])
@@ -586,8 +586,13 @@ class CostTests(unittest.TestCase):
 
     def test_the_defaults_of_the_three_providers_have_a_price(self):
         """Um padrao sem preco mostraria "sem preco na tabela" na primeira
-        execucao de todo mundo."""
-        for modelo in settings.LLM_DEFAULTS.values():
+        execucao de todo mundo. A IA local nao entra: roda sem custo por token."""
+        self.assertEqual(
+            set(settings.PRICED_MODEL_KEYS),
+            {llm_providers.model_setting_key(pid) for pid in llm_providers.API_PROVIDERS},
+        )
+        for chave in settings.PRICED_MODEL_KEYS:
+            modelo = settings.LLM_DEFAULTS[chave]
             with self.subTest(modelo=modelo):
                 self.assertIsNotNone(llm_costs.price_for(modelo))
 

@@ -1,4 +1,4 @@
-﻿"""A tela de Configuracoes (garantia M4, ROADMAP 28.10).
+"""A tela de Configuracoes (garantia M4, ROADMAP 28.10).
 
 Ate aqui `utf8_bom` e `wrap_columns` so existiam no JSON editado a mao — o
 mesmo JSON que o Bloco de Notas ja apagou uma vez (ROADMAP 12.1). Esta janela
@@ -38,7 +38,15 @@ from .google_cooldown import (
     MAX_REQUESTS_PER_DAY,
     MAX_REQUESTS_PER_MINUTE,
 )
-from .llm_providers import PROVIDERS, anthropic_sdk_available, check_credentials, model_setting_key
+from . import local_cli
+from .llm_providers import (
+    API_PROVIDERS,
+    COMMAND_SETTING_KEY,
+    PROVIDERS,
+    anthropic_sdk_available,
+    check_credentials,
+    model_setting_key,
+)
 from .pgn_positions import chess_available
 from .provider_consent import ConsentStore
 from .pgn_utils import PGN_EXPORT_LINE_WIDTH
@@ -51,6 +59,7 @@ from .settings import (
     LLM_KEY,
     MIN_WRAP_COLUMNS,
     OUTPUT_KEY,
+    TRANSLATION_PROVIDER_LOCAL_CLI,
     WRITING_KEY,
     WRITING_RULE_NAMES,
     change_disabled_writing_rules,
@@ -173,6 +182,7 @@ class SettingsWindow:
         self.build_llm_section()
         self.build_libre_section()
         self.build_google_cloud_section()
+        self.build_local_cli_section()
         self.build_data_dir_section()
         self.build_google_quota_section()
         self.build_writing_section()
@@ -636,17 +646,8 @@ class SettingsWindow:
         frame = self.section(8, "Google Cloud Translation (oficial)")
         frame.columnconfigure(1, weight=1)
         ctk.CTkLabel(frame, text="Chave de API", anchor="w").grid(row=1, column=0, padx=10, pady=4, sticky="w")
-        estado = api_keys.stored_key_state(pid)
-        do_ambiente = os.environ.get(google_cloud_translation.ENV_VAR, "").strip()
-        if do_ambiente:
-            marcador = f"do ambiente ({google_cloud_translation.ENV_VAR}) {api_keys.mask_api_key(do_ambiente)}"
-        elif estado == "ok":
-            marcador = f"gravada {api_keys.mask_api_key(api_keys.load_api_key(pid))}"
-        elif estado == "ilegivel":
-            marcador = "gravada, ilegível nesta conta — digite de novo"
-        else:
-            marcador = "sem chave"
-        self.key_entries[pid] = ctk.CTkEntry(frame, show="•", placeholder_text=marcador)
+        self.key_entries[pid] = ctk.CTkEntry(
+            frame, show="•", placeholder_text=self.describe_google_cloud_key())
         self.key_entries[pid].grid(row=1, column=1, padx=10, pady=4, sticky="ew")
         self.clear_key_vars[pid] = tk.BooleanVar(value=False)
         ctk.CTkCheckBox(frame, text="Apagar chave salva", variable=self.clear_key_vars[pid]).grid(
@@ -662,6 +663,117 @@ class SettingsWindow:
         self.google_cloud_test_label = ctk.CTkLabel(
             frame, text="", anchor="w", justify=tk.LEFT, wraplength=self.HINT_WRAP)
         self.google_cloud_test_label.grid(row=5, column=0, columnspan=2, padx=10, pady=(0, 6), sticky="ew")
+
+    def build_local_cli_section(self):
+        """A IA local: um programa instalado, chamado por linha de comando.
+
+        Sem chave. O comando e um modelo com `{modelo}`; o menu "Programa"
+        preenche os comandos que conhecemos (LM Studio, Ollama), e qualquer
+        outro programa que leia o prompt na entrada padrao e responda na saida
+        cabe em "Personalizado".
+        """
+        pid = TRANSLATION_PROVIDER_LOCAL_CLI
+        frame = self.section(9, "IA local (linha de comando)")
+        frame.columnconfigure(1, weight=1)
+
+        self.local_cli_command_var = tk.StringVar(value=self.llm[COMMAND_SETTING_KEY])
+        self.model_vars[pid] = tk.StringVar(value=self.llm[model_setting_key(pid)])
+        rotulos = [p.label for p in local_cli.PRESETS] + [local_cli.CUSTOM_PRESET_LABEL]
+        self.local_cli_preset_var = tk.StringVar(
+            value=local_cli.preset_for_command(self.llm[COMMAND_SETTING_KEY])
+        )
+
+        ctk.CTkLabel(frame, text="Programa", anchor="w").grid(row=1, column=0, padx=10, pady=4, sticky="w")
+        self.local_cli_preset_menu = ctk.CTkOptionMenu(
+            frame, values=rotulos, variable=self.local_cli_preset_var,
+            command=self.apply_local_cli_preset, width=200,
+        )
+        self.local_cli_preset_menu.grid(row=1, column=1, padx=10, pady=4, sticky="w")
+
+        ctk.CTkLabel(frame, text="Comando", anchor="w").grid(row=2, column=0, padx=10, pady=4, sticky="w")
+        comando = ctk.CTkEntry(
+            frame, textvariable=self.local_cli_command_var,
+            placeholder_text="ex.: lms chat {modelo} -y --ttl 900",
+        )
+        comando.grid(row=2, column=1, padx=10, pady=4, sticky="ew")
+        self.controls[(LLM_KEY, COMMAND_SETTING_KEY)] = comando
+
+        ctk.CTkLabel(frame, text="Modelo", anchor="w").grid(row=3, column=0, padx=10, pady=4, sticky="w")
+        modelo = ctk.CTkEntry(frame, textvariable=self.model_vars[pid], width=260)
+        modelo.grid(row=3, column=1, padx=10, pady=4, sticky="w")
+        self.controls[(LLM_KEY, model_setting_key(pid))] = modelo
+
+        self.local_cli_test_button = ctk.CTkButton(
+            frame, text="Testar programa e modelo", command=self.test_local_cli,
+        )
+        self.local_cli_test_button.grid(row=4, column=0, padx=10, pady=(6, 4), sticky="w")
+        self.local_cli_test_label = ctk.CTkLabel(
+            frame, text="", anchor="w", justify=tk.LEFT, wraplength=self.HINT_WRAP)
+        self.local_cli_test_label.grid(row=5, column=0, columnspan=2, padx=10, sticky="ew")
+        self.local_cli_note_label = ctk.CTkLabel(
+            frame, text=self._local_cli_note(), anchor="w", justify=tk.LEFT,
+            wraplength=self.HINT_WRAP, text_color=MUTED_TEXT_COLOR,
+        )
+        self.local_cli_note_label.grid(row=6, column=0, columnspan=2, padx=10, sticky="ew")
+        self.hint(frame, 7, (
+            "O programa recebe o prompt inteiro pela entrada padrão e devolve a tradução na "
+            "saída, em JSON, como os outros modelos de linguagem; {modelo} no comando vira o "
+            "nome do modelo. Sem chave e sem custo por token — o modelo roda no seu "
+            "computador, e o tempo depende dele e da máquina. Modelos pequenos (até 4B) "
+            "erram mais o formato: o lote é dividido e tentado de novo sozinho."
+        ))
+
+    def _local_cli_note(self):
+        rotulo = self.local_cli_preset_var.get()
+        for preset in local_cli.PRESETS:
+            if preset.label == rotulo:
+                return f"Exemplo de modelo: {preset.model_example}. {preset.note}"
+        return ""
+
+    def apply_local_cli_preset(self, rotulo):
+        """O menu "Programa": preenche o comando; o modelo so se estiver vazio."""
+        for preset in local_cli.PRESETS:
+            if preset.label == rotulo:
+                self.local_cli_command_var.set(preset.command)
+                break
+        try:
+            self.local_cli_note_label.configure(text=self._local_cli_note())
+        except tk.TclError:
+            pass
+
+    def test_local_cli(self):
+        """Confere programa e modelo fora da thread da interface; nada é gravado."""
+        comando = self.local_cli_command_var.get().strip()
+        modelo = self.model_vars[TRANSLATION_PROVIDER_LOCAL_CLI].get().strip()
+        self._local_cli_results = queue.Queue()
+        results = self._local_cli_results
+        self.local_cli_test_button.configure(state="disabled")
+        self.local_cli_test_label.configure(text="Testando o programa…", text_color=MUTED_TEXT_COLOR)
+
+        def run():
+            try:
+                results.put(check_credentials(TRANSLATION_PROVIDER_LOCAL_CLI, modelo, command=comando))
+            except Exception as exc:
+                results.put((False, f"Não foi possível testar o programa: {exc}"))
+
+        threading.Thread(target=run, daemon=True).start()
+        self.win.after(100, self._poll_local_cli_test)
+
+    def _poll_local_cli_test(self):
+        try:
+            ok, message = self._local_cli_results.get_nowait()
+        except queue.Empty:
+            try:
+                self.win.after(100, self._poll_local_cli_test)
+            except tk.TclError:
+                pass
+            return
+        try:
+            self.local_cli_test_button.configure(state="normal")
+            self.local_cli_test_label.configure(
+                text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
+        except tk.TclError:
+            pass
 
     def test_google_cloud_key(self):
         """Consulta só a lista de idiomas, fora da thread da interface; o que
@@ -742,7 +854,7 @@ class SettingsWindow:
                 row=1, column=coluna, sticky="w", padx=(10 if coluna == 1 else 4, 4)
             )
         linha = 1
-        for spec in PROVIDERS.values():
+        for spec in API_PROVIDERS.values():
             linha += 1
             ctk.CTkLabel(frame, text=spec.label, anchor="w").grid(
                 row=linha, column=0, sticky="w", padx=10, pady=(2, 0)
@@ -811,7 +923,7 @@ class SettingsWindow:
         """Confere chave e modelo de cada provedor que tem chave (digitada ou
         gravada), sem gravar nada: o que esta no campo vale para o teste."""
         alvos = []
-        for spec in PROVIDERS.values():
+        for spec in API_PROVIDERS.values():
             digitada = self.key_entries[spec.id].get().strip()
             chave = digitada or api_keys.load_api_key(spec.id, spec.env_var)
             modelo = self.model_vars[spec.id].get().strip() or spec.default_model
@@ -844,7 +956,7 @@ class SettingsWindow:
                 self._test_results[provider_id] = resultado
         except queue.Empty:
             pass
-        faltam = [spec for spec in PROVIDERS.values() if spec.id not in self._test_results]
+        faltam = [spec for spec in API_PROVIDERS.values() if spec.id not in self._test_results]
         self.show_test_results([(spec, None, None) for spec in faltam])
         if faltam:
             try:
@@ -861,7 +973,7 @@ class SettingsWindow:
         """Uma linha por provedor: o resultado, ou "testando…" enquanto nao ha."""
         ainda = {spec.id for spec, _c, _m in pendentes}
         linhas = []
-        for spec in PROVIDERS.values():
+        for spec in API_PROVIDERS.values():
             if spec.id in self._test_results:
                 ok, texto = self._test_results[spec.id]
                 marca = "✓ " if ok else ("✗ " if ok is False else "")
@@ -872,6 +984,31 @@ class SettingsWindow:
             self.test_result_label.configure(text="\n".join(linhas))
         except tk.TclError:
             pass
+
+    def key_placeholder(self, pid):
+        """O que o campo vazio da chave `pid` diz, para QUALQUER chave da tela.
+
+        A tela tem chaves fora de `PROVIDERS` — LibreTranslate e Google Cloud —,
+        e o `save` fazia `PROVIDERS[pid]` para todas: gravar uma delas terminava
+        num `KeyError` depois de a chave ja estar no disco.
+        """
+        if pid in PROVIDERS:
+            return self.describe_key_state(PROVIDERS[pid])
+        if pid == google_cloud_translation.KEY_ID:
+            return self.describe_google_cloud_key()
+        return "Deixe vazio para manter"
+
+    def describe_google_cloud_key(self):
+        pid = google_cloud_translation.KEY_ID
+        do_ambiente = os.environ.get(google_cloud_translation.ENV_VAR, "").strip()
+        estado = api_keys.stored_key_state(pid)
+        if do_ambiente:
+            return f"do ambiente ({google_cloud_translation.ENV_VAR}) {api_keys.mask_api_key(do_ambiente)}"
+        if estado == "ok":
+            return f"gravada {api_keys.mask_api_key(api_keys.load_api_key(pid))}"
+        if estado == "ilegivel":
+            return "gravada, ilegível nesta conta — digite de novo"
+        return "sem chave"
 
     def describe_key_state(self, spec):
         """O que o campo vazio diz da chave, sem mostra-la (K1)."""
@@ -949,8 +1086,11 @@ class SettingsWindow:
             APPEARANCE_KEY: {"theme": THEME_LABELS[self.theme_var.get()]},
             BOARD_KEY: {"fen": bool(self.fen_var.get())},
             LLM_KEY: {
-                model_setting_key(pid): (var.get().strip() or PROVIDERS[pid].default_model)
-                for pid, var in self.model_vars.items()
+                **{
+                    model_setting_key(pid): (var.get().strip() or PROVIDERS[pid].default_model)
+                    for pid, var in self.model_vars.items()
+                },
+                COMMAND_SETTING_KEY: " ".join(self.local_cli_command_var.get().split()),
             },
             WRITING_KEY: {key: value for key, value in self.writing_values().items()
                           if key != "visible_categories" and value != self.writing[key]},
@@ -1020,9 +1160,7 @@ class SettingsWindow:
         for pid in mudancas_de_chave:
             self.key_entries[pid].delete(0, tk.END)
             self.clear_key_vars[pid].set(False)
-            self.key_entries[pid].configure(
-                placeholder_text=self.describe_key_state(PROVIDERS[pid])
-            )
+            self.key_entries[pid].configure(placeholder_text=self.key_placeholder(pid))
         flash_message(
             self.status_label, self.win, "Configurações salvas.", 2500, text_color=OK_TEXT_COLOR
         )
