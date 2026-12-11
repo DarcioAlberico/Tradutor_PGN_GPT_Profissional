@@ -1,0 +1,88 @@
+# Instaladores de macOS e Linux (o do Windows sai de instalador/gerar-entregas.py,
+# que precisa do LanguageTool e do Inno Setup da maquina de build).
+#
+# O PyInstaller nao cruza sistemas: cada pacote nasce no seu runner. O Linux usa
+# o ubuntu-22.04 de proposito — o executavel leva a glibc do runner como piso, e
+# a mais antiga disponivel e a que roda em mais distribuicoes.
+#
+# Antes de publicar, o executavel e ABERTO no proprio runner e tem de continuar
+# vivo depois de 20 s: um pacote que fecha na abertura (modulo faltando, Tk sem
+# biblioteca) falha aqui, e nao na maquina de quem baixou.
+name: entregas
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest      # Apple Silicon (arm64)
+          - os: ubuntu-22.04      # x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          enable-cache: true
+
+      - name: Bibliotecas do Tk e da tela virtual (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y xvfb libxss1 libxft2 libxext6 libx11-6
+
+      # A suite nasceu e roda no Windows (testes.yml); aqui ela informa, mas nao
+      # segura o pacote — o portao deste job e o programa abrir, logo abaixo.
+      - name: Testes sem janela (informativo)
+        continue-on-error: true
+        run: |
+          uv sync --locked --extra llm
+          uv run python -m pytest tests -q -p no:cacheprovider --strict-markers -m "not gui" \
+            --deselect tests/test_languagetool_packaging.py \
+            --deselect tests/test_installer_cycle_safety.py
+
+      - name: Executavel e pacote
+        run: uv run --no-project python instalador/gerar-entregas-unix.py
+
+      - name: O programa abre e continua aberto (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          export PGN_TRADUTOR_DATA="$RUNNER_TEMP/dados"
+          set +e
+          xvfb-run -a timeout 20 dist/PGN_Tradutor_Pro/PGN_Tradutor_Pro
+          codigo=$?
+          set -e
+          echo "codigo de saida: $codigo (124 = ainda aberto quando o tempo acabou)"
+          test "$codigo" -eq 124
+          test -f "$PGN_TRADUTOR_DATA/Substituicoes.txt"
+
+      - name: O programa abre e continua aberto (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          export PGN_TRADUTOR_DATA="$RUNNER_TEMP/dados"
+          "dist/PGN Tradutor Pro.app/Contents/MacOS/PGN_Tradutor_Pro" &
+          pid=$!
+          sleep 20
+          kill -0 "$pid"
+          kill "$pid"
+          test -f "$PGN_TRADUTOR_DATA/Substituicoes.txt"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: PGN_Tradutor_Pro-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            instalador/saida/*.dmg
+            instalador/saida/*.deb
+            instalador/saida/*.tar.gz
+            instalador/saida/*SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

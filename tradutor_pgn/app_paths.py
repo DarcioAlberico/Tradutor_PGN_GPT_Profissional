@@ -77,10 +77,19 @@ def _roaming_dir():
     o diretorio atual — que e a pasta do `.exe` — e desfaria em silencio a
     separacao que este modulo existe para garantir.
     """
+    casa = os.path.expanduser("~")
+    # No macOS e no Linux nao ha `%APPDATA%`: cada um tem a pasta de dados de
+    # aplicativo dele. Sem isto o pacote do Mac gravava em `~/AppData/Roaming`,
+    # uma pasta de Windows criada no meio da pasta pessoal.
+    if sys.platform == "darwin":
+        return os.path.join(casa, "Library", "Application Support")
+    if sys.platform != "win32":
+        xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+        return xdg if os.path.isabs(xdg) else os.path.join(casa, ".local", "share")
     roaming = os.environ.get("APPDATA")
     if roaming:
         return roaming
-    return os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    return os.path.join(casa, "AppData", "Roaming")
 
 
 def program_dir():

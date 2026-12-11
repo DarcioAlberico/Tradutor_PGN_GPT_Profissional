@@ -943,6 +943,24 @@ class DataDirRuleTests(unittest.TestCase):
             self.assertEqual(pasta, os.path.join(tmp, app_paths.APP_DATA_FOLDER))
         self.assertNotEqual(pasta, app_paths.program_dir())
 
+    def test_frozen_on_mac_and_linux_uses_their_own_application_data_folder(self):
+        """Sem `%APPDATA%` fora do Windows, o pacote do Mac gravava os dados
+        numa `~/AppData/Roaming` criada no meio da pasta pessoal."""
+        os.environ.pop(app_paths.DATA_DIR_ENV, None)
+        sys.frozen = True
+        casa = os.path.expanduser("~")
+        with tempfile.TemporaryDirectory() as tmp:
+            for plataforma, xdg, esperado in (
+                ("darwin", None, os.path.join(casa, "Library", "Application Support")),
+                ("linux", None, os.path.join(casa, ".local", "share")),
+                ("linux", tmp, tmp),
+                ("linux", "relativo/nao/vale", os.path.join(casa, ".local", "share")),
+            ):
+                with self.subTest(plataforma=plataforma, xdg=xdg), \
+                        unittest.mock.patch.object(app_paths.sys, "platform", plataforma), \
+                        unittest.mock.patch.dict(os.environ, {"XDG_DATA_HOME": xdg or ""}):
+                    self.assertEqual(app_paths.data_dir(), os.path.join(esperado, app_paths.APP_DATA_FOLDER))
+
     def test_the_environment_variable_wins_over_both(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.environ[app_paths.DATA_DIR_ENV] = tmp

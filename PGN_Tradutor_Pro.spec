@@ -32,16 +32,28 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import sys
 
 # Falha antes da analise se faltar recurso, checksum ou auditoria de licencas.
 # O JDK de build fica fora; somente a lista validada vai para _internal/.
 # `PGN_BUILD_USO_INTERNO=1` vem so do `gerar-entregas.py --uso-interno`, que
 # nunca empacota instalador nem zip: e o unico caso em que a aprovacao de
 # licencas do LanguageTool deixa de ser exigida.
-OFFLINE_DATAS = runpy.run_path("ferramentas/preparar_languagetool.py")["bundle_datas"](
-    Path("build/vendor").resolve(),
-    release=os.environ.get("PGN_BUILD_USO_INTERNO") != "1",
-)
+#
+# Mac e Linux saem SEM o LanguageTool: o JDK fixado em
+# `recursos/languagetool-lock.json` e o de Windows x64, e o assistente de
+# escrita diz na janela que o verificador nao esta disponivel. O resto do
+# programa — traducao, glossario, editor, IA local — e o mesmo.
+WINDOWS = sys.platform == "win32"
+MAC = sys.platform == "darwin"
+if WINDOWS:
+    OFFLINE_DATAS = runpy.run_path("ferramentas/preparar_languagetool.py")["bundle_datas"](
+        Path("build/vendor").resolve(),
+        release=os.environ.get("PGN_BUILD_USO_INTERNO") != "1",
+    )
+else:
+    OFFLINE_DATAS = []
+    print(f"AVISO: build para {sys.platform}: sem o LanguageTool embutido (so ha JDK de Windows).")
 
 # A versao sai do codigo, e nao daqui. Lida por regex e nao por `import` porque o
 # `.spec` roda no interpretador do PyInstaller, com o diretorio do projeto fora
@@ -208,6 +220,13 @@ else:
 ICONE = os.path.join("recursos", "PGN_Tradutor_Pro.ico")
 if os.path.exists(ICONE):
     datas += [(ICONE, "recursos")]
+    if MAC:
+        # O `.app` quer `.icns`; o PyInstaller converte o `.ico` sozinho quando
+        # tem o Pillow, e sem ele falharia. Sem Pillow, o icone padrao.
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            ICONE = None
 else:
     ICONE = None
     print(
@@ -347,7 +366,7 @@ exe = EXE(
     entitlements_file=None,
     # O recurso de versao gerado acima. Sem ele o `.exe` sai sem versao nenhuma
     # nas propriedades, e o instalador nao teria de onde ler a dele.
-    version=VERSION_INFO,
+    version=VERSION_INFO if WINDOWS else None,
     # `None` quando o arquivo nao existe: o PyInstaller aceita e usa o icone
     # padrao dele, que e o que o aviso la em cima anuncia.
     icon=ICONE,
@@ -362,3 +381,22 @@ coll = COLLECT(
     upx_exclude=[],
     name="PGN_Tradutor_Pro",
 )
+
+# No macOS a pasta do PyInstaller vira um `.app`: e o que o Finder abre com dois
+# cliques e o que vai dentro do `.dmg`. Os dados do usuario ficam em
+# `~/Library/Application Support/PGN Tradutor Pro` (ver `app_paths`), fora do
+# pacote, que o macOS trata como somente leitura.
+if MAC:
+    app = BUNDLE(
+        coll,
+        name="PGN Tradutor Pro.app",
+        icon=ICONE,
+        bundle_identifier="io.github.darcioalberico.pgntradutorpro",
+        version=VERSAO,
+        info_plist={
+            "CFBundleShortVersionString": VERSAO,
+            "CFBundleVersion": VERSAO,
+            "NSHighResolutionCapable": True,
+            "LSApplicationCategoryType": "public.app-category.productivity",
+        },
+    )
