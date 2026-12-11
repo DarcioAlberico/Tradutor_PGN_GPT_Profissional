@@ -17,6 +17,8 @@ deixava de reproduzir a corrida.
 """
 
 
+import contextlib
+import io
 import sys
 import time
 import unittest
@@ -105,14 +107,19 @@ class CtkToplevelGuardTests(GuiTestCase):
         ComGuarda = _toplevel_sem_guarda()
 
         self.assertTrue(guard_ctk_toplevel_titlebar(ComGuarda))
-        janela = self._fechar_durante_o_recolor(ComGuarda)
-        self.assertTrue(self._pump_until(lambda: not janela.winfo_exists()))
-        # O `update()` do recolor ja voltou; os `after` de +5/+10 ms que ele
-        # agendou precisam de tempo para disparar (e, com a guarda, nao fazer nada).
-        self._pump_for(1.0)
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            janela = self._fechar_durante_o_recolor(ComGuarda)
+            self.assertTrue(self._pump_until(lambda: not janela.winfo_exists()))
+            # O `update()` do recolor ja voltou; os `after` de +5/+10 ms que ele
+            # agendou precisam de tempo para disparar (e, com a guarda, nao fazer nada).
+            self._pump_for(1.0)
 
         self.assertFalse(janela.winfo_exists())
         self.assertEqual(self.erros, [])
+        # O original pede o `winfo_id` da janela morta e faz `print(TclError)`;
+        # a importacao dos 106 CSV do usuario imprimiu 7 desses no console.
+        self.assertNotIn("bad window path name", console.getvalue())
 
     def test_a_live_window_still_comes_back_from_the_recolor(self):
         """A guarda so suprime: com a janela viva, o CTk a mostra de novo."""

@@ -7864,7 +7864,10 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
     def test_curation_buttons_fit_at_minimum_width(self):
         janela = self.abrir()
         janela.win.geometry("760x400+3000+3000")
-        self.pump()
+        botoes = (janela.btn_create, janela.btn_suggest, janela.btn_ignore, janela.btn_example, janela.btn_defer)
+        # Na suite inteira, numa area de trabalho oculta, um `pump()` so media
+        # antes do mapeamento: largura 1, e o teste falhava sem defeito nenhum.
+        self.pump_until(lambda: all(b.winfo_width() > 1 for b in botoes))
         for button in (janela.btn_create, janela.btn_suggest, janela.btn_ignore, janela.btn_example):
             self.assertGreater(button.winfo_width(), 1)
             self.assertLessEqual(button.winfo_x() + button.winfo_width(), button.master.winfo_width())

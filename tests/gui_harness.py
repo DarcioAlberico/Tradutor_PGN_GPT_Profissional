@@ -304,3 +304,19 @@ class GuiTestCase(unittest.TestCase):
 
     def pump(self):
         self.root.update()
+
+    def pump_until(self, condicao, timeout=10.0):
+        """Processa eventos ate `condicao()` valer, com prazo.
+
+        Um `pump()` so basta quando o mapeamento e instantaneo. Numa area de
+        trabalho oculta (`ferramentas/rodar_oculto.py`) e num runner lento cada
+        janela leva segundos para ser mapeada, e uma medida tirada antes disso
+        le 1 px de largura. Devolve o ultimo valor da condicao.
+        """
+        prazo = time.monotonic() + timeout
+        while True:
+            self.root.update()
+            valor = condicao()
+            if valor or time.monotonic() >= prazo:
+                return valor
+            time.sleep(0.02)

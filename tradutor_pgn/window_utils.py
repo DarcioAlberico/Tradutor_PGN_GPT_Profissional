@@ -187,12 +187,22 @@ def guard_ctk_toplevel_titlebar(toplevel_class=None):
 
             return agendar(ms, run)
 
-        # Atributo de INSTANCIA, sombreando o metodo so durante esta chamada.
+        winfo_id = self.winfo_id
+
+        def winfo_id_if_alive():
+            # Fechada durante o `update()`, a janela nao tem mais id e o
+            # original fazia `print(TclError)` no console. Com 0, o
+            # `DwmSetWindowAttribute` so devolve um codigo de erro, calado.
+            return winfo_id() if _widget_alive(self) else 0
+
+        # Atributos de INSTANCIA, sombreando os metodos so durante esta chamada.
         self.after = after_if_alive
+        self.winfo_id = winfo_id_if_alive
         try:
             return original(self, *args, **kwargs)
         finally:
             self.__dict__.pop("after", None)
+            self.__dict__.pop("winfo_id", None)
 
     guarded._tradutor_pgn_guard = True
     toplevel_class._windows_set_titlebar_color = guarded
