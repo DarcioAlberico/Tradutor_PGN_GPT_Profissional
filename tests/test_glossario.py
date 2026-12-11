@@ -2785,6 +2785,30 @@ class LanguageScopeTests(unittest.TestCase):
             [("rook", "torre", "suggestion", 0, "")],
         )
 
+    def test_the_review_csv_of_a_translated_book_imports_as_rules(self):
+        """`Livro.pt.revisao.csv`: `errado -> certo`, escopo pelo nome do
+        arquivo. A coluna `original` dali e o trecho em ingles de onde o erro
+        veio — tomada como o lado "de" da regra, cada linha viraria
+        `and Win -> e ganham`, uma regra que nunca casa com o portugues."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cabecalho = "errado,certo,original,vezes,pares (linhas do CSV de pares),motivo\n"
+        linhas = 'e Ganha,e ganham,and Win,78,32 38 50,enunciado\n"K[qualquer casa]","R[qualquer casa]",K[any],2,7,peça\n'
+        revisao = Path(tmp.name) / "150 Endgame Studies.pt.revisao.csv"
+        revisao.write_text(cabecalho + linhas, encoding="utf-8")
+        self.assertEqual(
+            glossario.read_glossary_csv(str(revisao)),
+            [("e Ganha", "e ganham", "suggestion", 0, "pt"),
+             ("K[qualquer casa]", "R[qualquer casa]", "suggestion", 0, "pt")],
+        )
+        self.assertEqual(
+            [linha[4] for linha in glossario.read_glossary_import(str(revisao))], ["pt", "pt"]
+        )
+        # Sem o idioma no nome, o escopo fica como o de qualquer CSV sem coluna.
+        sem_idioma = Path(tmp.name) / "revisao.csv"
+        sem_idioma.write_text(cabecalho + linhas, encoding="utf-8")
+        self.assertEqual(glossario.read_glossary_csv(str(sem_idioma))[0][4], "")
+
     def test_rules_for_different_targets_do_not_conflict(self):
         """Elas nunca sao carregadas juntas, entao acusa-las de conflito seria
         descrever uma briga que nao acontece."""

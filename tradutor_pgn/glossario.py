@@ -1804,13 +1804,21 @@ def read_glossary_csv(csv_path, *, strict=False):
             (field or "").strip().lower(): field
             for field in reader.fieldnames
         }
+        # O CSV de REVISAO de um livro traduzido (`Livro.pt.revisao.csv`):
+        # `errado,certo,original,vezes,pares,motivo`. A regra e `errado ->
+        # certo`, as duas em portugues; `original` ali e o trecho em INGLES
+        # de onde o erro veio, e nao o lado "de" da regra — por isso as duas
+        # colunas da revisao ganham de `original` quando aparecem juntas.
+        revisao = "errado" in normalized_fields and "certo" in normalized_fields
         original_field = (
-            normalized_fields.get("original")
+            (normalized_fields["errado"] if revisao else None)
+            or normalized_fields.get("original")
             or normalized_fields.get("orig")
             or normalized_fields.get("texto encontrado")
         )
         replacement_field = (
-            normalized_fields.get("replacement")
+            (normalized_fields["certo"] if revisao else None)
+            or normalized_fields.get("replacement")
             or normalized_fields.get("new")
             or normalized_fields.get("substituicao")
             or normalized_fields.get("substituição")
@@ -1838,7 +1846,18 @@ def read_glossary_csv(csv_path, *, strict=False):
             or normalized_fields.get("escopo")
         )
         if not original_field or not replacement_field:
-            raise ValueError("CSV precisa conter colunas original e replacement.")
+            raise ValueError(
+                "CSV precisa conter colunas original e replacement "
+                "(ou errado e certo, do CSV de revisão)."
+            )
+        # A revisao nao tem coluna de idioma: o destino esta no NOME do arquivo
+        # (`.pt.revisao.csv`). Sem ele a regra valeria para todo par, e um
+        # `e Ganha -> e ganham` nao tem o que fazer numa traducao para o italiano.
+        escopo_padrao = None
+        if revisao and not scope_field:
+            nome = os.path.basename(csv_path).lower()
+            achado = re.search(r"\.([a-z]{2,3}(?:-[a-z]{2})?)\.revis[aã]o\.csv$", nome)
+            escopo_padrao = achado.group(1) if achado else None
 
         rows = []
         for row in reader:
@@ -1852,7 +1871,7 @@ def read_glossary_csv(csv_path, *, strict=False):
                         row.get(priority_field) if priority_field else None
                     ),
                     normalize_glossary_scope(
-                        row.get(scope_field) if scope_field else None
+                        row.get(scope_field) if scope_field else escopo_padrao
                     ),
                 )
             )
