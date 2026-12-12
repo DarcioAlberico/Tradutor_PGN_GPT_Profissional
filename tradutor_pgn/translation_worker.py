@@ -471,11 +471,17 @@ def run_translation(
         provider_name = (llm.run_label if llm is not None else
                          "google-deep-translator" if deep_translator is not None else TRANSLATION_PROVIDER)
 
-        def traduzir(texto, contextos=None):
+        def traduzir(texto, contextos=None, nova=False):
             """UMA porta para a API, seja qual for o motor. `translate_text` e
             resolvido na chamada, e nao no import, para os testes que o
             substituem continuarem valendo. `contextos` — o lance anterior e o
-            seguinte de cada parte — so o modelo de linguagem recebe."""
+            seguinte de cada parte — so o modelo de linguagem recebe.
+
+            `nova=True` e a segunda chance de um comentario que o portao
+            recusou: o modelo esquece a resposta do lote para esse texto, ou o
+            "reenvio" devolveria da memoria a mesma traducao recusada."""
+            if nova and llm is not None and hasattr(llm, "forget"):
+                llm.forget(texto)
             if deep_translator is not None:
                 return deep_translator.translate(texto, app.log_message, app.cancel_flag, pacer)
             if llm is not None:
@@ -658,7 +664,7 @@ def run_translation(
                 f"{sum(len(t) for t in a_enviar)} caracteres; custo indicativo "
                 f"US$ {google_cloud_estimate_usd(a_enviar):.4f} (sem a cota gratuita mensal)."
             )
-        ia_local = llm is not None and getattr(getattr(llm, "spec", None), "kind", "") == "cli"
+        ia_local = llm is not None and getattr(getattr(llm, "spec", None), "kind", "") in ("cli", "local_http")
         if ia_local:
             # Sem dialogo de custo: o modelo roda nesta maquina, sem tokens
             # cobrados. O que ele custa e tempo — e isso o log da execucao mostra.
@@ -884,7 +890,7 @@ def run_translation(
                     f"  - Aviso: lance reescrito pelo modelo ({divergencia}), "
                     f"reenviando sozinho: \"{original[:60]}\""
                 )
-                outra = traduzir(masked, [contexto_de(original)])
+                outra = traduzir(masked, [contexto_de(original)], nova=True)
                 batch_api_requests += 1
                 anchors_resent += 1
                 if not outra:
@@ -1516,6 +1522,9 @@ def run_translation(
                 f"{llm.spec.label} ({llm.model or llm.command}): {llm.usage.requests} "
                 f"chamada(s) ao programa, {llm.usage.failures} falha(s)."
             )
+        elif llm is not None and getattr(getattr(llm, "spec", None), "kind", "") == "local_http":
+            # Tokens contados pelo servidor, sem dolares: o modelo e local.
+            app.log_message(f"{llm.spec.label} ({llm.model}): {llm.usage.summary()}")
         elif llm is not None and provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD):
             # O que o modelo custou, em tokens e em dolares — estimado antes,
             # real agora: a fatura e do provedor, mas o numero que a explica

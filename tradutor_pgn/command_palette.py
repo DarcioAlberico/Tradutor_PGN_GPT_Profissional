@@ -272,6 +272,8 @@ def settings_commands(window):
         Command("section_6", "Ir para limites Google", "cota requisições", "section"),
         Command("section_7", "Ir para LibreTranslate", "servidor endereço", "section"),
         Command("section_8", "Ir para Google Cloud Translation", "oficial chave api", "section"),
+        Command("section_9", "Ir para IA local (linha de comando)", "lms ollama comando", "section"),
+        Command("section_10", "Ir para IA local (interface gráfica)", "lm studio ollama jan gpt4all servidor", "section"),
     )
 
 

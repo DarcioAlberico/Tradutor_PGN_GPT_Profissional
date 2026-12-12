@@ -459,9 +459,12 @@ TRANSLATION_PROVIDER_GOOGLE_CLOUD = "google-cloud"
 # (`local_cli`): LM Studio, Ollama ou qualquer programa que leia o prompt na
 # entrada padrao.
 TRANSLATION_PROVIDER_LOCAL_CLI = "local_cli"
+# O mesmo modelo local, servido pelo programa de janela (LM Studio, Ollama,
+# Jan, GPT4All) no servidor `localhost` dele (`local_server`).
+TRANSLATION_PROVIDER_LOCAL_SERVER = "local_server"
 TRANSLATION_PROVIDER_IDS = (TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE,
                             TRANSLATION_PROVIDER_GOOGLE_CLOUD, "anthropic", "openai", "deepseek",
-                            TRANSLATION_PROVIDER_LOCAL_CLI)
+                            TRANSLATION_PROVIDER_LOCAL_CLI, TRANSLATION_PROVIDER_LOCAL_SERVER)
 
 MAIN_WINDOW_DEFAULTS = {
     "source_language": "",
@@ -749,6 +752,11 @@ LLM_DEFAULTS = {
     # de Configuracoes oferece os comandos prontos (`local_cli.PRESETS`).
     "local_cli_model": "",
     "local_cli_command": "",
+    # A IA local pelo servidor do programa de janela (`local_server`): tambem
+    # nasce vazia — a tela oferece os enderecos de LM Studio, Ollama, Jan e
+    # GPT4All, e o botao "Buscar modelos" lista o que o servidor tem.
+    "local_server_model": "",
+    "local_server_url": "",
 }
 
 # As chaves de `LLM_DEFAULTS` que sao NOME DE MODELO de um servico pago — as

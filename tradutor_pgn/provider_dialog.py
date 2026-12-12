@@ -17,7 +17,7 @@ import customtkinter as ctk
 
 from .editor_common import MUTED_TEXT_COLOR
 from .build_provider_policy import provider_enabled
-from .llm_providers import COMMAND_SETTING_KEY, GOOGLE_PROVIDER, PROVIDERS, model_setting_key
+from .llm_providers import COMMAND_SETTING_KEY, GOOGLE_PROVIDER, PROVIDERS, SERVER_URL_SETTING_KEY, model_setting_key
 from .local_cli import CommandError, executable_name, split_command
 from .settings import TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE_CLOUD, TRANSLATION_PROVIDER_LIBRE
 from .window_utils import bring_window_to_front
@@ -109,6 +109,12 @@ class ProviderChoiceDialog:
                     f" — {programa}" if programa else "")
                 texto = f"{spec.label}{detalhe}"
                 falta = "sem comando — Configurações" if not programa else "programa não encontrado"
+            elif spec.kind == "local_http":
+                endereco = self.models.get(SERVER_URL_SETTING_KEY, "")
+                detalhe = f" — modelo {modelo}" if modelo else ""
+                texto = f"{spec.label}{detalhe}"
+                falta = ("sem servidor — Configurações" if not endereco
+                         else "sem modelo — Configurações")
             else:
                 texto = f"{spec.label} — modelo {modelo}"
                 falta = "sem chave — Configurações"

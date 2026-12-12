@@ -42,7 +42,7 @@ from tradutor_pgn.database import (
 )
 from tradutor_pgn.review_quality import QUALITY_HEURISTICS_VERSION
 from tradutor_pgn import api_keys, app_actions, app_config, app_paths, confirm_dialog, settings
-from tradutor_pgn import llm_providers, local_cli, provider_dialog
+from tradutor_pgn import llm_providers, local_cli, local_server, provider_dialog
 from tradutor_pgn import glossary_editor, settings_window
 from tradutor_pgn.editor_common import DESTRUCTIVE_COLOR
 from tradutor_pgn import main_window
@@ -3122,6 +3122,104 @@ class SettingsKeyAndLocalCliTests(MainWindowTestCase):
         )
 
 
+class SettingsLocalServerTests(MainWindowTestCase):
+    """A secao "IA local (interface gráfica)": programa, endereço, modelos e teste."""
+
+    def abre(self):
+        janela = self.app.open_settings_window()
+        self.pump()
+        self.addCleanup(lambda: janela.win.destroy() if janela.win.winfo_exists() else None)
+        return janela
+
+    def espera_botoes(self, janela):
+        for _ in range(100):
+            self.pump()
+            if janela.local_server_test_button.cget("state") == "normal":
+                return
+            time.sleep(0.05)
+        self.fail("os botoes da IA local nao voltaram")
+
+    def gravadas(self):
+        return settings.read_llm_settings(settings.load_settings(settings.default_settings_path()))
+
+    def test_fetch_fills_the_model_list_and_save_writes_address_and_model(self):
+        pedidos = []
+
+        def falso(url, *_a, **_k):
+            pedidos.append(url)
+            return ["google/gemma-3-4b", "hy-mt2-7b"]
+
+        self.patch(local_server, "list_models", falso)
+        janela = self.abre()
+        # Nasce vazia, com o LM Studio sugerido no menu.
+        self.assertEqual(janela.local_server_url_var.get(), "")
+        self.assertEqual(janela.local_server_preset_var.get(), "LM Studio")
+        ollama = local_server.PRESETS[1]
+        janela.local_server_preset_menu.set(ollama.label)
+        janela.apply_local_server_preset(ollama.label)
+        self.assertEqual(janela.local_server_url_var.get(), ollama.url)
+        self.assertIn(ollama.model_example, janela.local_server_note_label.cget("text"))
+
+        janela.local_server_models_button.invoke()
+        self.espera_botoes(janela)
+        self.assertEqual(pedidos, [ollama.url])
+        self.assertEqual(list(janela.local_server_model_box.cget("values")), ["google/gemma-3-4b", "hy-mt2-7b"])
+        self.assertEqual(janela.model_vars["local_server"].get(), "google/gemma-3-4b")
+        self.assertIn("2 modelo(s)", janela.local_server_test_label.cget("text"))
+        self.assertEqual(self.gravadas()["local_server_url"], "", "buscar nao grava")
+
+        janela.model_vars["local_server"].set("hy-mt2-7b")
+        self.assertTrue(janela.save())
+        self.assertEqual(self.gravadas()["local_server_url"], ollama.url)
+        self.assertEqual(self.gravadas()["local_server_model"], "hy-mt2-7b")
+        self.assertEqual(self.abre().local_server_preset_var.get(), ollama.label)
+
+    def test_fetch_with_the_field_empty_uses_the_program_chosen_and_reports_errors(self):
+        def desligado(url, *_a, **_k):
+            raise local_server.ServerError(f"o servidor em {url} não respondeu — ligue o servidor")
+
+        self.patch(local_server, "list_models", desligado)
+        janela = self.abre()
+        janela.local_server_models_button.invoke()
+        self.espera_botoes(janela)
+        self.assertEqual(janela.local_server_url_var.get(), local_server.PRESETS[0].url)
+        self.assertIn("ligue o servidor", janela.local_server_test_label.cget("text"))
+
+    def test_the_model_row_fits_inside_the_section(self):
+        janela = self.abre()
+        janela.show_section(10)
+        botao = janela.local_server_models_button
+        secao = janela.sections[10]
+        self.pump_until(lambda: botao.winfo_width() > 1 and secao.winfo_width() > 1)
+        direita = botao.winfo_rootx() + botao.winfo_width()
+        self.assertLessEqual(direita, secao.winfo_rootx() + secao.winfo_width(),
+                             "o botao Buscar modelos sai da secao")
+
+    def test_an_invalid_address_is_refused_on_save(self):
+        janela = self.abre()
+        janela.local_server_url_var.set("localhost:1234")
+        self.assertFalse(janela.save())
+        self.assertIn("servidor da IA local", janela.status_label.cget("text"))
+        self.assertEqual(self.gravadas()["local_server_url"], "")
+
+    def test_the_test_button_checks_what_is_typed_without_saving(self):
+        pedidos = []
+
+        def falso(provider_id, model, server_url=None, **_k):
+            pedidos.append((provider_id, model, server_url))
+            return True, "servidor ligado; modelo disponível"
+
+        self.patch(settings_window, "check_credentials", falso)
+        janela = self.abre()
+        janela.local_server_url_var.set("http://localhost:1234/v1")
+        janela.model_vars["local_server"].set("hy-mt2-7b")
+        janela.local_server_test_button.invoke()
+        self.espera_botoes(janela)
+        self.assertEqual(pedidos, [("local_server", "hy-mt2-7b", "http://localhost:1234/v1")])
+        self.assertIn("modelo disponível", janela.local_server_test_label.cget("text"))
+        self.assertEqual(self.gravadas()["local_server_model"], "", "testar nao grava")
+
+
 class ProviderDialogTests(MainWindowTestCase):
     """O dialogo do "Iniciar tradução" (ROADMAP 28.7): so com chave, sempre
     com chave, e a escolha nunca e um motor sem chave."""
@@ -3162,6 +3260,24 @@ class ProviderDialogTests(MainWindowTestCase):
         self.assertEqual(d.radios["local_cli"].cget("state"), "normal")
         self.assertIn("lms, modelo hy-mt2-7b", d.radios["local_cli"].cget("text"))
         self.assertEqual(d.choice_var.get(), "local_cli")
+
+    def test_the_local_server_radio_says_what_is_missing(self):
+        def textos(dialogo):
+            return [w.cget("text") for w in dialogo.radios["local_server"].master.winfo_children()
+                    if isinstance(w, provider_dialog.ctk.CTkLabel)]
+
+        sem_servidor = self.dialogo([])
+        self.assertEqual(sem_servidor.radios["local_server"].cget("state"), "disabled")
+        self.assertIn("sem servidor — Configurações", textos(sem_servidor))
+
+        modelos = dict(settings.LLM_DEFAULTS, local_server_url="http://localhost:1234/v1",
+                       local_server_model="google/gemma-3-4b")
+        d = provider_dialog.ProviderChoiceDialog(self.app, ["local_server"], modelos, "local_server")
+        self.pump()
+        self.addCleanup(d.close)
+        self.assertEqual(d.radios["local_server"].cget("state"), "normal")
+        self.assertIn("modelo google/gemma-3-4b", d.radios["local_server"].cget("text"))
+        self.assertEqual(d.choice_var.get(), "local_server")
 
     def test_the_remembered_provider_is_preselected_only_with_a_key(self):
         self.assertEqual(self.dialogo(["openai"], "openai").choice_var.get(), "openai")

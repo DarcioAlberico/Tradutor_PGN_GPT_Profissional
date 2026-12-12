@@ -12,7 +12,7 @@ def test_settings_palette_dispatches_seven_actions_and_rechecks_busy_state():
     editor = SimpleNamespace(libre_test_button=button, btn_test_keys=button, google_quota_save_button=button,
                              win=SimpleNamespace(destroy=lambda: calls.append("close")),
                              **{name: (lambda name=name: calls.append(name)) for name in methods})
-    assert len(settings_commands(editor)) == 16
+    assert len(settings_commands(editor)) == 18
     for item in settings_commands(editor)[:7]:
         assert run_settings_command(editor, item.id) is None
     assert calls == list(methods) + ["close"]
@@ -28,6 +28,6 @@ def test_settings_sections_can_be_reached_from_palette():
     button = SimpleNamespace(cget=lambda _: "normal")
     window = SimpleNamespace(libre_test_button=button, btn_test_keys=button,
                              google_quota_save_button=button, show_section=calls.append)
-    for number in (0, 1, 2, 3, 4, 6, 7):
+    for number in (0, 1, 2, 3, 4, 6, 7, 9, 10):
         assert run_settings_command(window, f"section_{number}") is None
-    assert calls == [0, 1, 2, 3, 4, 6, 7]
+    assert calls == [0, 1, 2, 3, 4, 6, 7, 9, 10]

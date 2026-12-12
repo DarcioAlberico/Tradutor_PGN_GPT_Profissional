@@ -38,11 +38,12 @@ from .google_cooldown import (
     MAX_REQUESTS_PER_DAY,
     MAX_REQUESTS_PER_MINUTE,
 )
-from . import local_cli
+from . import local_cli, local_server
 from .llm_providers import (
     API_PROVIDERS,
     COMMAND_SETTING_KEY,
     PROVIDERS,
+    SERVER_URL_SETTING_KEY,
     anthropic_sdk_available,
     check_credentials,
     model_setting_key,
@@ -60,6 +61,7 @@ from .settings import (
     MIN_WRAP_COLUMNS,
     OUTPUT_KEY,
     TRANSLATION_PROVIDER_LOCAL_CLI,
+    TRANSLATION_PROVIDER_LOCAL_SERVER,
     WRITING_KEY,
     WRITING_RULE_NAMES,
     change_disabled_writing_rules,
@@ -183,6 +185,7 @@ class SettingsWindow:
         self.build_libre_section()
         self.build_google_cloud_section()
         self.build_local_cli_section()
+        self.build_local_server_section()
         self.build_data_dir_section()
         self.build_google_quota_section()
         self.build_writing_section()
@@ -775,6 +778,180 @@ class SettingsWindow:
         except tk.TclError:
             pass
 
+    def build_local_server_section(self):
+        """A IA local pelo programa de janela: LM Studio, Ollama, Jan, GPT4All.
+
+        Sem chave e sem linha de comando. O programa liga um servidor em
+        `localhost` (o protocolo da OpenAI); o menu "Programa" preenche o
+        endereco de cada um, "Buscar modelos" pergunta ao servidor o que ele
+        tem e enche a lista, e "Testar" confere servidor e modelo sem gravar.
+        """
+        pid = TRANSLATION_PROVIDER_LOCAL_SERVER
+        frame = self.section(10, PROVIDERS[pid].label)
+        frame.columnconfigure(1, weight=1)
+
+        self.local_server_url_var = tk.StringVar(value=self.llm[SERVER_URL_SETTING_KEY])
+        self.model_vars[pid] = tk.StringVar(value=self.llm[model_setting_key(pid)])
+        rotulos = [p.label for p in local_server.PRESETS] + [local_server.CUSTOM_PRESET_LABEL]
+        self.local_server_preset_var = tk.StringVar(
+            value=(local_server.preset_for_url(self.llm[SERVER_URL_SETTING_KEY])
+                   if self.llm[SERVER_URL_SETTING_KEY] else local_server.PRESETS[0].label)
+        )
+
+        ctk.CTkLabel(frame, text="Programa", anchor="w").grid(row=1, column=0, padx=10, pady=4, sticky="w")
+        self.local_server_preset_menu = ctk.CTkOptionMenu(
+            frame, values=rotulos, variable=self.local_server_preset_var,
+            command=self.apply_local_server_preset, width=200,
+        )
+        self.local_server_preset_menu.grid(row=1, column=1, padx=10, pady=4, sticky="w")
+
+        ctk.CTkLabel(frame, text="Endereço do servidor", anchor="w").grid(
+            row=2, column=0, padx=10, pady=4, sticky="w")
+        endereco = ctk.CTkEntry(
+            frame, textvariable=self.local_server_url_var,
+            placeholder_text=local_server.PRESETS[0].url,
+        )
+        endereco.grid(row=2, column=1, padx=10, pady=4, sticky="ew")
+        self.controls[(LLM_KEY, SERVER_URL_SETTING_KEY)] = endereco
+
+        ctk.CTkLabel(frame, text="Modelo", anchor="w").grid(row=3, column=0, padx=10, pady=4, sticky="w")
+        linha_modelo = ctk.CTkFrame(frame, fg_color="transparent")
+        linha_modelo.grid(row=3, column=1, padx=10, pady=4, sticky="w")
+        atual = self.llm[model_setting_key(pid)]
+        self.local_server_model_box = ctk.CTkComboBox(
+            linha_modelo, variable=self.model_vars[pid], width=300,
+            values=[atual] if atual else [],
+        )
+        self.local_server_model_box.pack(side=tk.LEFT)
+        self.controls[(LLM_KEY, model_setting_key(pid))] = self.local_server_model_box
+        self.local_server_models_button = ctk.CTkButton(
+            linha_modelo, text="Buscar modelos", width=130, command=self.fetch_local_server_models,
+        )
+        self.local_server_models_button.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.local_server_test_button = ctk.CTkButton(
+            frame, text="Testar servidor e modelo", command=self.test_local_server,
+        )
+        self.local_server_test_button.grid(row=4, column=0, padx=10, pady=(6, 4), sticky="w")
+        self.local_server_test_label = ctk.CTkLabel(
+            frame, text="", anchor="w", justify=tk.LEFT, wraplength=self.HINT_WRAP)
+        self.local_server_test_label.grid(row=5, column=0, columnspan=2, padx=10, sticky="ew")
+        self.local_server_note_label = ctk.CTkLabel(
+            frame, text=self._local_server_note(), anchor="w", justify=tk.LEFT,
+            wraplength=self.HINT_WRAP, text_color=MUTED_TEXT_COLOR,
+        )
+        self.local_server_note_label.grid(row=6, column=0, columnspan=2, padx=10, sticky="ew")
+        self.hint(frame, 7, (
+            "Para quem usa o programa pela janela: o LM Studio, o Ollama, o Jan e o GPT4All "
+            "ligam um servidor neste computador, e a tradução conversa com ele — sem linha de "
+            "comando, sem chave e sem custo por token. Deixe o programa aberto com o servidor "
+            "ligado enquanto traduz. O tempo depende do modelo e da máquina; modelos pequenos "
+            "(até 4B) erram mais, e o lote é dividido e tentado de novo sozinho."
+        ))
+
+    def _local_server_note(self):
+        rotulo = self.local_server_preset_var.get()
+        for preset in local_server.PRESETS:
+            if preset.label == rotulo:
+                return f"Exemplo de modelo: {preset.model_example}. {preset.note}"
+        return "Qualquer servidor que fale o protocolo da OpenAI (/v1/chat/completions)."
+
+    def apply_local_server_preset(self, rotulo):
+        """O menu "Programa": preenche o endereco do servidor daquele programa."""
+        for preset in local_server.PRESETS:
+            if preset.label == rotulo:
+                self.local_server_url_var.set(preset.url)
+                break
+        try:
+            self.local_server_note_label.configure(text=self._local_server_note())
+        except tk.TclError:
+            pass
+
+    def _local_server_url(self):
+        """O endereco digitado, ou o do programa escolhido quando o campo esta vazio."""
+        digitado = self.local_server_url_var.get().strip()
+        if digitado:
+            return digitado
+        for preset in local_server.PRESETS:
+            if preset.label == self.local_server_preset_var.get():
+                self.local_server_url_var.set(preset.url)
+                return preset.url
+        return ""
+
+    def _run_local_server_job(self, trabalho, mensagem, ao_terminar):
+        """`trabalho()` numa thread; `ao_terminar(resultado)` de volta na interface."""
+        resultados = queue.Queue()
+        for botao in (self.local_server_models_button, self.local_server_test_button):
+            botao.configure(state="disabled")
+        self.local_server_test_label.configure(text=mensagem, text_color=MUTED_TEXT_COLOR)
+
+        def run():
+            try:
+                resultados.put(trabalho())
+            except Exception as exc:
+                resultados.put(exc)
+
+        def poll():
+            try:
+                resultado = resultados.get_nowait()
+            except queue.Empty:
+                try:
+                    self.win.after(100, poll)
+                except tk.TclError:
+                    pass
+                return
+            try:
+                for botao in (self.local_server_models_button, self.local_server_test_button):
+                    botao.configure(state="normal")
+                ao_terminar(resultado)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+        self.win.after(100, poll)
+
+    def fetch_local_server_models(self):
+        """Pergunta ao servidor os modelos que ele tem e enche a lista; nada é gravado."""
+        endereco = self._local_server_url()
+
+        def ao_terminar(resultado):
+            if isinstance(resultado, Exception):
+                self.local_server_test_label.configure(
+                    text=f"Não foi possível listar os modelos: {resultado}", text_color=ERROR_TEXT_COLOR)
+                return
+            modelos = resultado
+            self.local_server_model_box.configure(values=modelos)
+            var = self.model_vars[TRANSLATION_PROVIDER_LOCAL_SERVER]
+            if modelos and var.get().strip() not in modelos:
+                var.set(modelos[0])
+            if modelos:
+                texto = f"{len(modelos)} modelo(s) no servidor. Escolha um na lista e salve."
+                cor = OK_TEXT_COLOR
+            else:
+                texto = "O servidor está ligado, mas não tem nenhum modelo — baixe um no programa."
+                cor = ERROR_TEXT_COLOR
+            self.local_server_test_label.configure(text=texto, text_color=cor)
+
+        self._run_local_server_job(
+            lambda: local_server.list_models(endereco), "Perguntando ao servidor…", ao_terminar)
+
+    def test_local_server(self):
+        """Confere servidor e modelo fora da thread da interface; nada é gravado."""
+        endereco = self._local_server_url()
+        modelo = self.model_vars[TRANSLATION_PROVIDER_LOCAL_SERVER].get().strip()
+
+        def ao_terminar(resultado):
+            if isinstance(resultado, Exception):
+                ok, texto = False, f"Não foi possível testar o servidor: {resultado}"
+            else:
+                ok, texto = resultado
+            self.local_server_test_label.configure(
+                text=texto, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
+
+        self._run_local_server_job(
+            lambda: check_credentials(TRANSLATION_PROVIDER_LOCAL_SERVER, modelo, server_url=endereco),
+            "Testando o servidor…", ao_terminar)
+
     def test_google_cloud_key(self):
         """Consulta só a lista de idiomas, fora da thread da interface; o que
         está digitado vale para o teste, sem gravar."""
@@ -1077,6 +1254,13 @@ class SettingsWindow:
             libre_url = validate_url(self.libre_url_var.get())
         except (ValueError, TypeError):
             return None, "Informe um endereço LibreTranslate HTTP(S) válido, sem credenciais."
+        servidor_local = self.local_server_url_var.get().strip()
+        if servidor_local:
+            try:
+                servidor_local = local_server.normalize_url(servidor_local)
+            except local_server.ServerError:
+                return None, ("Informe um endereço HTTP(S) válido para o servidor da IA local "
+                              "(ex.: http://localhost:1234/v1).")
         return {
             "libretranslate": {"url": libre_url},
             OUTPUT_KEY: {
@@ -1091,6 +1275,7 @@ class SettingsWindow:
                     for pid, var in self.model_vars.items()
                 },
                 COMMAND_SETTING_KEY: " ".join(self.local_cli_command_var.get().split()),
+                SERVER_URL_SETTING_KEY: servidor_local,
             },
             WRITING_KEY: {key: value for key, value in self.writing_values().items()
                           if key != "visible_categories" and value != self.writing[key]},

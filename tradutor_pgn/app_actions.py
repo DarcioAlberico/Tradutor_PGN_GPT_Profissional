@@ -51,6 +51,7 @@ from .settings import (
     TRANSLATION_PROVIDER_DEEP,
     TRANSLATION_PROVIDER_LIBRE,
     TRANSLATION_PROVIDER_LOCAL_CLI,
+    TRANSLATION_PROVIDER_LOCAL_SERVER,
     load_settings,
     read_llm_settings,
     write_main_window_settings,
@@ -492,6 +493,9 @@ def choose_translation_provider(app):
         if escolhido == TRANSLATION_PROVIDER_LOCAL_CLI:
             # O aviso da IA local nomeia o PROGRAMA que vai receber o texto.
             endereco = read_llm_settings(settings)["local_cli_command"]
+        elif escolhido == TRANSLATION_PROVIDER_LOCAL_SERVER:
+            # E o do servidor, o ENDERECO que vai receber o texto.
+            endereco = read_llm_settings(settings)["local_server_url"]
         else:
             endereco = config.get("url", DEFAULT_URL)
         try:

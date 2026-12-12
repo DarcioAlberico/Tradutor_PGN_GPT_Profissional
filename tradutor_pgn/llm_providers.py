@@ -30,6 +30,7 @@ por 40 requisicoes que ninguem vai atender.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import dataclass, field
 from collections.abc import Sequence
@@ -37,7 +38,7 @@ from typing import Any, Protocol
 
 import requests
 
-from . import local_cli
+from . import local_cli, local_server
 from .api_keys import load_api_key, mask_api_key
 from .llm_prompt import (
     ESQUEMA_DO_LOTE,
@@ -50,7 +51,7 @@ from .llm_prompt import (
 from .provider_privacy import PROVIDER_ENDPOINTS
 from .settings import (LLM_DEFAULTS, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
                        TRANSLATION_PROVIDER_IDS, TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_LOCAL_CLI,
-                       load_settings, read_llm_settings)
+                       TRANSLATION_PROVIDER_LOCAL_SERVER, load_settings, read_llm_settings)
 from .translation_api import RETRYABLE_STATUS, CancelFlag, LogMessage, retry_delay_seconds
 
 GOOGLE_PROVIDER = TRANSLATION_PROVIDER_GOOGLE
@@ -82,12 +83,17 @@ class ProviderSpec:
     label: str
     env_var: str
     default_model: str
-    kind: str  # "anthropic" | "openai" | "cli"
+    kind: str  # "anthropic" | "openai" | "cli" | "local_http"
     base_url: str = ""
     # O nome do campo de limite de saida no `chat/completions`: a OpenAI
     # aposentou `max_tokens` nos modelos novos; a DeepSeek ainda o usa.
     max_tokens_field: str = "max_tokens"
     console_url: str = ""
+
+    @property
+    def is_local(self) -> bool:
+        """O modelo roda NESTE computador: sem chave, sem custo por token."""
+        return self.kind in ("cli", "local_http")
 
 
 PROVIDERS: dict[str, ProviderSpec] = {
@@ -128,14 +134,25 @@ PROVIDERS: dict[str, ProviderSpec] = {
         default_model=LLM_DEFAULTS["local_cli_model"],
         kind="cli",
     ),
+    # O mesmo modelo local, servido pelo programa de janela (LM Studio, Ollama,
+    # Jan, GPT4All) no `localhost` dele, pelo protocolo da OpenAI (ver
+    # `local_server`). Sem chave e sem linha de comando.
+    TRANSLATION_PROVIDER_LOCAL_SERVER: ProviderSpec(
+        id=TRANSLATION_PROVIDER_LOCAL_SERVER,
+        label="IA local (interface gráfica: LM Studio, Ollama, Jan)",
+        env_var="",
+        default_model=LLM_DEFAULTS["local_server_model"],
+        kind="local_http",
+    ),
 }
 PROVIDER_ORDER = tuple(PROVIDERS)
 # Os que se usam com chave de API — a secao "Modelos de linguagem" da tela de
 # Configuracoes e o "Testar chaves" so tratam destes.
 API_PROVIDERS: dict[str, ProviderSpec] = {
-    pid: spec for pid, spec in PROVIDERS.items() if spec.kind != "cli"
+    pid: spec for pid, spec in PROVIDERS.items() if not spec.is_local
 }
 COMMAND_SETTING_KEY = "local_cli_command"
+SERVER_URL_SETTING_KEY = "local_server_url"
 # O arquivo de configuracoes valida o motor gravado sem importar este modulo;
 # as duas listas tem de dizer o mesmo.
 assert (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD,
@@ -175,6 +192,12 @@ def configured_providers() -> list[str]:
     llm = read_llm_settings(load_settings())
     if local_cli.command_available(llm[COMMAND_SETTING_KEY], llm[model_setting_key(TRANSLATION_PROVIDER_LOCAL_CLI)]):
         configurados.append(TRANSLATION_PROVIDER_LOCAL_CLI)
+    # O servidor local esta "configurado" com endereco e modelo gravados. Nao
+    # se pergunta ao servidor aqui: o dialogo abre na thread da interface, e no
+    # Windows uma porta fechada em localhost demora ~2 s para recusar. Quem
+    # confere se ele esta ligado e `build_translator`, ao iniciar.
+    if llm[SERVER_URL_SETTING_KEY] and llm[model_setting_key(TRANSLATION_PROVIDER_LOCAL_SERVER)]:
+        configurados.append(TRANSLATION_PROVIDER_LOCAL_SERVER)
     return configurados
 
 
@@ -242,12 +265,17 @@ class LLMTranslator:
         automatic_rules: list[Any] | None = None,
         suggestion_rules: list[Any] | None = None,
         command: str = "",
+        server_url: str = "",
     ) -> None:
         self.spec = spec
         self.model = model or spec.default_model
         self.api_key = api_key
         # So a IA local usa: o modelo de comando, com `{modelo}` (ver `local_cli`).
         self.command = command
+        # So a IA local pelo servidor usa: o endereco `.../v1` do programa.
+        self.server_url = server_url
+        # O esquema do lote vai como `json_schema` ate o servidor recusar (400).
+        self._server_schema = True
         self.source_language = source_language
         self.target_language = target_language
         self.suggestion_rules = list(suggestion_rules or [])
@@ -264,6 +292,16 @@ class LLMTranslator:
         # a resposta vem daqui, sem requisicao (ver `_translate_parts`).
         self._divided: dict[str, str] = {}
 
+    def forget(self, text: str) -> None:
+        """Esquece a resposta do lote para `text`: o proximo pedido vai ao modelo.
+
+        E o reenvio do portao de ancoras (T6) no worker: o comentario cujo
+        lance o modelo reescreveu volta sozinho para uma segunda chance, e sem
+        isto `translate_batch` o atendia da memoria do lote com a MESMA
+        traducao recusada — as "duas tentativas" eram uma so.
+        """
+        self._divided.pop(text, None)
+
     # ------------------------------------------------------------ identidade
 
     @property
@@ -278,6 +316,8 @@ class LLMTranslator:
                 f"Motor: {self.spec.label}, modelo {self.model or '(o do comando)'}, "
                 f"comando: {self.command}"
             )
+        if self.spec.kind == "local_http":
+            return f"Motor: {self.spec.label}, modelo {self.model}, servidor {self.server_url}"
         return (
             f"Motor: {self.spec.label}, modelo {self.model}, "
             f"chave {mask_api_key(self.api_key)}."
@@ -324,8 +364,9 @@ class LLMTranslator:
         if len(contextos) != len(partes):
             contextos = [("", "")] * len(partes)
         if len(partes) == 1 and partes[0] in self._divided:
-            # Ja saiu certo de uma das metades do ultimo lote dividido.
-            return [self._divided[partes[0]]]
+            # Ja saiu certo de uma das metades do ultimo lote dividido. Uma vez
+            # so: um segundo pedido do mesmo texto e um reenvio de verdade.
+            return [self._divided.pop(partes[0])]
         if len(partes) > 1:
             self._divided = {}
         traduzidas = self._translate_parts(partes, contextos, log_message, cancel_flag)
@@ -402,6 +443,8 @@ class LLMTranslator:
             return self._call_anthropic(mensagem, log_message)
         if self.spec.kind == "cli":
             return self._call_cli(mensagem, log_message, cancel_flag)
+        if self.spec.kind == "local_http":
+            return self._call_local_server(mensagem, log_message, cancel_flag)
         return self._call_chat_completions(mensagem, log_message, cancel_flag)
 
     # ------------------------------------------------------------- IA local
@@ -461,6 +504,121 @@ class LLMTranslator:
             )
             return None, REASON_CUT
         return json_do_lote, REASON_OK
+
+    # ------------------------------------------------- IA local (servidor)
+
+    def _post_cancelable(
+        self, url: str, corpo: dict[str, Any], cancel_flag: CancelFlag | None
+    ) -> tuple[requests.Response | None, BaseException | None, bool]:
+        """`(resposta, erro, cancelado)`: o POST numa thread, vigiando o cancelar.
+
+        Um lote num modelo local leva minutos, e o "Cancelar" nao pode esperar
+        por ele: a thread fica para tras (daemon) e a resposta, quando vier, e
+        descartada.
+        """
+        caixa: dict[str, Any] = {}
+
+        def enviar() -> None:
+            try:
+                caixa["resposta"] = self._http().post(
+                    url, json=corpo, timeout=local_server.REQUEST_TIMEOUT, allow_redirects=False
+                )
+            except BaseException as exc:  # noqa: BLE001 - devolvido a quem chamou
+                caixa["erro"] = exc
+
+        fio = threading.Thread(target=enviar, daemon=True)
+        fio.start()
+        while fio.is_alive():
+            fio.join(0.2)
+            if cancel_flag is not None and cancel_flag.is_set() and fio.is_alive():
+                return None, None, True
+        return caixa.get("resposta"), caixa.get("erro"), False
+
+    def _call_local_server(
+        self, mensagem: str, log_message: LogMessage | None, cancel_flag: CancelFlag | None
+    ) -> tuple[str | None, str]:
+        """O lote pelo servidor local do programa de janela (ver `local_server`).
+
+        Como na linha de comando, uma resposta sem o JSON do lote, ou que
+        estourou o prazo, e tratada como CORTADA: o lote e dividido ao meio e
+        tentado de novo (B1) — o que um modelo pequeno precisa.
+        """
+        url = f"{self.server_url}/chat/completions"
+        tentativa = 0
+        while tentativa < MAX_ATTEMPTS:
+            tentativa += 1
+            if cancel_flag is not None and cancel_flag.is_set():
+                return None, REASON_ERROR
+            corpo: dict[str, Any] = {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": "\n\n".join(self.system_blocks)},
+                    {"role": "user", "content": mensagem},
+                ],
+                # Traducao nao e criacao: pouca variacao, menos invencao.
+                "temperature": 0.2,
+                "stream": False,
+            }
+            if self._server_schema:
+                corpo["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {"name": "lote", "strict": True, "schema": ESQUEMA_DO_LOTE},
+                }
+            self.usage.requests += 1
+            resposta, erro, cancelado = self._post_cancelable(url, corpo, cancel_flag)
+            if cancelado:
+                return None, REASON_ERROR
+            if isinstance(erro, requests.Timeout):
+                self._failure(
+                    f"o servidor local não respondeu em {local_server.REQUEST_TIMEOUT} s", log_message
+                )
+                return None, REASON_CUT
+            if erro is not None or resposta is None:
+                if tentativa < MAX_ATTEMPTS:
+                    time.sleep(retry_delay_seconds(tentativa))
+                    continue
+                self._failure(local_server._not_running(self.server_url), log_message)
+                return None, REASON_ERROR
+            status = resposta.status_code
+            if status == 400 and self._server_schema:
+                # Servidor que nao conhece `json_schema`: o resto da execucao
+                # vai sem o formato, e o JSON e garimpado da resposta.
+                self._server_schema = False
+                if log_message:
+                    log_message(
+                        "  - IA local: o servidor recusou o formato JSON do lote (HTTP 400); "
+                        "seguindo sem ele."
+                    )
+                tentativa -= 1
+                continue
+            if status == 404:
+                self._fatal(
+                    f"o servidor em {self.server_url} não tem o modelo '{self.model}'", log_message
+                )
+                return None, REASON_ERROR
+            if status in RETRYABLE_STATUS and tentativa < MAX_ATTEMPTS:
+                time.sleep(retry_delay_seconds(tentativa, status))
+                continue
+            if status != 200:
+                detalhe = local_cli.error_tail(getattr(resposta, "text", "") or "")
+                self._failure(
+                    f"o servidor local respondeu HTTP {status}" + (f": {detalhe}" if detalhe else ""),
+                    log_message,
+                )
+                return None, REASON_ERROR
+            conteudo, motivo = self._parse_chat_completion(resposta, log_message)
+            if conteudo is None:
+                return None, motivo
+            json_do_lote = local_cli.extract_batch_json(conteudo)
+            if json_do_lote is None:
+                self._failure(
+                    "a IA local não devolveu o JSON do lote: "
+                    + (local_cli.error_tail(conteudo) or "resposta vazia"),
+                    log_message,
+                )
+                return None, REASON_CUT
+            return json_do_lote, REASON_OK
+        return None, REASON_ERROR
 
     # ------------------------------------------------------------- anthropic
 
@@ -641,6 +799,7 @@ def check_credentials(
     session: ChatClient | None = None,
     client: Any = None,
     command: str | None = None,
+    server_url: str | None = None,
 ) -> tuple[bool, str]:
     """`(ok, texto)`: a chave e o nome do modelo, conferidos por uma requisicao
     GRATUITA — a API de modelos do provedor, que nao gera tokens.
@@ -660,6 +819,9 @@ def check_credentials(
     if spec.kind == "cli":
         comando = command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
         return local_cli.check_command(comando, model)
+    if spec.kind == "local_http":
+        endereco = server_url if server_url is not None else read_llm_settings(load_settings())[SERVER_URL_SETTING_KEY]
+        return local_server.check_server(endereco, model, session)
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         return False, "sem chave para testar"
@@ -738,6 +900,8 @@ def build_translator(
     suggestion_rules: list[Any] | None = None,
     api_key: str | None = None,
     command: str | None = None,
+    server_url: str | None = None,
+    session: Any = None,
 ) -> LLMTranslator:
     """O provedor pronto, ou `ValueError`/`LookupError` dizendo o que falta.
 
@@ -760,6 +924,30 @@ def build_translator(
             spec, model, "", source_language, target_language,
             automatic_rules, suggestion_rules, command=comando,
         )
+    if spec.kind == "local_http":
+        endereco = server_url if server_url is not None else read_llm_settings(load_settings())[SERVER_URL_SETTING_KEY]
+        try:
+            base = local_server.normalize_url(endereco)
+        except local_server.ServerError as exc:
+            raise LookupError(f"IA local: {exc}") from exc
+        modelo = (model or "").strip()
+        if not modelo:
+            raise LookupError("IA local: escolha o modelo em Configurações")
+        # Confere ANTES de iniciar: com o servidor desligado, cada lote
+        # falharia sozinho ate o disjuntor parar a execucao.
+        try:
+            disponiveis = local_server.list_models(base, session)
+        except local_server.ServerError as exc:
+            raise LookupError(f"IA local: {exc}") from exc
+        if disponiveis and modelo not in disponiveis:
+            raise LookupError(f"IA local: o servidor em {base} não tem o modelo '{modelo}'")
+        tradutor = LLMTranslator(
+            spec, modelo, "", source_language, target_language,
+            automatic_rules, suggestion_rules, server_url=base,
+        )
+        if session is not None:
+            tradutor._client = session
+        return tradutor
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         raise LookupError(f"sem chave de API para {spec.label}")

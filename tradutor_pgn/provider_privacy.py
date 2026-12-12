@@ -66,6 +66,29 @@ def notice_for(provider, endpoint=None):
             "máquina; se for o cliente de um serviço na nuvem, os dados vão para esse serviço, "
             "conforme os termos dele.",
         )
+    if provider == "local_server":
+        # O consentimento vale para o ENDERECO: trocar de programa (outra
+        # porta) ou de maquina pergunta de novo; trocar so o modelo, nao.
+        from .local_server import ServerError, is_local, normalize_url
+        try:
+            endpoint = normalize_url(endpoint or "")
+        except ServerError as exc:
+            raise ValueError(str(exc)) from exc
+        identity = hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
+        if is_local(endpoint):
+            onde = ("O servidor está neste computador: se o programa roda o modelo aqui "
+                    "(LM Studio, Ollama, Jan, GPT4All), nada sai da máquina.")
+        else:
+            onde = ("ATENÇÃO: este endereço NÃO é deste computador — os dados vão pela rede "
+                    "até essa máquina, e a política é a de quem a opera.")
+            if endpoint.lower().startswith("http://"):
+                onde += " O endereço usa HTTP: o texto trafega sem criptografia."
+        return PrivacyNotice(
+            f"privacy-v1:local_server:{identity}", endpoint, None,
+            f"O servidor {endpoint} receberá os comentários a traduzir, os idiomas, trechos de "
+            "contexto dos lances, todas as regras automáticas do glossário para o par de "
+            f"idiomas e as sugestões do glossário que coincidam com o lote. {onde}",
+        )
     if provider not in _LLM_POLICIES:
         raise ValueError("Provedor desconhecido")
     label, endpoint, policy = _LLM_POLICIES[provider]
