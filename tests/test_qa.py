@@ -227,6 +227,34 @@ class ReviewQualityTests(unittest.TestCase):
         )
         self.assertEqual(evaluate_translation_quality("Checkmate threat", "Ameaça de mate"), [])
 
+    def test_generic_warnings_come_in_a_fixed_order(self):
+        self.assertEqual(
+            evaluate_translation_quality("a" * 40, "b" * 120 + " ||| {x} �"),
+            [
+                "Contém chaves { } que podem interferir no comentário PGN.",
+                "Tradução muito longa em relação ao original.",
+                "Contém U+FFFD: bytes perdidos na leitura do arquivo de origem.",
+                "Contém separador de lote (|||) adicional em relação ao original.",
+            ],
+        )
+        self.assertEqual(
+            evaluate_translation_quality("Same {text} here", "same {TEXT} here"),
+            ["Tradução igual ao original.", "Contém chaves { } que podem interferir no comentário PGN."],
+        )
+        self.assertEqual(
+            evaluate_translation_quality("first ||| second", "primeiro segundo"),
+            ["Separador de lote (|||) presente no original está ausente ou incompleto na tradução."],
+        )
+
+    def test_proportion_limits_are_exclusive(self):
+        curta = ["Tradução muito curta em relação ao original."]
+        longa = ["Tradução muito longa em relação ao original."]
+        self.assertEqual(evaluate_translation_quality("a" * 40, "b" * 13), curta)
+        self.assertEqual(evaluate_translation_quality("a" * 40, "b" * 14), [])
+        self.assertEqual(evaluate_translation_quality("a" * 40, "b" * 100), [])
+        self.assertEqual(evaluate_translation_quality("a" * 40, "b" * 101), longa)
+        self.assertEqual(evaluate_translation_quality("a" * 39, "b"), [])
+
     def test_find_first_quality_warning(self):
         rows = [
             (1, "Checkmate threat", "Ameaça de mate", 0),

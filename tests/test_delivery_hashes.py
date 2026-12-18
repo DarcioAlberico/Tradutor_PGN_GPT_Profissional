@@ -123,3 +123,20 @@ def test_build_keeps_previous_metadata_when_sbom_export_fails(tmp_path, monkeypa
     with pytest.raises(RuntimeError, match="exportação"):
         module.main([])
     assert hashes.read_text(encoding="utf-8") == "previous"
+
+
+@pytest.mark.parametrize("names", [[], ["a.exe", "A.EXE"], ["a\nb.exe"], ["a\rb.exe"], ["SHA256SUMS.txt"]])
+def test_checksums_refuse_invalid_delivery_names(tmp_path, names):
+    from tradutor_pgn.delivery_hashes import write_checksums
+    paths = []
+    for index, name in enumerate(names):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        paths.append(folder / name)
+    result = tmp_path / "SHA256SUMS.txt"
+    if names == ["SHA256SUMS.txt"]:
+        paths = [result]
+    result.write_text("previous", encoding="utf-8")
+    with pytest.raises(ValueError, match="inválidos"):
+        write_checksums(paths, result)
+    assert result.read_text(encoding="utf-8") == "previous"

@@ -190,6 +190,41 @@ def _writing_book_snapshot(conn: sqlite3.Connection, source_file: str,
     return rows, occurrences
 
 
+def _shared_with_other_book(occurrences: Sequence[Row], comment_id: int, source_file: str) -> bool:
+    return any(o[0] == comment_id and o[1] != source_file for o in occurrences)
+
+
+def _draft_or_saved_text(draft: tuple[int, int, str] | None, comment_id: int,
+                         revision: int, saved_text: str) -> str:
+    if draft is None or comment_id != draft[0]:
+        return saved_text
+    if revision != draft[1]:
+        raise WritingConflictError("A tradução mudou. Recarregue antes de criar outra prévia.")
+    return draft[2]
+
+
+def _replacement_rows(
+    snapshot: Sequence[Row], occurrences: Sequence[Row], source_file: str, target_language: str,
+    original: str, replacement: str, glossary_terms: frozenset[str],
+    draft: tuple[int, int, str] | None,
+) -> list[WritingReplacementRow]:
+    from .editor_common import identical_writing_spans
+    from .writing_types import WritingRequest
+
+    rows = []
+    for comment_id, revision, saved_text, source_text in snapshot:
+        text = _draft_or_saved_text(draft, comment_id, revision, saved_text)
+        spans = identical_writing_spans(WritingRequest(
+            text, revision, target_language, source_text or "", glossary_terms,
+        ), original)
+        if not spans or original == replacement:
+            continue
+        if _shared_with_other_book(occurrences, comment_id, source_file):
+            raise WritingConflictError("Há traduções compartilhadas com outro livro. O lote não pode alterar essas traduções; nada foi aplicado.")
+        rows.append(WritingReplacementRow(comment_id, revision, saved_text, text, source_text or "", spans))
+    return rows
+
+
 def preview_identical_replacements(
     conn: sqlite3.Connection, source_file: str, target_language: str,
     original: str, replacement: str, *, glossary_terms: frozenset[str] = frozenset(),
@@ -200,9 +235,6 @@ def preview_identical_replacements(
     draft is (record ID, loaded revision, editor text). No write happens here.
     Shared translations cannot be edited within a single-book operation.
     """
-    from .editor_common import identical_writing_spans
-    from .writing_types import WritingRequest
-
     if not source_file or not original:
         raise ValueError("Selecione um livro e uma ocorrência para criar a prévia.")
     source_file = os.path.abspath(source_file)
@@ -213,27 +245,48 @@ def preview_identical_replacements(
         conn.execute("BEGIN")
     try:
         snapshot, occurrences = _writing_book_snapshot(conn, source_file, target_language)
-        rows = []
         if draft is not None and not any(row[0] == draft[0] for row in snapshot):
             raise WritingConflictError("A linha aberta não pertence mais ao livro.")
-        for comment_id, revision, saved_text, source_text in snapshot:
-            text = saved_text
-            if draft is not None and comment_id == draft[0]:
-                if revision != draft[1]:
-                    raise WritingConflictError("A tradução mudou. Recarregue antes de criar outra prévia.")
-                text = draft[2]
-            spans = identical_writing_spans(WritingRequest(
-                text, revision, target_language, source_text or "", glossary_terms,
-            ), original)
-            if spans and original != replacement:
-                if any(o[0] == comment_id and o[1] != source_file for o in occurrences):
-                    raise WritingConflictError("Há traduções compartilhadas com outro livro. O lote não pode alterar essas traduções; nada foi aplicado.")
-                rows.append(WritingReplacementRow(comment_id, revision, saved_text, text, source_text or "", spans))
+        rows = _replacement_rows(snapshot, occurrences, source_file, target_language,
+                                 original, replacement, glossary_terms, draft)
         return WritingReplacementPreview(source_file, target_language, original, replacement,
                                           glossary_terms, snapshot, occurrences, tuple(rows))
     finally:
         if own_transaction:
             conn.rollback()
+
+
+def _revalidated_updates(preview: WritingReplacementPreview) -> list[tuple[WritingReplacementRow, str]]:
+    """O texto novo de cada linha da previa, que ainda tem de bater com o retrato."""
+    from .editor_common import replace_writing_spans
+    from .writing_types import WritingRequest
+
+    expected = {row[0]: row for row in preview.snapshot}
+    updates = []
+    seen = set()
+    for row in preview.rows:
+        if (row.comment_id in seen or expected.get(row.comment_id) != (
+                row.comment_id, row.revision, row.saved_text, row.source_text)
+                or _shared_with_other_book(preview.occurrences, row.comment_id, preview.source_file)):
+            raise WritingConflictError("Prévia divergente; nada foi aplicado.")
+        seen.add(row.comment_id)
+        request = WritingRequest(row.text, row.revision, preview.target_language,
+                                 row.source_text, preview.glossary_terms)
+        updates.append((row, replace_writing_spans(request, row.spans, preview.original, preview.replacement)))
+    if not updates:
+        raise ValueError("Nenhuma ocorrência para aplicar.")
+    return updates
+
+
+def _write_bulk_rows(cursor: sqlite3.Cursor, preview: WritingReplacementPreview,
+                     updates: list[tuple[WritingReplacementRow, str]], operation_id: str) -> None:
+    for row, updated in updates:
+        _write_bulk_translation(cursor, row.comment_id, updated, "writing_bulk", operation_id)
+        revision = cursor.execute("SELECT writing_revision FROM comments WHERE id = ?", (row.comment_id,)).fetchone()[0]
+        occurrences = [o for o in preview.occurrences if o[0] == row.comment_id]
+        cursor.execute("INSERT INTO writing_bulk_rows (operation_id, comment_id, before_text, after_text, applied_revision, source_file, occurrences, previous_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                       (operation_id, row.comment_id, row.saved_text, updated, revision,
+                        preview.source_file, json.dumps(occurrences), row.revision))
 
 
 def apply_identical_replacements(
@@ -246,38 +299,15 @@ def apply_identical_replacements(
     The guard must fail without waiting and stay held through commit; no UI
     or controller lock may be acquired while it is held.
     """
-    from .editor_common import replace_writing_spans
-    from .writing_types import WritingRequest
-
     if conn.in_transaction:
         raise ValueError("writing operation requires its own transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
         if _writing_book_snapshot(conn, preview.source_file, preview.target_language) != (preview.snapshot, preview.occurrences):
             raise WritingConflictError("O livro mudou. Nada foi aplicado; crie uma nova prévia.")
-        expected = {row[0]: row for row in preview.snapshot}
-        updates = []
-        seen = set()
-        for row in preview.rows:
-            if (row.comment_id in seen or expected.get(row.comment_id) != (
-                    row.comment_id, row.revision, row.saved_text, row.source_text)
-                    or any(o[0] == row.comment_id and o[1] != preview.source_file for o in preview.occurrences)):
-                raise WritingConflictError("Prévia divergente; nada foi aplicado.")
-            seen.add(row.comment_id)
-            request = WritingRequest(row.text, row.revision, preview.target_language,
-                                     row.source_text, preview.glossary_terms)
-            updates.append((row, replace_writing_spans(request, row.spans, preview.original, preview.replacement)))
-        if not updates:
-            raise ValueError("Nenhuma ocorrência para aplicar.")
+        updates = _revalidated_updates(preview)
         operation_id = uuid.uuid4().hex
-        cursor = conn.cursor()
-        for row, updated in updates:
-            _write_bulk_translation(cursor, row.comment_id, updated, "writing_bulk", operation_id)
-            revision = cursor.execute("SELECT writing_revision FROM comments WHERE id = ?", (row.comment_id,)).fetchone()[0]
-            occurrences = [o for o in preview.occurrences if o[0] == row.comment_id]
-            cursor.execute("INSERT INTO writing_bulk_rows (operation_id, comment_id, before_text, after_text, applied_revision, source_file, occurrences, previous_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                           (operation_id, row.comment_id, row.saved_text, updated, revision,
-                            preview.source_file, json.dumps(occurrences), row.revision))
+        _write_bulk_rows(conn.cursor(), preview, updates, operation_id)
         with commit_guard() if commit_guard is not None else nullcontext():
             conn.commit()
         return operation_id
@@ -665,6 +695,52 @@ def _similar_query_terms(cursor: sqlite3.Cursor, original: str | None) -> list[s
     return [term for _doc, term in raras[:SIMILAR_QUERY_TERMS]]
 
 
+def _similar_candidates(
+    cursor: sqlite3.Cursor,
+    termos: list[str],
+    comment_id: int | None,
+    target_language: str,
+    source_language: str | None,
+) -> list[Row]:
+    """As candidatas do FTS para os termos raros, na ordem de `rank`."""
+    consulta = " OR ".join(f'"{t}"' for t in termos)
+    clauses = ["c.target_language = ?", "COALESCE(c.translated_comment, '') <> ''", "c.id <> ?"]
+    params: SqlParams = [consulta, target_language, comment_id if comment_id is not None else -1]
+    if source_language is not None:
+        clauses.append("c.source_language = ?")
+        params.append(source_language)
+    params.append(SIMILAR_CANDIDATES)
+    return cursor.execute(
+        f"""
+        SELECT c.id, c.original_comment, c.translated_comment, COALESCE(c.verified, 0)
+        FROM {FTS_TABLE} f JOIN comments c ON c.id = f.rowid
+        WHERE {FTS_TABLE} MATCH ? AND {" AND ".join(clauses)}
+        ORDER BY rank
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
+
+def _rank_similar(
+    candidatas: list[Row], original: str | None, limit: int
+) -> list[tuple[int, str, str, int, float]]:
+    from difflib import SequenceMatcher
+
+    medidor = SequenceMatcher(None, "", original or "")
+    pontuadas: list[tuple[int, str, str, int, float]] = []
+    for row_id, texto, traducao, verified in candidatas:
+        medidor.set_seq1(texto or "")
+        if medidor.quick_ratio() < SIMILAR_MIN_RATIO:
+            continue
+        ratio = medidor.ratio()
+        if ratio >= SIMILAR_MIN_RATIO:
+            pontuadas.append((row_id, texto, traducao, int(verified), ratio))
+    # Empate no `ratio`: a verificada primeiro — e a que o revisor confiaria.
+    pontuadas.sort(key=lambda item: (-item[4], -item[3], item[0]))
+    return pontuadas[:limit]
+
+
 def find_similar_translations(
     cursor: sqlite3.Cursor,
     comment_id: int | None,
@@ -688,40 +764,22 @@ def find_similar_translations(
     termos = _similar_query_terms(cursor, original)
     if not termos:
         return []
-    consulta = " OR ".join(f'"{t}"' for t in termos)
-    clauses = ["c.target_language = ?", "COALESCE(c.translated_comment, '') <> ''", "c.id <> ?"]
-    params: SqlParams = [consulta, target_language, comment_id if comment_id is not None else -1]
-    if source_language is not None:
-        clauses.append("c.source_language = ?")
-        params.append(source_language)
-    params.append(SIMILAR_CANDIDATES)
-    candidatas = cursor.execute(
-        f"""
-        SELECT c.id, c.original_comment, c.translated_comment, COALESCE(c.verified, 0)
-        FROM {FTS_TABLE} f JOIN comments c ON c.id = f.rowid
-        WHERE {FTS_TABLE} MATCH ? AND {" AND ".join(clauses)}
-        ORDER BY rank
-        LIMIT ?
-        """,
-        params,
-    ).fetchall()
+    candidatas = _similar_candidates(cursor, termos, comment_id, target_language, source_language)
     if not candidatas:
         return []
+    return _rank_similar(candidatas, original, limit)
 
-    from difflib import SequenceMatcher
 
-    medidor = SequenceMatcher(None, "", original or "")
-    pontuadas: list[tuple[int, str, str, int, float]] = []
-    for row_id, texto, traducao, verified in candidatas:
-        medidor.set_seq1(texto or "")
-        if medidor.quick_ratio() < SIMILAR_MIN_RATIO:
-            continue
-        ratio = medidor.ratio()
-        if ratio >= SIMILAR_MIN_RATIO:
-            pontuadas.append((row_id, texto, traducao, int(verified), ratio))
-    # Empate no `ratio`: a verificada primeiro — e a que o revisor confiaria.
-    pontuadas.sort(key=lambda item: (-item[4], -item[3], item[0]))
-    return pontuadas[:limit]
+def _fts_term(bruto: str) -> str | None:
+    """Uma palavra digitada como termo literal do FTS5, ou `None` se nao sobra nada."""
+    prefixo = bruto.endswith("*")
+    palavra = bruto[:-1] if prefixo else bruto
+    # Fora letras e digitos nao ha o que casar: o tokenizador do FTS5 ja
+    # descarta essa pontuacao, e mante-la so quebraria a sintaxe.
+    limpa = "".join(c for c in palavra if c.isalnum() or c in "_")
+    if not limpa:
+        return None
+    return f'"{limpa}"*' if prefixo else f'"{limpa}"'
 
 
 def build_fts_match_query(search_text: str | None) -> str | None:
@@ -745,17 +803,7 @@ def build_fts_match_query(search_text: str | None) -> str | None:
     if not texto:
         return None
 
-    termos = []
-    for bruto in texto.split():
-        prefixo = bruto.endswith("*")
-        palavra = bruto[:-1] if prefixo else bruto
-        # Fora letras e digitos nao ha o que casar: o tokenizador do FTS5 ja
-        # descarta essa pontuacao, e mante-la so quebraria a sintaxe.
-        limpa = "".join(c for c in palavra if c.isalnum() or c in "_")
-        if not limpa:
-            continue
-        termos.append(f'"{limpa}"*' if prefixo else f'"{limpa}"')
-
+    termos = [termo for termo in map(_fts_term, texto.split()) if termo is not None]
     if not termos:
         return None
     return " ".join(termos)
@@ -982,91 +1030,53 @@ def _collapse_decimal_cache_keys(conn: sqlite3.Connection) -> int:
     return changed
 
 
-def _migrate_database(conn: sqlite3.Connection, from_version: int = 0, *,
-                      empty_reset: bool = False) -> sqlite3.Connection:
-    cursor = conn.cursor()
-
-    # Num banco novo isto ja cria o schema final; num que existe e um no-op, e
-    # quem acerta a tabela antiga sao os `ALTER TABLE` e a reconstrucao abaixo.
-    cursor.execute(_COMMENTS_TABLE_SQL.format(name="IF NOT EXISTS comments"))
-
-    cursor.execute(f"""
-    CREATE TABLE IF NOT EXISTS {DB_METADATA_TABLE} (
-        key TEXT PRIMARY KEY,
-        value TEXT
-    )
-    """)
-
-    cursor.execute("""
-    CREATE TABLE IF NOT EXISTS comment_history (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        comment_id INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        previous_translation TEXT,
-        new_translation TEXT,
-        previous_verified INTEGER,
-        new_verified INTEGER,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE
-    )
-    """)
-
-    _create_occurrences_table(conn)
-
-    cursor.execute("PRAGMA table_info(comments)")
-    cols = [row[1] for row in cursor.fetchall()]
-
-    if "verified" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN verified INTEGER DEFAULT 0")
-        conn.commit()
-    if "created_at" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN created_at TEXT")
-        cursor.execute("UPDATE comments SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL")
-        conn.commit()
-    if "updated_at" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN updated_at TEXT")
-        cursor.execute("UPDATE comments SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL")
-        conn.commit()
-    if "verified_at" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN verified_at TEXT")
-        cursor.execute("""
+# Colunas que `comments` ganhou depois da primeira versao, na ordem em que
+# entraram. Cada uma e gravada (`commit`) antes da proxima.
+_LEGACY_COMMENT_COLUMNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("verified", ("ALTER TABLE comments ADD COLUMN verified INTEGER DEFAULT 0",)),
+    ("created_at", (
+        "ALTER TABLE comments ADD COLUMN created_at TEXT",
+        "UPDATE comments SET created_at = CURRENT_TIMESTAMP WHERE created_at IS NULL",
+    )),
+    ("updated_at", (
+        "ALTER TABLE comments ADD COLUMN updated_at TEXT",
+        "UPDATE comments SET updated_at = CURRENT_TIMESTAMP WHERE updated_at IS NULL",
+    )),
+    ("verified_at", (
+        "ALTER TABLE comments ADD COLUMN verified_at TEXT",
+        """
             UPDATE comments
             SET verified_at = CASE WHEN verified = 1 THEN CURRENT_TIMESTAMP ELSE NULL END
             WHERE verified_at IS NULL
-        """)
-        conn.commit()
-
-    if "quality_warning" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN quality_warning INTEGER")
-        conn.commit()
-
+        """,
+    )),
+    ("quality_warning", ("ALTER TABLE comments ADD COLUMN quality_warning INTEGER",)),
     # ROADMAP 19, item 12. `NOT NULL DEFAULT ''` para que o filtro nunca precise
     # distinguir vazio de nulo: uma linha antiga e uma linha nova sem status dizem a
     # mesma coisa, e sao ambas "pendente".
-    if "review_status" not in cols:
-        cursor.execute(
-            "ALTER TABLE comments ADD COLUMN review_status TEXT NOT NULL DEFAULT ''"
-        )
-        conn.commit()
-    if "reviewer_note" not in cols:
-        # A nota, essa sim, aceita nulo: "nao escreveu nota" e diferente de "escreveu
-        # e apagou", e um dia isso pode importar. Quem le trata os dois como vazio.
-        cursor.execute("ALTER TABLE comments ADD COLUMN reviewer_note TEXT")
-        conn.commit()
+    ("review_status", (
+        "ALTER TABLE comments ADD COLUMN review_status TEXT NOT NULL DEFAULT ''",
+    )),
+    # A nota, essa sim, aceita nulo: "nao escreveu nota" e diferente de "escreveu
+    # e apagou", e um dia isso pode importar. Quem le trata os dois como vazio.
+    ("reviewer_note", ("ALTER TABLE comments ADD COLUMN reviewer_note TEXT",)),
     # ROADMAP 28.6 (Z5). Nula nas linhas anteriores a versao 10 e nas
     # importadas: so o INSERT do worker a preenche.
-    if "inserted_run_id" not in cols:
-        cursor.execute("ALTER TABLE comments ADD COLUMN inserted_run_id INTEGER")
+    ("inserted_run_id", ("ALTER TABLE comments ADD COLUMN inserted_run_id INTEGER",)),
+)
+
+
+def _add_legacy_comment_columns(conn: sqlite3.Connection, cursor: sqlite3.Cursor,
+                                cols: list[str]) -> None:
+    for column, statements in _LEGACY_COMMENT_COLUMNS:
+        if column in cols:
+            continue
+        for statement in statements:
+            cursor.execute(statement)
         conn.commit()
-    cursor.execute(_TRANSLATION_RUNS_TABLE_SQL)
 
-    # Por ultimo entre as mudancas de coluna: a reconstrucao copia o conjunto
-    # final de colunas, entao tudo o que for acrescentado acima ja precisa estar
-    # na tabela quando ela roda.
-    if "source_language" not in cols:
-        _add_source_language_column(conn)
-        cursor = conn.cursor()
 
+def _install_writing_revision(cursor: sqlite3.Cursor) -> None:
     # Revision changes even for raw SQL and ABA edits, independent of the
     # second-resolution updated_at timestamp. Install after legacy rebuilds.
     if "writing_revision" not in {r[1] for r in cursor.execute("PRAGMA table_info(comments)")}:
@@ -1084,12 +1094,8 @@ def _migrate_database(conn: sqlite3.Connection, from_version: int = 0, *,
         occurrences TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(operation_id, comment_id))""")
 
-    cursor.execute("""
-        UPDATE comments
-        SET verified = CASE WHEN verified = 1 THEN 1 ELSE 0 END
-        WHERE verified IS NULL OR verified NOT IN (0, 1)
-    """)
 
+def _create_comment_indexes(cursor: sqlite3.Cursor, from_version: int) -> None:
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_comments_target_language
         ON comments(target_language)
@@ -1149,6 +1155,61 @@ def _migrate_database(conn: sqlite3.Connection, from_version: int = 0, *,
         CREATE INDEX IF NOT EXISTS idx_comment_history_comment
         ON comment_history(comment_id, id)
     """)
+
+
+def _migrate_database(conn: sqlite3.Connection, from_version: int = 0, *,
+                      empty_reset: bool = False) -> sqlite3.Connection:
+    cursor = conn.cursor()
+
+    # Num banco novo isto ja cria o schema final; num que existe e um no-op, e
+    # quem acerta a tabela antiga sao os `ALTER TABLE` e a reconstrucao abaixo.
+    cursor.execute(_COMMENTS_TABLE_SQL.format(name="IF NOT EXISTS comments"))
+
+    cursor.execute(f"""
+    CREATE TABLE IF NOT EXISTS {DB_METADATA_TABLE} (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS comment_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        comment_id INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        previous_translation TEXT,
+        new_translation TEXT,
+        previous_verified INTEGER,
+        new_verified INTEGER,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(comment_id) REFERENCES comments(id) ON DELETE CASCADE
+    )
+    """)
+
+    _create_occurrences_table(conn)
+
+    cursor.execute("PRAGMA table_info(comments)")
+    cols = [row[1] for row in cursor.fetchall()]
+
+    _add_legacy_comment_columns(conn, cursor, cols)
+    cursor.execute(_TRANSLATION_RUNS_TABLE_SQL)
+
+    # Por ultimo entre as mudancas de coluna: a reconstrucao copia o conjunto
+    # final de colunas, entao tudo o que for acrescentado acima ja precisa estar
+    # na tabela quando ela roda.
+    if "source_language" not in cols:
+        _add_source_language_column(conn)
+        cursor = conn.cursor()
+
+    _install_writing_revision(cursor)
+
+    cursor.execute("""
+        UPDATE comments
+        SET verified = CASE WHEN verified = 1 THEN 1 ELSE 0 END
+        WHERE verified IS NULL OR verified NOT IN (0, 1)
+    """)
+
+    _create_comment_indexes(cursor, from_version)
 
     if fts5_available(conn):
         _create_fts_index(conn)
@@ -1219,6 +1280,16 @@ class QualityReevaluationCanceled(Exception):
     """A reavaliacao dos avisos de qualidade foi interrompida pelo usuario."""
 
 
+def _quality_flag_updates(rows: Sequence[Row]) -> list[tuple[int, int]]:
+    """`(novo, id)` das linhas cujo veredito de qualidade mudou."""
+    atualizacoes: list[tuple[int, int]] = []
+    for row_id, original, translated, source, target, antigo in rows:
+        novo = quality_warning_flag(original, translated, source, target)
+        if novo != antigo:
+            atualizacoes.append((novo, row_id))
+    return atualizacoes
+
+
 def reevaluate_quality_warnings(
     conn: sqlite3.Connection,
     batch_size: int = 2000,
@@ -1271,13 +1342,9 @@ def reevaluate_quality_warnings(
         # Paginado por `id > ?`, e nao por OFFSET: o editor pode estar gravando
         # no mesmo banco, e um OFFSET sobre uma tabela que muda pula ou repete
         # linhas. Aqui a chave e estavel.
-        atualizacoes: list[tuple[int, int]] = []
-        for row_id, original, translated, source, target, antigo in rows:
-            scanned += 1
-            novo = quality_warning_flag(original, translated, source, target)
-            if novo != antigo:
-                atualizacoes.append((novo, row_id))
-            ultimo_id = row_id
+        atualizacoes = _quality_flag_updates(rows)
+        scanned += len(rows)
+        ultimo_id = rows[-1][0]
 
         if atualizacoes:
             write_cursor.executemany(
@@ -2058,6 +2125,44 @@ def fetch_export_rows(cursor: sqlite3.Cursor, only_ids: Iterable[int] | None = N
     )
 
 
+# O recorte de cada filtro de status: `(clausula, parametros)`. "all" e qualquer
+# valor que nao esteja aqui nao recortam nada.
+_STATUS_FILTER_CLAUSES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "pending": ("verified <> 1", ()),
+    "verified": ("verified = 1", ()),
+    # `verified <> 1` junto com o status, e nao so o status: os dois campos
+    # andam em lockstep (verificar limpa o status), e exigir os dois faz o filtro
+    # continuar correto se algum dia um `UPDATE` de fora quebrar o par.
+    REVIEW_STATUS_REJECTED: ("verified <> 1 AND review_status = ?", (REVIEW_STATUS_REJECTED,)),
+    REVIEW_STATUS_DOUBT: ("verified <> 1 AND review_status = ?", (REVIEW_STATUS_DOUBT,)),
+    # Usa a coluna materializada: contar e paginar "com aviso" vira uma
+    # consulta indexada, em vez de ler a tabela inteira e avaliar em Python.
+    "warnings": ("quality_warning = 1", ()),
+    # O que o filtro "Avisos QA" do editor mostra por padrao (garantia
+    # F28): o aviso e sobre o texto e nao sabe quem o revisou, entao sem
+    # este recorte cada versao nova das heuristicas devolveria a fila as
+    # linhas que um revisor ja aprovou. "warnings" continua existindo para
+    # o relatorio e para quem pede tudo.
+    "pending_warnings": ("verified <> 1 AND quality_warning = 1", ()),
+}
+
+
+def _search_clause(search_text: str | None, search_mode: str,
+                   cursor: sqlite3.Cursor | None) -> WhereClause | None:
+    """A clausula da busca, pelo indice FTS quando ele serve, senao por `LIKE`."""
+    search_text = (search_text or "").strip()
+    if not search_text:
+        return None
+    expressao = None
+    if search_mode == SEARCH_MODE_TERMS and cursor is not None and fts_index_ready(cursor):
+        expressao = build_fts_match_query(search_text)
+
+    if expressao is not None:
+        return f"id IN (SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?)", [expressao]
+    pattern = f"%{escape_like_pattern(search_text)}%"
+    return LIKE_MATCH_SQL, [pattern, pattern]
+
+
 def _review_where(
     target_language: str,
     only_unverified: bool = False,
@@ -2128,46 +2233,15 @@ def _review_where(
     if status_filter is None:
         status_filter = "pending" if only_unverified else "all"
 
-    if status_filter == "pending":
-        clauses.append("verified <> 1")
-    elif status_filter == "verified":
-        clauses.append("verified = 1")
-    elif status_filter == REVIEW_STATUS_REJECTED:
-        # `verified <> 1` junto com o status, e nao so o status: os dois campos
-        # andam em lockstep (verificar limpa o status), e exigir os dois faz o filtro
-        # continuar correto se algum dia um `UPDATE` de fora quebrar o par.
-        clauses.append("verified <> 1 AND review_status = ?")
-        params.append(REVIEW_STATUS_REJECTED)
-    elif status_filter == REVIEW_STATUS_DOUBT:
-        clauses.append("verified <> 1 AND review_status = ?")
-        params.append(REVIEW_STATUS_DOUBT)
-    elif status_filter == "warnings":
-        # Usa a coluna materializada: contar e paginar "com aviso" vira uma
-        # consulta indexada, em vez de ler a tabela inteira e avaliar em Python.
-        clauses.append("quality_warning = 1")
-    elif status_filter == "pending_warnings":
-        # O que o filtro "Avisos QA" do editor mostra por padrao (garantia
-        # F28): o aviso e sobre o texto e nao sabe quem o revisou, entao sem
-        # este recorte cada versao nova das heuristicas devolveria a fila as
-        # linhas que um revisor ja aprovou. "warnings" continua existindo para
-        # o relatorio e para quem pede tudo.
-        clauses.append("verified <> 1 AND quality_warning = 1")
+    status_clause = _STATUS_FILTER_CLAUSES.get(status_filter)
+    if status_clause is not None:
+        clauses.append(status_clause[0])
+        params.extend(status_clause[1])
 
-    search_text = (search_text or "").strip()
-    if search_text:
-        expressao = None
-        if search_mode == SEARCH_MODE_TERMS and cursor is not None and fts_index_ready(cursor):
-            expressao = build_fts_match_query(search_text)
-
-        if expressao is not None:
-            clauses.append(
-                f"id IN (SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?)"
-            )
-            params.append(expressao)
-        else:
-            clauses.append(LIKE_MATCH_SQL)
-            pattern = f"%{escape_like_pattern(search_text)}%"
-            params.extend([pattern, pattern])
+    search = _search_clause(search_text, search_mode, cursor)
+    if search is not None:
+        clauses.append(search[0])
+        params.extend(search[1])
 
     return " AND ".join(clauses), params
 
@@ -2795,6 +2869,17 @@ def fetch_file_edit_events(
     ).fetchall()
 
 
+def _edit_history_action(translation_changed: bool, status_changed: bool, new_verified: int) -> str:
+    """A acao do historico de uma gravacao pelo editor, pelo que ela mudou."""
+    if translation_changed and status_changed:
+        return "edit_verify"
+    if translation_changed:
+        return "edit"
+    if new_verified == 1:
+        return "verify"
+    return "status"
+
+
 def update_translation_by_id(
     cursor: sqlite3.Cursor,
     comment_id: int,
@@ -2832,16 +2917,10 @@ def update_translation_by_id(
         return 0
 
     if history_action is None:
-        translation_changed = previous_translation != translated_comment
-        status_changed = previous_verified != new_verified
-        if translation_changed and status_changed:
-            history_action = "edit_verify"
-        elif translation_changed:
-            history_action = "edit"
-        elif new_verified == 1:
-            history_action = "verify"
-        else:
-            history_action = "status"
+        history_action = _edit_history_action(
+            previous_translation != translated_comment, previous_verified != new_verified, new_verified
+        )
+    verify_flag = 1 if mark_verified else 0
 
     # `review_status = ''` quando a gravacao verifica a linha: e o MESMO lockstep de
     # `set_translation_verified_by_id` (ROADMAP 19, item 12), e ele tem de valer nos
@@ -2862,9 +2941,9 @@ def update_translation_by_id(
         quality_warning_flag(
             original_comment, translated_comment, source_language, target_language
         ),
-        1 if mark_verified else 0,
-        1 if mark_verified else 0,
-        1 if mark_verified else 0,
+        verify_flag,
+        verify_flag,
+        verify_flag,
         comment_id,
     ))
     changed_rows = cursor.rowcount
@@ -3008,9 +3087,9 @@ def set_translation_verified_by_id(
             verified_at = CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE NULL END
         WHERE id = ?
     """, (
-        1 if verified else 0,
-        1 if verified else 0,
-        1 if verified else 0,
+        new_verified,
+        new_verified,
+        new_verified,
         comment_id,
     ))
     changed_rows = cursor.rowcount
@@ -3025,6 +3104,16 @@ def set_translation_verified_by_id(
             new_verified,
         )
     return changed_rows
+
+
+def _same_review_state(anterior: Row, status: str, nota_nova: str | None, verified_novo: int) -> bool:
+    """O `(status, nota, verified)` gravado ja e o pedido? Vazio e nulo valem o mesmo."""
+    status_anterior, nota_anterior, verified_anterior = anterior
+    return (
+        (status_anterior or "") == status
+        and (nota_anterior or "") == (nota_nova or "")
+        and (verified_anterior == 1) == (verified_novo == 1)
+    )
 
 
 def set_review_status_by_id(
@@ -3053,14 +3142,10 @@ def set_review_status_by_id(
     if existing is None:
         return 0
 
-    status_anterior, nota_anterior, verified_anterior = existing
+    _status_anterior, nota_anterior, verified_anterior = existing
     nota_nova = nota_anterior if note is None else note
     verified_novo = 0 if status else (1 if verified_anterior == 1 else 0)
-    if (
-        (status_anterior or "") == status
-        and (nota_anterior or "") == (nota_nova or "")
-        and (verified_anterior == 1) == (verified_novo == 1)
-    ):
+    if _same_review_state(existing, status, nota_nova, verified_novo):
         return 0
 
     cursor.execute(
@@ -3604,6 +3689,19 @@ def _automatic_rules_query(
     return " AND ".join(clauses), params
 
 
+def _automatic_rules_checkpoint(
+    lidas: int,
+    total: int,
+    progress_callback: ProgressCallback | None,
+    should_cancel: ShouldCancel | None,
+    progress_every: int,
+) -> None:
+    if should_cancel is not None and lidas % 200 == 0 and should_cancel():
+        raise AutomaticRulesCanceled()
+    if progress_callback and (lidas % progress_every == 0 or lidas == total):
+        progress_callback(lidas, total)
+
+
 def _iter_automatic_rule_rows(
     cursor: sqlite3.Cursor,
     target_language: str | None,
@@ -3647,10 +3745,7 @@ def _iter_automatic_rule_rows(
         params,
     ):
         lidas += 1
-        if should_cancel is not None and lidas % 200 == 0 and should_cancel():
-            raise AutomaticRulesCanceled()
-        if progress_callback and (lidas % progress_every == 0 or lidas == total):
-            progress_callback(lidas, total)
+        _automatic_rules_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
         yield row
 
     if progress_callback:
@@ -3975,6 +4070,36 @@ def _empty_move_notation_stats(
     }
 
 
+def _move_notation_checkpoint(
+    lidas: int,
+    total: int,
+    progress_callback: ProgressCallback | None,
+    should_cancel: ShouldCancel | None,
+    progress_every: int,
+) -> None:
+    if should_cancel is not None and lidas % 200 == 0 and should_cancel():
+        raise MoveNotationCanceled()
+    if progress_callback and (lidas % progress_every == 0 or lidas == total):
+        progress_callback(lidas, total)
+
+
+def _count_move_notation_change(
+    stats: Stats, row_id: int, original: str, traduzido: str, novo: str, quantos: int,
+    sample_limit: int,
+) -> None:
+    stats["changed"] += 1
+    stats["moves"] += quantos
+    if len(stats["examples"]) < sample_limit:
+        stats["examples"].append(
+            {
+                "id": row_id,
+                "original_comment": original,
+                "previous_translation": traduzido,
+                "new_translation": novo,
+            }
+        )
+
+
 def analyze_move_notation_updates(
     cursor: sqlite3.Cursor,
     source_language: str,
@@ -4020,24 +4145,11 @@ def analyze_move_notation_updates(
     ):
         lidas += 1
         stats["scanned"] += 1
-        if should_cancel is not None and lidas % 200 == 0 and should_cancel():
-            raise MoveNotationCanceled()
-        if progress_callback and (lidas % progress_every == 0 or lidas == total):
-            progress_callback(lidas, total)
+        _move_notation_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
 
         novo, quantos = fix_notation(original, traduzido, source_language, target_language)
         if quantos and novo != traduzido:
-            stats["changed"] += 1
-            stats["moves"] += quantos
-            if len(stats["examples"]) < sample_limit:
-                stats["examples"].append(
-                    {
-                        "id": _id,
-                        "original_comment": original,
-                        "previous_translation": traduzido,
-                        "new_translation": novo,
-                    }
-                )
+            _count_move_notation_change(stats, _id, original, traduzido, novo, quantos, sample_limit)
 
     if progress_callback:
         progress_callback(total, total)
@@ -4091,10 +4203,7 @@ def apply_move_notation_updates(
     ):
         lidas += 1
         stats["scanned"] += 1
-        if should_cancel is not None and lidas % 200 == 0 and should_cancel():
-            raise MoveNotationCanceled()
-        if progress_callback and (lidas % progress_every == 0 or lidas == total):
-            progress_callback(lidas, total)
+        _move_notation_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
 
         novo, quantos = fix_notation(original, traduzido, source_language, target_language)
         if not quantos or novo == traduzido:
@@ -4118,17 +4227,7 @@ def apply_move_notation_updates(
             ),
         )
         if write_cursor.rowcount:
-            stats["changed"] += 1
-            stats["moves"] += quantos
-            if len(stats["examples"]) < sample_limit:
-                stats["examples"].append(
-                    {
-                        "id": row_id,
-                        "original_comment": original,
-                        "previous_translation": traduzido,
-                        "new_translation": novo,
-                    }
-                )
+            _count_move_notation_change(stats, row_id, original, traduzido, novo, quantos, sample_limit)
             record_comment_history(
                 write_cursor,
                 row_id,

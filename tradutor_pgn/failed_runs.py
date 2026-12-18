@@ -44,7 +44,7 @@ def build_failed_run_record(
     gravaria as traducoes numa gaveta diferente da dos comentarios que deram
     certo — o arquivo sairia dividido entre dois pares sem ninguem ter pedido.
     """
-    arquivos = sorted({str(caminho) for caminho in (failed_files or []) if caminho})
+    arquivos = sorted(set(_usable_paths(failed_files)))
     failed_count = int(failed_count or 0)
     delivery_failed_count = int(delivery_failed_count or 0)
     if not arquivos or not (failed_count or delivery_failed_count):
@@ -59,6 +59,11 @@ def build_failed_run_record(
     }
 
 
+def _usable_paths(files):
+    """Os caminhos nao vazios, como texto."""
+    return [str(caminho) for caminho in (files or []) if caminho]
+
+
 def normalize_failed_run_record(record):
     """Devolve o registro so se ele tiver o minimo utilizavel.
 
@@ -70,12 +75,8 @@ def normalize_failed_run_record(record):
         return None
     arquivos = record.get("files")
     idioma = record.get("target_language")
-    if not isinstance(arquivos, list) or not arquivos:
-        return None
-    if not isinstance(idioma, str) or not idioma:
-        return None
-    limpos = [str(caminho) for caminho in arquivos if caminho]
-    if not limpos:
+    limpos = _usable_paths(arquivos) if isinstance(arquivos, list) else []
+    if not limpos or not isinstance(idioma, str) or not idioma:
         return None
     # A origem e opcional na leitura: um registro gravado por uma versao anterior
     # nao a tem, e trata-lo como invalido descartaria uma lista de falhas

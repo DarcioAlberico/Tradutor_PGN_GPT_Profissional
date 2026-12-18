@@ -2448,6 +2448,61 @@ class RevertRunToolTests(ResetToolsTestCase):
         self.assertEqual(resultados, [1])
         self.assertEqual(self.linhas(db_path), 4, "a execucao #1 nao devia ser tocada")
 
+    def test_saying_no_logs_the_run_and_the_backup(self):
+        db_path = self.banco()
+        app = self.app_falso(db_path)
+        mensagens = []
+        app.log_message = mensagens.append
+        self.resposta = False
+        self.reverter(app)
+        copia = self.base / "backups" / self.backups()[0]
+        self.assertEqual(mensagens, [f"Reversao da execucao #1 cancelada. O backup criado ficou em: {copia}"])
+
+    def test_the_result_is_logged_and_shown_with_the_backup(self):
+        db_path = self.banco()
+        app = self.app_falso(db_path)
+        mensagens = []
+        app.log_message = mensagens.append
+        self.reverter(app)
+        copia = self.base / "backups" / self.backups()[0]
+        self.assertEqual(mensagens, [f"Execucao #1 revertida: 2 traducao(oes) apagada(s). Backup em: {copia}"])
+        self.assertEqual(self.dialogos, [(
+            "info", "Reverter execução",
+            f"2 tradução(ões) da execução #1 apagada(s).\n\nO backup anterior está em:\n{copia}",
+        )])
+
+    def test_a_failed_backup_stops_before_the_question(self):
+        db_path = self.banco()
+        resultados = []
+        with unittest.mock.patch.object(db_tools, "create_database_backup", side_effect=OSError("cheio")):
+            self.reverter(self.app_falso(db_path), on_finish=resultados.append)
+        self.assertEqual(self.perguntas, [])
+        self.assertEqual(resultados, [None])
+        self.assertEqual(self.dialogos, [("error", "Erro", "Erro ao reverter a execucao:\ncheio")])
+        self.assertEqual(self.linhas(db_path), 4)
+
+    def test_many_files_are_summarized_and_an_unknown_count_is_said(self):
+        db_path = self.banco()
+        execucao = {"id": 9, "files": [f"C:/obras/cap{n}.pgn" for n in range(1, 5)]}
+        self.resposta = False
+        with unittest.mock.patch.object(db_tools, "_latest_run_and_count", return_value=(execucao, None)), \
+                unittest.mock.patch.object(db_tools, "describe_translation_run", return_value="#9 descrita"):
+            self.reverter(self.app_falso(db_path))
+        pergunta = self.perguntas[0][1]
+        self.assertIn("Arquivos: cap1.pgn, cap2.pgn, cap3.pgn e mais 1\n", pergunta)
+        self.assertIn("Isto apaga um numero desconhecido de tradução(ões)", pergunta)
+        self.assertTrue(pergunta.startswith("Última execução:\n#9 descrita\n"))
+
+    def test_a_large_count_uses_dot_separators(self):
+        db_path = self.banco()
+        self.resposta = False
+        with unittest.mock.patch.object(db_tools, "_latest_run_and_count",
+                                        return_value=({"id": 3, "files": None}, 12345)), \
+                unittest.mock.patch.object(db_tools, "describe_translation_run", return_value="#3"):
+            self.reverter(self.app_falso(db_path))
+        self.assertIn("Arquivos: \n", self.perguntas[0][1])
+        self.assertIn("Isto apaga 12.345 tradução(ões)", self.perguntas[0][1])
+
     def test_the_stats_report_lists_the_runs_newest_first(self):
         db_path = self.banco()
         conn = initialize_database(str(db_path))
@@ -2466,6 +2521,95 @@ class RevertRunToolTests(ResetToolsTestCase):
         # Um relatorio montado a mao, sem a chave, continua saindo.
         stats.pop("runs")
         self.assertIn("nenhuma execução registrada", db_tools.format_database_stats(stats))
+
+
+class ReevaluateQualityToolTests(ResetToolsTestCase):
+    """O botao "Avisos QA": ler a marca, decidir se reavalia, relatar."""
+
+    def banco(self, linhas=2, versao=None):
+        db_path = self.base / "traducoes.db"
+        conn = initialize_database(str(db_path))
+        cur = conn.cursor()
+        for n in range(linhas):
+            save_translation(cur, f"orig {n}", f"trad {n}", "pt", "en")
+        if versao is not None:
+            database.set_db_metadata(conn, database.QUALITY_VERSION_KEY, versao)
+        conn.commit()
+        conn.close()
+        return db_path
+
+    def versao(self, db_path):
+        conn = initialize_database(str(db_path))
+        try:
+            return database.get_quality_heuristics_version(conn)
+        finally:
+            conn.close()
+
+    def reavaliar(self, db_path, **kwargs):
+        app = self.app_falso(db_path)
+        self.mensagens = []
+        app.log_message = self.mensagens.append
+        resultados = []
+        db_tools.reevaluate_quality_in_database(app, on_finish=resultados.append, **kwargs)
+        return resultados
+
+    def test_an_unreadable_database_is_reported(self):
+        pasta = self.base / "e-uma-pasta.db"
+        pasta.mkdir()
+        resultados = self.reavaliar(pasta)
+        self.assertEqual(resultados, [None])
+        self.assertEqual(len(self.dialogos), 1)
+        self.assertEqual(self.dialogos[0][:2], ("error", "Avisos QA"))
+        self.assertTrue(self.dialogos[0][2].startswith("Nao foi possivel ler o banco:\n"))
+
+    def test_a_current_database_is_announced_only_when_asked(self):
+        versao = db_tools.QUALITY_HEURISTICS_VERSION
+        db_path = self.banco(linhas=3, versao=versao)
+        self.assertEqual(self.reavaliar(db_path), [None])
+        self.assertEqual(self.dialogos, [(
+            "info", "Avisos QA",
+            "Os avisos de qualidade ja estao na versao atual das heuristicas "
+            f"(v{versao}).\n\nTraducoes avaliadas: 3",
+        )])
+        self.dialogos.clear()
+        self.assertEqual(self.reavaliar(db_path, announce_when_current=False), [None])
+        self.assertEqual(self.dialogos, [])
+        self.assertEqual(self.mensagens, [])
+
+    def test_an_empty_database_is_marked_without_a_window(self):
+        db_path = self.banco(linhas=0)
+        self.assertEqual(self.versao(db_path), 0)
+        self.assertEqual(self.reavaliar(db_path), [None])
+        self.assertEqual(self.versao(db_path), db_tools.QUALITY_HEURISTICS_VERSION)
+        self.assertEqual(self.dialogos, [])
+        self.assertEqual(self.mensagens, [])
+
+    def test_a_stale_database_is_reevaluated_and_reported(self):
+        versao = db_tools.QUALITY_HEURISTICS_VERSION
+        db_path = self.banco(linhas=2)
+        resultados = self.reavaliar(db_path)
+        self.assertEqual(len(resultados), 1)
+        self.assertEqual(resultados[0]["scanned"], 2)
+        self.assertEqual(resultados[0]["version"], versao)
+        self.assertEqual(self.versao(db_path), versao)
+        self.assertEqual(self.mensagens[0], (
+            f"As heuristicas de avisos QA mudaram (vanterior -> v{versao}); reavaliando 2 traducao(oes)."
+        ))
+        self.assertEqual(self.mensagens[1], (
+            f"Avisos QA reavaliados (heuristicas v{versao}): 2 traducao(oes) examinadas, "
+            f"{resultados[0]['changed']} com veredito alterado."
+        ))
+        self.assertEqual(self.dialogos, [(
+            "info", "Avisos QA",
+            f"Avisos de qualidade reavaliados.\n\nHeuristicas: vanterior -> v{versao}\n"
+            f"Traducoes examinadas: 2\nAvisos que mudaram: {resultados[0]['changed']}",
+        )])
+
+    def test_an_older_mark_is_named_in_the_report(self):
+        db_path = self.banco(linhas=1, versao=1)
+        self.reavaliar(db_path)
+        self.assertIn("(v1 -> v", self.mensagens[0])
+        self.assertIn("Heuristicas: v1 -> v", self.dialogos[0][2])
 
 
 class ResetGlossaryTests(ResetToolsTestCase):
@@ -2619,6 +2763,99 @@ class ResetGlossaryTests(ResetToolsTestCase):
         infos = [m for tipo, _t, m in self.dialogos if tipo == "info"]
         self.assertTrue(infos, self.dialogos)
         self.assertIn("1 regra(s) de fábrica", infos[0])
+
+    def catalogo_com(self, entradas):
+        from tradutor_pgn.glossary_catalog import GlossaryCatalog, GlossaryEntryDraft
+        path = self.glossario_com([])
+        catalogo = GlossaryCatalog(str(self.base / "glossario-v2.db"), str(path))
+        catalogo.initialize()
+        for original, traducao, tipo in entradas:
+            catalogo.add(GlossaryEntryDraft(original, traducao, tipo), catalogo.list_entries().catalog_revision)
+        return catalogo
+
+    def test_the_catalog_is_counted_and_cleared_by_revision(self):
+        catalogo = self.catalogo_com([("rook", "torre", "suggestion"), ("  x  ", "y", "cleanup")])
+        app = self.app_falso(self.base / "traducoes.db")
+        resultados = []
+
+        db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        self.assertIn("as 2 regras", self.perguntas[0][1])
+        self.assertIn("1 sugestão e 1 limpeza", self.perguntas[0][1])
+        self.assertEqual(catalogo.list_entries().entries, ())
+        self.assertEqual(resultados, [2])
+
+    def test_a_catalog_changed_during_the_question_is_not_cleared(self):
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        catalogo = self.catalogo_com([("rook", "torre", "suggestion")])
+        app = self.app_falso(self.base / "traducoes.db")
+        resultados = []
+
+        def perguntar_e_mudar(_parent, titulo, mensagem, **_kwargs):
+            self.perguntas.append((titulo, mensagem))
+            catalogo.add(GlossaryEntryDraft("queen", "dama"), catalogo.list_entries().catalog_revision)
+            return True
+
+        db_tools.ask_typed_confirmation = perguntar_e_mudar
+        db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        self.assertEqual(len(catalogo.list_entries().entries), 2)
+        self.assertEqual(resultados, [None])
+        self.assertEqual(self.dialogos[-1][:2], ("error", "Conflito de revisão"))
+        self.assertIn("Nada foi apagado", self.dialogos[-1][2])
+
+    def test_a_failed_backup_stops_before_the_question(self):
+        self.glossario_com([("rook", "torre")])
+        app = self.app_falso(self.base / "traducoes.db")
+        resultados = []
+        with unittest.mock.patch.object(db_tools, "create_glossary_backup", side_effect=OSError("disco cheio")):
+            db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        self.assertEqual(self.perguntas, [])
+        self.assertEqual(resultados, [None])
+        self.assertEqual(self.dialogos, [("error", "Erro", "Erro ao criar backup do glossario:\ndisco cheio")])
+
+    def test_a_failed_write_reports_and_keeps_the_rules(self):
+        path = self.glossario_com([("rook", "torre")])
+        app = self.app_falso(self.base / "traducoes.db")
+        resultados = []
+        with unittest.mock.patch.object(db_tools, "save_glossary_entries", side_effect=OSError("bloqueado")):
+            db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        self.assertEqual(resultados, [None])
+        self.assertEqual(self.dialogos[-1], ("error", "Erro", "Erro ao zerar o glossario:\nbloqueado"))
+        self.assertEqual(len(load_glossary_entries(str(path), prefer_db=False)), 1)
+
+    def test_saying_no_logs_where_the_backup_is(self):
+        self.glossario_com([("rook", "torre")])
+        app = self.app_falso(self.base / "traducoes.db")
+        mensagens = []
+        app.log_message = mensagens.append
+        resultados = []
+        self.resposta = False
+
+        db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        copia = next((self.base / "backups").glob("Substituicoes-*.txt"))
+        self.assertEqual(mensagens, [f"Zerar glossario cancelado. O backup criado ficou em: {copia}"])
+        self.assertEqual(resultados, [None])
+
+    def test_the_result_log_and_message_name_counts_and_backup(self):
+        self.glossario_com([("rook", "torre"), ("queen", "dama")])
+        app = self.app_falso(self.base / "traducoes.db")
+        mensagens = []
+        app.log_message = mensagens.append
+        resultados = []
+
+        db_tools.reset_glossary(app, on_finish=resultados.append)
+
+        copia = next((self.base / "backups").glob("Substituicoes-*.txt"))
+        self.assertEqual(resultados, [2])
+        self.assertEqual(len(mensagens), 1)
+        self.assertTrue(mensagens[0].startswith("Glossario zerado: 2 regra(s) do arquivo removidas (2 sugestões). "))
+        self.assertTrue(mensagens[0].endswith(f"Backup em: {copia}"))
+        self.assertEqual(self.dialogos[-1][:2], ("info", "Zerar Glossário"))
+        self.assertIn(f"O backup anterior está em:\n{copia}", self.dialogos[-1][2])
 
 # ===========================================================================
 # Corrigir os lances das traducoes ja gravadas
@@ -3370,6 +3607,63 @@ class TranslationCsvOverwriteTests(unittest.TestCase):
             ).fetchall()
         finally:
             conn.close()
+
+    def test_every_kind_of_row_is_counted_the_same_by_preview_and_both_modes(self):
+        conn = initialize_database(str(self.db_path))
+        cur = conn.cursor()
+        save_translation(cur, "The queen", "a dama", "pt", "en")
+        save_translation(cur, "The bishop", "o bispo", "pt", "en")
+        save_translation(cur, "The tower", "a torre velha", "pt", "en")
+        cur.execute(
+            "UPDATE comments SET verified = 1 WHERE original_comment IN ('The queen', 'The bishop', 'The tower')"
+        )
+        cur.execute(
+            "INSERT INTO comments (original_comment, translated_comment, source_language, target_language)"
+            " VALUES ('The pawn', '', 'en', 'pt')"
+        )
+        conn.commit()
+        conn.close()
+        csv_path = self.csv_com([
+            ["The rook", "a torre", "en", "pt", "1"],
+            ["The king", "o rei", "en", "pt", "sim"],
+            ["The queen", "a rainha", "en", "pt", ""],
+            ["The pawn", "o peao", "en", "pt", "1"],
+            ["The knight", "o cavalo", "en", "pt", "1"],
+            ["The knight2", "o cavalo", "en", "pt", ""],
+            ["", "x", "en", "pt", ""],
+            ["The rook", "a torre", "en", "", "1"],
+            ["The bishop", "o bispo", "en", "pt", "1"],
+            ["The tower", "a torre nova", "en", "pt", "1"],
+        ])
+        copia = self.base / "copia.db"
+        copia.write_bytes(self.db_path.read_bytes())
+        base = {"total_rows": 10, "inserted": 2, "filled_empty": 1, "skipped": 2, "backup_path": None}
+
+        self.assertEqual(analyze_translations_csv_import(str(self.db_path), csv_path), {
+            **base, "unchanged": 5, "overwritable": 3, "overwritable_verified": 2, "overwritten": 0,
+            "verified_on_existing": 2, "verified_applied": 2,
+        })
+        self.assertEqual(import_translations_from_csv(str(self.db_path), csv_path, create_backup=False), {
+            **base, "unchanged": 5, "overwritable": 0, "overwritable_verified": 0, "overwritten": 0,
+            "verified_on_existing": 0, "verified_applied": 2,
+        })
+        self.assertEqual(self.linhas(), {
+            "The rook": ("a torre errada", 0), "The king": ("o rei", 0), "The queen": ("a dama", 1),
+            "The bishop": ("o bispo", 1), "The pawn": ("o peao", 1), "The knight": ("o cavalo", 1),
+            "The knight2": ("o cavalo", 0), "The tower": ("a torre velha", 1),
+        })
+
+        self.db_path = copia
+        self.assertEqual(import_translations_from_csv(
+            str(copia), csv_path, create_backup=False, overwrite_existing=True), {
+            **base, "unchanged": 2, "overwritable": 0, "overwritable_verified": 0, "overwritten": 3,
+            "verified_on_existing": 0, "verified_applied": 4,
+        })
+        self.assertEqual(self.linhas(), {
+            "The rook": ("a torre", 1), "The king": ("o rei", 1), "The queen": ("a rainha", 0),
+            "The bishop": ("o bispo", 1), "The pawn": ("o peao", 1), "The knight": ("o cavalo", 1),
+            "The knight2": ("o cavalo", 0), "The tower": ("a torre nova", 1),
+        })
 
     # ------------------------------------------------------------- a previa
 

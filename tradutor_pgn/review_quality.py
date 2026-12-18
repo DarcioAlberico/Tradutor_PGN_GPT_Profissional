@@ -297,6 +297,46 @@ def _prose_warnings(original, translated, source_language, target_language):
     return avisos
 
 
+def _proportion_warnings(original, translated):
+    """Tamanho e quase-igualdade, so para originais longos o bastante."""
+    original_len = len(original)
+    translated_len = len(translated)
+    if original_len < PROPORTION_MINIMUM_LENGTH:
+        return []
+    warnings = []
+    if translated_len < original_len * 0.35:
+        warnings.append("Tradução muito curta em relação ao original.")
+    elif translated_len > original_len * 2.5:
+        warnings.append("Tradução muito longa em relação ao original.")
+
+    # So aqui, e nao antes: "quase identica" pressupoe que havia prosa para
+    # traduzir. Numa citacao curta a semelhanca alta e o resultado certo.
+    if translated.casefold() != original.casefold():
+        comparador = SequenceMatcher(None, original, translated)
+        if (
+            comparador.quick_ratio() >= NEAR_EQUALITY_RATIO
+            and comparador.ratio() >= NEAR_EQUALITY_RATIO
+        ):
+            warnings.append("Tradução quase idêntica ao original.")
+    return warnings
+
+
+def _replacement_char_warnings(original, translated):
+    if REPLACEMENT_CHAR in original or REPLACEMENT_CHAR in translated:
+        return ["Contém U+FFFD: bytes perdidos na leitura do arquivo de origem."]
+    return []
+
+
+def _separator_warnings(original, translated):
+    original_separators = original.count(BATCH_SEPARATOR_MARK)
+    translated_separators = translated.count(BATCH_SEPARATOR_MARK)
+    if translated_separators > original_separators:
+        return ["Contém separador de lote (|||) adicional em relação ao original."]
+    if translated_separators < original_separators:
+        return ["Separador de lote (|||) presente no original está ausente ou incompleto na tradução."]
+    return []
+
+
 def evaluate_translation_quality(
     original,
     translated,
@@ -329,42 +369,13 @@ def evaluate_translation_quality(
     if "{" in translated or "}" in translated:
         warnings.append("Contém chaves { } que podem interferir no comentário PGN.")
 
-    original_len = len(original)
-    translated_len = len(translated)
-    if original_len >= PROPORTION_MINIMUM_LENGTH:
-        if translated_len < original_len * 0.35:
-            warnings.append("Tradução muito curta em relação ao original.")
-        elif translated_len > original_len * 2.5:
-            warnings.append("Tradução muito longa em relação ao original.")
-
-        # So aqui, e nao antes: "quase identica" pressupoe que havia prosa para
-        # traduzir. Numa citacao curta a semelhanca alta e o resultado certo.
-        if translated.casefold() != original.casefold():
-            comparador = SequenceMatcher(None, original, translated)
-            if (
-                comparador.quick_ratio() >= NEAR_EQUALITY_RATIO
-                and comparador.ratio() >= NEAR_EQUALITY_RATIO
-            ):
-                warnings.append("Tradução quase idêntica ao original.")
-
+    warnings.extend(_proportion_warnings(original, translated))
     warnings.extend(_move_warnings(original, translated))
     warnings.extend(_annotation_warnings(original, translated))
     warnings.extend(_symbol_warnings(original, translated))
 
-    if REPLACEMENT_CHAR in original or REPLACEMENT_CHAR in translated:
-        warnings.append(
-            "Contém U+FFFD: bytes perdidos na leitura do arquivo de origem."
-        )
-
-    original_separators = original.count(BATCH_SEPARATOR_MARK)
-    translated_separators = translated.count(BATCH_SEPARATOR_MARK)
-    if translated_separators > original_separators:
-        warnings.append(
-            "Contém separador de lote (|||) adicional em relação ao original."
-        )
-    elif translated_separators < original_separators:
-        warnings.append("Separador de lote (|||) presente no original está ausente ou incompleto na tradução.")
-
+    warnings.extend(_replacement_char_warnings(original, translated))
+    warnings.extend(_separator_warnings(original, translated))
     warnings.extend(
         _terminology_warnings(original, translated, source_language, target_language)
     )

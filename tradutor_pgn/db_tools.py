@@ -663,6 +663,11 @@ def _database_task_callbacks(app, titulo, erro_prefixo, on_finish=None):
     return falhou, cancelado
 
 
+def _notify(on_finish, resultado):
+    if on_finish is not None:
+        on_finish(resultado)
+
+
 def export_csv(app, on_finish=None):
     save_path = filedialog.asksaveasfilename(
         title="Salvar CSV de traducoes",
@@ -1244,6 +1249,31 @@ def _latest_run_and_count(db_path):
             conn.close()
 
 
+def _nothing_to_revert_message(run, total):
+    """O aviso de quando nao ha o que reverter, ou `None` se ha."""
+    if run is None:
+        return (
+            "Nenhuma execução registrada ainda. Só as execuções feitas a partir "
+            "desta versão do programa podem ser revertidas."
+        )
+    if total == 0:
+        return (
+            f"Não há o que reverter na última execução:\n{describe_translation_run(run)}\n\n"
+            "Tudo o que ela inseriu foi verificado, tem status ou nota, foi "
+            "editado ou é usado por outro arquivo — ou ela não inseriu nada."
+        )
+    return None
+
+
+def _run_files_summary(run):
+    """Os tres primeiros arquivos da execucao, e quantos mais ha."""
+    arquivos = run.get("files") or []
+    nomes = ", ".join(os.path.basename(f) for f in arquivos[:3])
+    if len(arquivos) > 3:
+        nomes += f" e mais {len(arquivos) - 3}"
+    return nomes
+
+
 def revert_last_translation_run(app, parent=None, on_finish=None):
     """"Reverter a última execução", apos backup e palavra digitada (Z5).
 
@@ -1271,36 +1301,15 @@ def revert_last_translation_run(app, parent=None, on_finish=None):
     )
 
     run, total = _latest_run_and_count(app.output_db)
-    if run is None:
-        messagebox.showinfo(
-            titulo,
-            "Nenhuma execução registrada ainda. Só as execuções feitas a partir "
-            "desta versão do programa podem ser revertidas.",
-            parent=parent,
-        )
-        if on_finish is not None:
-            on_finish(None)
+    aviso = _nothing_to_revert_message(run, total)
+    if aviso is not None:
+        messagebox.showinfo(titulo, aviso, parent=parent)
+        _notify(on_finish, None)
         return
     descricao = describe_translation_run(run)
-    if total == 0:
-        messagebox.showinfo(
-            titulo,
-            (
-                f"Não há o que reverter na última execução:\n{descricao}\n\n"
-                "Tudo o que ela inseriu foi verificado, tem status ou nota, foi "
-                "editado ou é usado por outro arquivo — ou ela não inseriu nada."
-            ),
-            parent=parent,
-        )
-        if on_finish is not None:
-            on_finish(None)
-        return
 
     quantas = "um numero desconhecido de" if total is None else f"{total:,}".replace(",", ".")
-    arquivos = run.get("files") or []
-    nomes = ", ".join(os.path.basename(f) for f in arquivos[:3])
-    if len(arquivos) > 3:
-        nomes += f" e mais {len(arquivos) - 3}"
+    nomes = _run_files_summary(run)
 
     try:
         backup_path = create_database_backup(app.output_db)
@@ -1328,8 +1337,7 @@ def revert_last_translation_run(app, parent=None, on_finish=None):
             f"Reversao da execucao #{run['id']} cancelada. "
             f"O backup criado ficou em: {backup_path}"
         )
-        if on_finish is not None:
-            on_finish(None)
+        _notify(on_finish, None)
         return
 
     def trabalho(task):
@@ -1416,73 +1424,46 @@ def describe_glossary_types(por_tipo):
     return ", ".join(partes[:-1]) + f" e {partes[-1]}"
 
 
-def reset_glossary(app, on_finish=None):
-    """Zera o glossario: `Substituicoes.txt` vazio e `glossario.db` reconstruido.
+def _glossary_reset_scope(catalog):
+    """`(total, por_tipo, revisao)` do que zerar vai apagar.
 
-    Sincrono, ao contrario de zerar as traducoes, e a diferenca e de escala e nao
-    de estilo: gravar uma lista vazia num arquivo de 334 KB e reconstruir um
-    indice sem nenhuma regra custa milissegundos. Uma barra de progresso para
-    isso seria um piscar de janela.
-
-    O backup sai de `save_glossary_entries`, que ja o faz em toda gravacao
-    (garantia S8) — nao ha um caminho especial aqui, e e melhor assim: zerar usa
-    exatamente a mesma escrita atomica que salvar uma regra usa.
+    **O que vai ser apagado, e nao o que esta em uso** (ROADMAP 22.12).
+    `len(app.glossary_substitutions)` conta a lista APLICAVEL, que e outra
+    coisa: ela expande `@casa@` (uma linha vira 64 regras), soma as 232 da
+    semente — que zerar NAO apaga, porque a semente vem com o programa — e
+    exclui as de limpeza, que zerar apaga. Medido no glossario real: o arquivo
+    tinha 5.910 entradas e o dialogo anunciava 7.325.
     """
-    # **O que vai ser apagado, e nao o que esta em uso** (ROADMAP 22.12).
-    # `len(app.glossary_substitutions)` conta a lista APLICAVEL, que e outra
-    # coisa: ela expande `@casa@` (uma linha vira 64 regras), soma as 232 da
-    # semente — que zerar NAO apaga, porque a semente vem com o programa — e
-    # exclui as de limpeza, que zerar apaga. Medido no glossario real: o arquivo
-    # tinha 5.910 entradas e o dialogo anunciava 7.325.
-    catalog = glossary_module._catalog_for_path(None)
-    catalog_revision = None
-    if catalog is not None:
-        snapshot = catalog.list_entries()
-        total = len(snapshot.entries)
-        por_tipo = {}
-        for entry in snapshot.entries:
-            por_tipo[entry.rule_type] = por_tipo.get(entry.rule_type, 0) + 1
-        catalog_revision = snapshot.catalog_revision
-    else:
+    if catalog is None:
         total, por_tipo = count_glossary_entries_by_type()
+        return total, por_tipo, None
+    snapshot = catalog.list_entries()
+    por_tipo = {}
+    for entry in snapshot.entries:
+        por_tipo[entry.rule_type] = por_tipo.get(entry.rule_type, 0) + 1
+    return len(snapshot.entries), por_tipo, snapshot.catalog_revision
 
-    backup_path = None
-    try:
-        backup_path = create_glossary_backup()
-    except Exception as exc:
-        messagebox.showerror("Erro", f"Erro ao criar backup do glossario:\n{exc}")
-        if on_finish is not None:
-            on_finish(None)
-        return
 
-    confirmado = ask_typed_confirmation(
-        app.root,
-        "Zerar Glossário",
-        (
-            f"Isto apaga as {total} regras do arquivo de glossário "
-            f"({describe_glossary_types(por_tipo)}).\n\n"
-            "As regras de fábrica que vêm com o programa continuam valendo: "
-            "elas não estão no arquivo.\n\n"
-            "O banco de traduções não é afetado.\n\n"
-            + (
-                f"Um backup acabou de ser criado em:\n{backup_path}\n\n"
-                "É por ele que dá para voltar atrás — depois de apagar, não há outro caminho."
-                if backup_path
-                else "ATENÇÃO: não havia arquivo de glossário para copiar antes."
-            )
-        ),
+def _glossary_reset_question(total, por_tipo, backup_path):
+    return (
+        f"Isto apaga as {total} regras do arquivo de glossário "
+        f"({describe_glossary_types(por_tipo)}).\n\n"
+        "As regras de fábrica que vêm com o programa continuam valendo: "
+        "elas não estão no arquivo.\n\n"
+        "O banco de traduções não é afetado.\n\n"
+        + (
+            f"Um backup acabou de ser criado em:\n{backup_path}\n\n"
+            "É por ele que dá para voltar atrás — depois de apagar, não há outro caminho."
+            if backup_path
+            else "ATENÇÃO: não havia arquivo de glossário para copiar antes."
+        )
     )
-    if not confirmado:
-        if backup_path:
-            app.log_message(
-                f"Zerar glossario cancelado. O backup criado ficou em: {backup_path}"
-            )
-        if on_finish is not None:
-            on_finish(None)
-        return
 
+
+def _clear_glossary(catalog, catalog_revision):
+    """Apaga as regras do arquivo. False, ja com o erro mostrado, se nao deu."""
     try:
-        # `create_backup=False`: a copia acima ja foi feita, antes de perguntar.
+        # `create_backup=False`: a copia ja foi feita, antes de perguntar.
         # Fazer outra aqui deixaria duas copias identicas na pasta e faria a
         # retencao descartar uma versao mais antiga de verdade para caber.
         if catalog is not None:
@@ -1499,13 +1480,62 @@ def reset_glossary(app, on_finish=None):
             "O glossário mudou enquanto a confirmação estava aberta. "
             "Nada foi apagado; revise as regras e tente novamente.",
         )
-        if on_finish is not None:
-            on_finish(None)
-        return
+        return False
     except Exception as exc:
         messagebox.showerror("Erro", f"Erro ao zerar o glossario:\n{exc}")
-        if on_finish is not None:
-            on_finish(None)
+        return False
+    return True
+
+
+def _notify_glossary_windows(app):
+    """As janelas abertas recarregam sozinhas: o editor de traducoes ainda mostra
+    as sugestoes das regras que acabaram de deixar de existir, e a lista do
+    editor de glossario ainda mostra as regras."""
+    for callback in list(getattr(app, "glossary_change_callbacks", [])):
+        try:
+            callback(app.glossary_substitutions)
+        except Exception:  # pragma: no cover - defensivo
+            pass
+
+
+def reset_glossary(app, on_finish=None):
+    """Zera o glossario: `Substituicoes.txt` vazio e `glossario.db` reconstruido.
+
+    Sincrono, ao contrario de zerar as traducoes, e a diferenca e de escala e nao
+    de estilo: gravar uma lista vazia num arquivo de 334 KB e reconstruir um
+    indice sem nenhuma regra custa milissegundos. Uma barra de progresso para
+    isso seria um piscar de janela.
+
+    O backup sai de `save_glossary_entries`, que ja o faz em toda gravacao
+    (garantia S8) — nao ha um caminho especial aqui, e e melhor assim: zerar usa
+    exatamente a mesma escrita atomica que salvar uma regra usa.
+    """
+    catalog = glossary_module._catalog_for_path(None)
+    total, por_tipo, catalog_revision = _glossary_reset_scope(catalog)
+
+    backup_path = None
+    try:
+        backup_path = create_glossary_backup()
+    except Exception as exc:
+        messagebox.showerror("Erro", f"Erro ao criar backup do glossario:\n{exc}")
+        _notify(on_finish, None)
+        return
+
+    confirmado = ask_typed_confirmation(
+        app.root,
+        "Zerar Glossário",
+        _glossary_reset_question(total, por_tipo, backup_path),
+    )
+    if not confirmado:
+        if backup_path:
+            app.log_message(
+                f"Zerar glossario cancelado. O backup criado ficou em: {backup_path}"
+            )
+        _notify(on_finish, None)
+        return
+
+    if not _clear_glossary(catalog, catalog_revision):
+        _notify(on_finish, None)
         return
 
     # **Recarrega, e nao esvazia** (ROADMAP 22.12). `app.glossary_substitutions = []`
@@ -1516,14 +1546,7 @@ def reset_glossary(app, on_finish=None):
     # editor ja fazia; o que sai daqui e o estado de verdade.
     app.glossary_substitutions = load_interactive_substitutions()
     restantes = len(app.glossary_substitutions)
-    # As janelas abertas recarregam sozinhas: o editor de traducoes ainda mostra
-    # as sugestoes das regras que acabaram de deixar de existir, e a lista do
-    # editor de glossario ainda mostra as regras.
-    for callback in list(getattr(app, "glossary_change_callbacks", [])):
-        try:
-            callback(app.glossary_substitutions)
-        except Exception:  # pragma: no cover - defensivo
-            pass
+    _notify_glossary_windows(app)
 
     app.log_message(
         f"Glossario zerado: {total} regra(s) do arquivo removidas "
@@ -1540,8 +1563,7 @@ def reset_glossary(app, on_finish=None):
             f"O backup anterior está em:\n{backup_path}"
         ),
     )
-    if on_finish is not None:
-        on_finish(total)
+    _notify(on_finish, total)
 
 def _cancelable_quality(work):
     """O mesmo tradutor de `_cancelable`, para a reavaliacao de qualidade."""
@@ -1589,6 +1611,30 @@ def reevaluate_database_quality(
     return stats
 
 
+def _announce_quality_current(total):
+    messagebox.showinfo(
+        "Avisos QA",
+        (
+            "Os avisos de qualidade ja estao na versao atual das "
+            f"heuristicas (v{QUALITY_HEURISTICS_VERSION}).\n\n"
+            f"Traducoes avaliadas: {total}"
+        ),
+    )
+
+
+def _mark_quality_current(app):
+    """Grava a marca da versao atual sem reavaliar: so para um banco vazio."""
+    try:
+        conn = initialize_database(app.output_db)
+        try:
+            set_db_metadata(conn, QUALITY_VERSION_KEY, QUALITY_HEURISTICS_VERSION)
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as exc:  # pragma: no cover - defensivo
+        app.log_message(f"[AVISO] Nao foi possivel marcar a versao do QA: {exc}")
+
+
 def reevaluate_quality_in_database(app, on_finish=None, announce_when_current=True):
     """Reavalia os avisos de qualidade do banco, com progresso e cancelamento.
 
@@ -1604,8 +1650,7 @@ def reevaluate_quality_in_database(app, on_finish=None, announce_when_current=Tr
         total = conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0]
     except Exception as exc:
         messagebox.showerror("Avisos QA", f"Nao foi possivel ler o banco:\n{exc}")
-        if on_finish is not None:
-            on_finish(None)
+        _notify(on_finish, None)
         return
     finally:
         if conn is not None:
@@ -1613,16 +1658,8 @@ def reevaluate_quality_in_database(app, on_finish=None, announce_when_current=Tr
 
     if em_dia:
         if announce_when_current:
-            messagebox.showinfo(
-                "Avisos QA",
-                (
-                    "Os avisos de qualidade ja estao na versao atual das "
-                    f"heuristicas (v{QUALITY_HEURISTICS_VERSION}).\n\n"
-                    f"Traducoes avaliadas: {total}"
-                ),
-            )
-        if on_finish is not None:
-            on_finish(None)
+            _announce_quality_current(total)
+        _notify(on_finish, None)
         return
 
     if total == 0:
@@ -1630,17 +1667,8 @@ def reevaluate_quality_in_database(app, on_finish=None, announce_when_current=Tr
         # hora. Sem este atalho, toda primeira abertura — e todo banco recem
         # zerado — abriria uma janela de progresso modal para varrer zero linha.
         # E o caminho de um banco NOVO, que e o mais comum de todos.
-        try:
-            conn = initialize_database(app.output_db)
-            try:
-                set_db_metadata(conn, QUALITY_VERSION_KEY, QUALITY_HEURISTICS_VERSION)
-                conn.commit()
-            finally:
-                conn.close()
-        except Exception as exc:  # pragma: no cover - defensivo
-            app.log_message(f"[AVISO] Nao foi possivel marcar a versao do QA: {exc}")
-        if on_finish is not None:
-            on_finish(None)
+        _mark_quality_current(app)
+        _notify(on_finish, None)
         return
 
     falhou, cancelado = _database_task_callbacks(

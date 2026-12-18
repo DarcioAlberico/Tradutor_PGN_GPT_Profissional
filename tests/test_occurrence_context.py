@@ -45,3 +45,43 @@ def test_limits_number_of_distinct_positions_without_claiming_exact_total(tmp_pa
         result = summarize_occurrence_contexts(cur, ids["same"], limit=1)
         assert result.distinct == 1 and result.truncated and result.known == 2
         assert "pelo menos 1" in format_occurrence_context_summary(result)
+
+
+class _RowsCursor:
+    def __init__(self, fens):
+        self._rows = [(fen,) for fen in fens]
+
+    def execute(self, _sql, _params):
+        return self
+
+    def fetchmany(self, size):
+        rows, self._rows = self._rows[:size], self._rows[size:]
+        return rows
+
+
+BOARD = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+
+
+@pytest.mark.parametrize("fen", [
+    f"{BOARD} w KQkq - 0", f"{BOARD} w KQkq - 0 1 extra", f"{BOARD.replace('r', 'x', 1)} w KQkq - 0 1",
+    "8/8/8/8/8/8/8 w - - 0 1", f"{BOARD} x KQkq - 0 1", f"{BOARD} w QK - 0 1", f"{BOARD} w KQkqX - 0 1",
+    f"{BOARD} w KQkq e4 0 1", f"{BOARD} w KQkq i3 0 1", f"{BOARD} w KQkq - a 1", f"{BOARD} w KQkq - ² 1",
+    f"{BOARD} w KQkq - 0 0", f"{BOARD} w KQkq - 0 00", f"{BOARD} w KQkq - 0 ¹", 42,
+])
+def test_malformed_positions_are_not_recognized(fen):
+    result = summarize_occurrence_contexts(_RowsCursor([fen]), 1)
+    assert (result.total, result.known, result.unknown, result.distinct) == (1, 0, 1, 0)
+
+
+@pytest.mark.parametrize("fen", [
+    f"{BOARD} b - - 0 1", f"{BOARD} w K - 12 30", f"{BOARD} w Kq c6 0 10", f"{BOARD} b k a3 0 1",
+])
+def test_well_formed_positions_are_recognized(fen):
+    result = summarize_occurrence_contexts(_RowsCursor([fen]), 1)
+    assert (result.total, result.known, result.distinct) == (1, 1, 1)
+
+
+def test_positions_differing_only_in_move_counters_are_the_same():
+    result = summarize_occurrence_contexts(
+        _RowsCursor([f"{BOARD} w KQkq - 0 1", f"{BOARD} w KQkq - 7 9", f"{BOARD} b KQkq - 0 1"]), 1)
+    assert (result.known, result.distinct) == (3, 2)

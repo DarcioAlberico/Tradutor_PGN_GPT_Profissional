@@ -17,16 +17,35 @@ class ContextSummary:
     truncated: bool
 
 
+def _is_counter(field):
+    return field.isascii() and field.isdigit()
+
+
+def _valid_castling(field):
+    return field == "-" or bool(re.fullmatch(r"K?Q?k?q?", field) and field)
+
+
+def _valid_board(fen, field):
+    return all(c in "12345678prnbqkPRNBQK/" for c in field) and fen_board_rows(fen) is not None
+
+
+# Um teste para cada campo da FEN depois do tabuleiro, na ordem dos campos.
+_FEN_FIELD_CHECKS = (
+    lambda field: field in ("w", "b"),
+    _valid_castling,
+    lambda field: field == "-" or re.fullmatch(r"[a-h][36]", field) is not None,
+    _is_counter,
+    lambda field: _is_counter(field) and bool(field.strip("0")),
+)
+
+
 def _position_key(fen):
     if not isinstance(fen, str):
         return None
     fields = fen.split()
-    if (len(fields) != 6 or any(c not in "12345678prnbqkPRNBQK/" for c in fields[0]) or
-            fen_board_rows(fen) is None or fields[1] not in ("w", "b") or
-            not (fields[2] == "-" or re.fullmatch(r"K?Q?k?q?", fields[2]) and fields[2]) or
-            not (fields[3] == "-" or re.fullmatch(r"[a-h][36]", fields[3])) or
-            not fields[4].isascii() or not fields[4].isdigit() or
-            not fields[5].isascii() or not fields[5].isdigit() or not fields[5].strip("0")):
+    if len(fields) != 6 or not _valid_board(fen, fields[0]):
+        return None
+    if not all(check(field) for check, field in zip(_FEN_FIELD_CHECKS, fields[1:])):
         return None
     return tuple(fields[:4])
 

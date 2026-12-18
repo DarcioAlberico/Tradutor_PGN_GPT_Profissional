@@ -101,3 +101,79 @@ def test_unreadable_backup_directory_is_not_reported_as_empty(tmp_path):
         result = verify_data(tmp_path)
     assert any('backups' in warning for warning in result['warnings'])
     assert 'private path' not in repr(result)
+
+
+def test_glossary_with_tables_but_foreign_schema_is_invalid(tmp_path):
+    with sqlite3.connect(tmp_path / 'glossario-v2.db') as conn:
+        conn.execute('CREATE TABLE glossary_entries (id INTEGER)')
+        conn.execute('CREATE TABLE glossary_metadata (id INTEGER)')
+    assert verify_data(tmp_path)['glossary'] == 'invalid'
+
+
+def test_empty_wal_does_not_block_the_snapshot(tmp_path):
+    make_translation_db(tmp_path / 'traducoes.db')
+    (tmp_path / 'traducoes.db-wal').write_bytes(b'')
+    (tmp_path / 'traducoes.db-shm').write_bytes(b'')
+    assert verify_data(tmp_path)['database'] == 'ok'
+
+
+def test_database_changed_while_copying_is_inaccessible(tmp_path):
+    make_translation_db(tmp_path / 'traducoes.db')
+    original = __import__('shutil').copyfile
+
+    def copy_then_touch(source, target):
+        original(source, target)
+        with open(source, 'ab') as stream:
+            stream.write(b'x')
+
+    with patch('tradutor_pgn.data_verification.shutil.copyfile', side_effect=copy_then_touch):
+        assert verify_data(tmp_path)['database'] == 'inaccessible'
+
+
+def test_copy_failure_is_inaccessible_not_invalid(tmp_path):
+    make_translation_db(tmp_path / 'traducoes.db')
+    with patch('tradutor_pgn.data_verification.shutil.copyfile', side_effect=PermissionError('x')):
+        assert verify_data(tmp_path)['database'] == 'inaccessible'
+
+
+def test_backup_statuses_are_counted_in_totals_and_by_type(tmp_path):
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    (backups / 'traducoes-backup-20261106-120000.db').write_bytes(b'corrompido')
+    make_translation_db(backups / 'traducoes-backup-20261106-130000.db')
+    (backups / 'glossario-v2-20261106-120000.db').write_bytes(b'corrompido')
+    (backups / 'outro-20261106-120000.db').write_bytes(b'corrompido')
+    result = verify_data(tmp_path)['backups']
+    assert (result['valid'], result['invalid'], result['inaccessible']) == (1, 2, 0)
+    assert result['by_type'] == {
+        'translations': {'valid': 1, 'invalid': 1, 'inaccessible': 0},
+        'glossary': {'valid': 0, 'invalid': 1, 'inaccessible': 0},
+    }
+    assert result['candidates'] == ['traducoes-backup-20261106-130000.db']
+
+
+def test_backup_vanishing_during_check_counts_as_inaccessible(tmp_path):
+    backups = tmp_path / 'backups'
+    backups.mkdir()
+    (backups / 'glossario-v2-20261106-120000.db').touch()
+    with patch('tradutor_pgn.data_verification._database_status', return_value='missing'):
+        result = verify_data(tmp_path)['backups']
+    assert result['inaccessible'] == 1
+    assert result['by_type']['glossary']['inaccessible'] == 1
+    assert result['candidates'] == []
+
+
+def test_walk_error_marks_translations_inaccessible_with_a_single_warning(tmp_path):
+    (tmp_path / 'Minhas Traduções').mkdir()
+
+    def walk(_top, onerror):
+        onerror(PermissionError('privado'))
+        onerror(PermissionError('privado'))
+        yield str(_top), [], ['a.pgn', 'b.PGN', 'c.txt']
+
+    with patch('tradutor_pgn.data_verification.os.walk', side_effect=walk):
+        result = verify_data(tmp_path)
+    assert result['translations'] == 2
+    assert result['translations_directory'] == 'inaccessible'
+    assert result['packages'] is None
+    assert result['warnings'].count('Não foi possível listar todas as traduções.') == 1

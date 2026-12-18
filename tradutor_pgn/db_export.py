@@ -140,6 +140,35 @@ def _report_import_progress(stats, total, progress_callback, should_cancel):
         progress_callback(lidas, total)
 
 
+def _has_required_fields(row):
+    return bool(row["original_comment"] and row["translated_comment"] and row["target_language"])
+
+
+def _preview_filled_row(stats, existing, translated, verified):
+    """Previa de uma linha que ja tem traducao: o padrao nao a toca (T1)."""
+    _row_id, existing_translation, existing_verified = existing
+    stats["unchanged"] += 1
+    # Texto identico nao e uma sobrescrita: nao ha o que gravar, nem
+    # em modo de sobrescrever. Contar essas linhas inflaria o numero
+    # do dialogo com o que a exportacao devolveu igual — que num CSV
+    # exportado e corrigido em parte e a grande maioria.
+    if existing_translation != translated:
+        stats["overwritable"] += 1
+        if existing_verified == 1:
+            stats["overwritable_verified"] += 1
+    if verified and existing_verified != 1:
+        stats["verified_on_existing"] += 1
+
+
+def _preview_row(stats, existing, translated, verified):
+    if existing is not None and existing[1] not in (None, ""):
+        _preview_filled_row(stats, existing, translated, verified)
+        return
+    stats["inserted" if existing is None else "filled_empty"] += 1
+    if verified:
+        stats["verified_applied"] += 1
+
+
 def analyze_translations_csv_import(
     db_path,
     csv_path,
@@ -166,44 +195,93 @@ def analyze_translations_csv_import(
             stats["total_rows"] += 1
             _report_import_progress(stats, total, progress_callback, should_cancel)
             row = _normalize_import_row(raw_row)
-            original = row["original_comment"]
-            translated = row["translated_comment"]
-            target_language = row["target_language"]
-
-            if not original or not translated or not target_language:
+            if not _has_required_fields(row):
                 stats["skipped"] += 1
                 continue
 
             existing = _existing_row(
-                cursor, original, target_language, row["source_language"]
+                cursor, row["original_comment"], row["target_language"], row["source_language"]
             )
-            if existing is None:
-                stats["inserted"] += 1
-                if row["verified"]:
-                    stats["verified_applied"] += 1
-                continue
-
-            _row_id, existing_translation, existing_verified = existing
-            if existing_translation is None or existing_translation == "":
-                stats["filled_empty"] += 1
-                if row["verified"]:
-                    stats["verified_applied"] += 1
-            else:
-                stats["unchanged"] += 1
-                # Texto identico nao e uma sobrescrita: nao ha o que gravar, nem
-                # em modo de sobrescrever. Contar essas linhas inflaria o numero
-                # do dialogo com o que a exportacao devolveu igual — que num CSV
-                # exportado e corrigido em parte e a grande maioria.
-                if existing_translation != translated:
-                    stats["overwritable"] += 1
-                    if existing_verified == 1:
-                        stats["overwritable_verified"] += 1
-                if row["verified"] and existing_verified != 1:
-                    stats["verified_on_existing"] += 1
+            _preview_row(stats, existing, row["translated_comment"], row["verified"])
     finally:
         conn.close()
 
     return stats
+
+
+def _overwrite_existing_row(cursor, stats, row):
+    """Modo de sobrescrever, numa linha que `save_translation` deixou como estava.
+
+    `save_translation` respeitou T1 e nao gravou nada; a sobrescrita e um
+    segundo passo, sobre a linha que ele encontrou. Deixar as duas coisas em
+    funcoes separadas e o que mantem T1 valendo para o worker, que nunca chama
+    esta.
+    """
+    existente = _existing_row(
+        cursor, row["original_comment"], row["target_language"], row["source_language"]
+    )
+    if existente is None:  # pragma: no cover - defensivo
+        stats["unchanged"] += 1
+        return
+
+    comment_id, _existing_translation, existing_verified = existente
+    ja_verificada = existing_verified == 1
+
+    if overwrite_translation_by_id(
+        cursor, comment_id, row["translated_comment"], verified=row["verified"]
+    ):
+        stats["overwritten"] += 1
+        # Contada aqui, e nao no bloco de baixo: a sobrescrita ja
+        # gravou o `verified` na mesma operacao. E so quando a linha
+        # NAO estava verificada — reafirmar o que ja valia nao e uma
+        # marca aplicada, e contar isso faria o numero do resultado
+        # nao bater com o da previa.
+        if row["verified"] and not ja_verificada:
+            stats["verified_applied"] += 1
+    else:
+        # Texto igual ao que estava: nada a sobrescrever. Continua
+        # sendo "sem alteracao" — mas a coluna `verified` do CSV
+        # ainda pode ter algo a dizer, e era ela a outra metade do
+        # beco: editada na planilha, era descartada em silencio
+        # porque so linhas inseridas ou preenchidas a recebiam.
+        # Somente PROMOVE; ver `overwrite_translation_by_id`.
+        stats["unchanged"] += 1
+        if row["verified"]:
+            stats["verified_applied"] += set_translation_verified_by_id(
+                cursor,
+                comment_id,
+                True,
+            )
+
+
+def _mark_saved_row_verified(cursor, stats, row):
+    existente = _existing_row(
+        cursor, row["original_comment"], row["target_language"], row["source_language"]
+    )
+    if existente is not None:
+        stats["verified_applied"] += set_translation_verified_by_id(
+            cursor,
+            existente[0],
+            True,
+        )
+
+
+def _import_row(cursor, stats, row, overwrite_existing):
+    save_status = save_translation(
+        cursor,
+        row["original_comment"],
+        row["translated_comment"],
+        row["target_language"],
+        row["source_language"],
+    )
+    if save_status in {"inserted", "filled_empty"}:
+        stats[save_status] += 1
+        if row["verified"]:
+            _mark_saved_row_verified(cursor, stats, row)
+    elif overwrite_existing:
+        _overwrite_existing_row(cursor, stats, row)
+    else:
+        stats["unchanged"] += 1
 
 
 def import_translations_from_csv(
@@ -251,78 +329,10 @@ def import_translations_from_csv(
             stats["total_rows"] += 1
             _report_import_progress(stats, total, progress_callback, should_cancel)
             row = _normalize_import_row(raw_row)
-            original = row["original_comment"]
-            translated = row["translated_comment"]
-            target_language = row["target_language"]
-
-            if not original or not translated or not target_language:
+            if not _has_required_fields(row):
                 stats["skipped"] += 1
                 continue
-
-            save_status = save_translation(
-                cursor,
-                original,
-                translated,
-                target_language,
-                row["source_language"],
-            )
-            if save_status == "inserted":
-                stats["inserted"] += 1
-            elif save_status == "filled_empty":
-                stats["filled_empty"] += 1
-            elif not overwrite_existing:
-                stats["unchanged"] += 1
-            else:
-                # `save_translation` respeitou T1 e nao gravou nada; a
-                # sobrescrita e um segundo passo, sobre a linha que ele
-                # encontrou. Deixar as duas coisas em funcoes separadas e o que
-                # mantem T1 valendo para o worker, que nunca chama esta.
-                existente = _existing_row(
-                    cursor, original, target_language, row["source_language"]
-                )
-                if existente is None:  # pragma: no cover - defensivo
-                    stats["unchanged"] += 1
-                    continue
-
-                comment_id, existing_translation, existing_verified = existente
-                ja_verificada = existing_verified == 1
-
-                if overwrite_translation_by_id(
-                    cursor, comment_id, translated, verified=row["verified"]
-                ):
-                    stats["overwritten"] += 1
-                    # Contada aqui, e nao no bloco de baixo: a sobrescrita ja
-                    # gravou o `verified` na mesma operacao. E so quando a linha
-                    # NAO estava verificada — reafirmar o que ja valia nao e uma
-                    # marca aplicada, e contar isso faria o numero do resultado
-                    # nao bater com o da previa.
-                    if row["verified"] and not ja_verificada:
-                        stats["verified_applied"] += 1
-                else:
-                    # Texto igual ao que estava: nada a sobrescrever. Continua
-                    # sendo "sem alteracao" — mas a coluna `verified` do CSV
-                    # ainda pode ter algo a dizer, e era ela a outra metade do
-                    # beco: editada na planilha, era descartada em silencio
-                    # porque so linhas inseridas ou preenchidas a recebiam.
-                    # Somente PROMOVE; ver `overwrite_translation_by_id`.
-                    stats["unchanged"] += 1
-                    if row["verified"]:
-                        stats["verified_applied"] += set_translation_verified_by_id(
-                            cursor,
-                            comment_id,
-                            True,
-                        )
-
-            if save_status in {"inserted", "filled_empty"} and row["verified"]:
-                existente = _existing_row(
-                    cursor, original, target_language, row["source_language"]
-                )
-                if existente is not None:
-                    stats["verified_applied"] += set_translation_verified_by_id(
-                        cursor,
-                        existente[0],
-                        True,
-                    )
+            _import_row(cursor, stats, row, overwrite_existing)
 
         conn.commit()
     except Exception:
@@ -478,6 +488,44 @@ def tmx_translation_unit(row):
     )
 
 
+def _tmx_header():
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<tmx version="1.4">\n'
+        ' <header creationtool="PGN Tradutor Pro"\n'
+        # A versao de verdade, e nao um "1.0" congelado: este
+        # cabecalho viaja para dentro do OmegaT/Trados de quem
+        # importar a memoria, e e por ele que se descobre com qual
+        # versao do programa um acervo foi exportado (ROADMAP 21.6).
+        f'         creationtoolversion="{__version__}"\n'
+        '         segtype="paragraph"\n'
+        '         o-tmf="PGN Tradutor Pro"\n'
+        '         adminlang="en"\n'
+        f'         srclang="{TMX_SOURCE_LANGUAGE}"\n'
+        '         datatype="plaintext"/>\n'
+        " <body>\n"
+    )
+
+
+def _write_tmx_units(f, rows, total, progress_callback, should_cancel):
+    """Grava os `<tu>` bloco a bloco; devolve quantas unidades sairam."""
+    lidas = 0
+    unidades = 0
+    while True:
+        if should_cancel is not None and should_cancel():
+            raise TaskCanceled()
+        bloco = rows.fetchmany(EXPORT_CHUNK)
+        if not bloco:
+            break
+        escritas = [u for u in map(tmx_translation_unit, bloco) if u]
+        f.write("".join(escritas))
+        unidades += len(escritas)
+        lidas += len(bloco)
+        if progress_callback is not None:
+            progress_callback(lidas, total)
+    return unidades
+
+
 def export_translations_to_tmx(
     db_path,
     save_path,
@@ -506,41 +554,11 @@ def export_translations_to_tmx(
         if progress_callback is not None:
             progress_callback(0, total)
 
-        lidas = 0
-        unidades = 0
         try:
             with open(save_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(
-                    '<?xml version="1.0" encoding="utf-8"?>\n'
-                    '<tmx version="1.4">\n'
-                    ' <header creationtool="PGN Tradutor Pro"\n'
-                    # A versao de verdade, e nao um "1.0" congelado: este
-                    # cabecalho viaja para dentro do OmegaT/Trados de quem
-                    # importar a memoria, e e por ele que se descobre com qual
-                    # versao do programa um acervo foi exportado (ROADMAP 21.6).
-                    f'         creationtoolversion="{__version__}"\n'
-                    '         segtype="paragraph"\n'
-                    '         o-tmf="PGN Tradutor Pro"\n'
-                    '         adminlang="en"\n'
-                    f'         srclang="{TMX_SOURCE_LANGUAGE}"\n'
-                    '         datatype="plaintext"/>\n'
-                    " <body>\n"
-                )
+                f.write(_tmx_header())
                 rows = fetch_export_rows(cursor)
-                while True:
-                    if should_cancel is not None and should_cancel():
-                        raise TaskCanceled()
-                    bloco = rows.fetchmany(EXPORT_CHUNK)
-                    if not bloco:
-                        break
-                    unidades_do_bloco = [
-                        tmx_translation_unit(linha) for linha in bloco
-                    ]
-                    f.write("".join(u for u in unidades_do_bloco if u))
-                    unidades += sum(1 for u in unidades_do_bloco if u)
-                    lidas += len(bloco)
-                    if progress_callback is not None:
-                        progress_callback(lidas, total)
+                unidades = _write_tmx_units(f, rows, total, progress_callback, should_cancel)
                 f.write(" </body>\n</tmx>\n")
         except BaseException:
             Path(save_path).unlink(missing_ok=True)

@@ -90,3 +90,51 @@ def test_cli_handles_deeply_nested_provenance_without_traceback(tmp_path):
                              "--sbom", str(sbom)], capture_output=True)
     assert result.returncode != 0
     assert b"Traceback" not in result.stderr
+
+
+def _valid_provenance_info():
+    return {
+        "schema_version": 1, "version": "0.4.0", "commit": "b" * 40, "dirty": False,
+        "lock_sha256": "a" * 64, "checksums_sha256": "c" * 64, "sbom_sha256": "d" * 64,
+    }
+
+
+@pytest.mark.parametrize("change", [
+    {"schema_version": 2}, {"schema_version": 1.0}, {"version": 4}, {"dirty": "sim"}, {"dirty": 0},
+    {"commit": "B" * 40}, {"commit": "b" * 41}, {"commit": 7}, {"lock_sha256": "a" * 63},
+    {"checksums_sha256": None}, {"sbom_sha256": "g" * 64},
+])
+def test_provenance_rejects_each_malformed_field(tmp_path, change):
+    path = tmp_path / "proveniencia.json"
+    path.write_text(json.dumps({**_valid_provenance_info(), **change}), encoding="utf-8")
+    with pytest.raises(ValueError, match="inválido"):
+        delivery_hashes.verify_provenance(path, tmp_path / "manifesto", tmp_path / "sbom")
+
+
+@pytest.mark.parametrize("change", [{}, {"commit": "e" * 64}, {"commit": None, "dirty": None}, {"dirty": True}])
+def test_provenance_accepts_well_formed_records_and_reports_missing_files(tmp_path, change):
+    path = tmp_path / "proveniencia.json"
+    path.write_text(json.dumps({**_valid_provenance_info(), **change}), encoding="utf-8")
+    assert delivery_hashes.verify_provenance(path, tmp_path / "manifesto", tmp_path / "sbom") == [
+        "inventário no manifesto", "manifesto", "inventário"]
+
+
+def test_provenance_refuses_oversized_record(tmp_path):
+    path = tmp_path / "proveniencia.json"
+    path.write_bytes(b" " * 65537)
+    with pytest.raises(ValueError, match="excede o limite"):
+        delivery_hashes.verify_provenance(path, tmp_path / "manifesto", tmp_path / "sbom")
+
+
+def test_provenance_requires_sbom_beside_the_manifest(tmp_path):
+    sbom = tmp_path / "sbom.json"
+    sbom.write_bytes(b"inventario")
+    manifest = tmp_path / "sub" / "somas.txt"
+    manifest.parent.mkdir()
+    digest = hashlib.sha256(sbom.read_bytes()).hexdigest()
+    manifest.write_text(f"{digest}  sbom.json\n", encoding="utf-8")
+    path = tmp_path / "proveniencia.json"
+    path.write_text(json.dumps({**_valid_provenance_info(), "sbom_sha256": digest,
+                                "checksums_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}),
+                    encoding="utf-8")
+    assert delivery_hashes.verify_provenance(path, manifest, sbom) == ["inventário no manifesto"]

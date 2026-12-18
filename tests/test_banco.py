@@ -373,6 +373,77 @@ class WritingBulkTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM comment_history WHERE bulk_operation_id = ?", (operation,)).fetchone()[0], 2)
 
 
+    def test_preview_requires_a_book_and_a_text(self):
+        for source_file, original in (("", "errao"), (self.book, "")):
+            with self.subTest(source_file=source_file, original=original):
+                with self.assertRaisesRegex(ValueError, "Selecione um livro"):
+                    database.preview_identical_replacements(self.conn, source_file, "pt", original, "erro")
+
+    def test_preview_rejects_a_draft_outside_the_book_or_from_an_old_revision(self):
+        with self.assertRaisesRegex(database.WritingConflictError, "não pertence mais ao livro"):
+            self.preview(draft=(self.ids["Other"], 0, "errao"))
+        revision = self.conn.execute(
+            "SELECT writing_revision FROM comments WHERE id = ?", (self.ids["One"],)).fetchone()[0]
+        with self.assertRaisesRegex(database.WritingConflictError, "A tradução mudou"):
+            self.preview(draft=(self.ids["One"], revision + 1, "errao"))
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_preview_uses_the_draft_text_and_keeps_the_saved_one(self):
+        revision = self.conn.execute(
+            "SELECT writing_revision FROM comments WHERE id = ?", (self.ids["One"],)).fetchone()[0]
+        preview = self.preview(draft=(self.ids["One"], revision, "um errao so"))
+        self.assertEqual([(row.comment_id, row.saved_text, row.text, row.source_text, row.spans)
+                          for row in preview.rows], [
+            (self.ids["One"], "errao errao", "um errao so", "One", ((3, 8),)),
+            (self.ids["Two"], "errao [%cal errao]", "errao [%cal errao]", "Two", ((0, 5),)),
+        ])
+        self.assertEqual(preview.count, 2)
+        self.assertEqual([row[0] for row in preview.snapshot], [self.ids["One"], self.ids["Two"]])
+
+    def test_replacing_a_text_by_itself_has_nothing_to_apply(self):
+        preview = self.preview("errao", "errao")
+        self.assertEqual((preview.rows, preview.count), ((), 0))
+        with self.assertRaisesRegex(ValueError, "Nenhuma ocorrência para aplicar"):
+            database.apply_identical_replacements(self.conn, preview)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM writing_bulk_rows").fetchone()[0], 0)
+
+    def test_preview_inside_a_caller_transaction_leaves_it_open(self):
+        self.conn.execute("BEGIN")
+        self.preview()
+        self.assertTrue(self.conn.in_transaction)
+        self.conn.rollback()
+
+    def test_apply_refuses_to_join_a_running_transaction(self):
+        preview = self.preview()
+        self.conn.execute("BEGIN")
+        with self.assertRaisesRegex(ValueError, "requires its own transaction"):
+            database.apply_identical_replacements(self.conn, preview)
+        self.conn.rollback()
+        self.assertEqual(self.texts()[0], ("errao errao",))
+
+    def test_a_preview_with_a_repeated_or_foreign_row_is_refused_whole(self):
+        preview = self.preview()
+        first = preview.rows[0]
+        for rows in ((first, first), (replace(first, saved_text="outro"), *preview.rows[1:])):
+            with self.subTest(rows=len(rows)):
+                with self.assertRaisesRegex(database.WritingConflictError, "Prévia divergente"):
+                    database.apply_identical_replacements(self.conn, replace(preview, rows=rows))
+                self.assertEqual(self.texts(), [("errao errao",), ("errao [%cal errao]",), ("errao",)])
+                self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM comment_history").fetchone()[0], 0)
+
+    def test_the_bulk_rows_record_what_undo_needs(self):
+        preview = self.preview()
+        operation = database.apply_identical_replacements(self.conn, preview)
+        linhas = self.conn.execute(
+            "SELECT comment_id, before_text, after_text, source_file, previous_revision, undone,"
+            " applied_revision = (SELECT writing_revision FROM comments WHERE id = comment_id)"
+            " FROM writing_bulk_rows WHERE operation_id = ? ORDER BY comment_id", (operation,)).fetchall()
+        self.assertEqual(linhas, [
+            (self.ids["One"], "errao errao", "erro erro", self.book, preview.rows[0].revision, 0, 1),
+            (self.ids["Two"], "errao [%cal errao]", "erro [%cal errao]", self.book, preview.rows[1].revision, 0, 1),
+        ])
+
 class CoveringIndexTests(unittest.TestCase):
     """Garantia R11: o resumo por status nao toca a tabela (ROADMAP 22.13).
 
@@ -1854,6 +1925,356 @@ class SourceLanguageSchemaTests(unittest.TestCase):
         self.assertEqual(cur.execute("SELECT COUNT(*) FROM comments").fetchone()[0], 2)
 
 
+class LegacySchemaMigrationTests(unittest.TestCase):
+    """O caminho inteiro da migracao a partir de tabelas sem as colunas novas."""
+
+    def banco(self, colunas, linhas):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        db_path = Path(sandbox.name) / "antigo.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE comments (id INTEGER PRIMARY KEY AUTOINCREMENT, original_comment TEXT,"
+            f" translated_comment TEXT, target_language TEXT{colunas},"
+            " UNIQUE(original_comment, target_language))"
+        )
+        nomes = ["id", "original_comment", "translated_comment", "target_language"]
+        if colunas:
+            nomes.append("verified")
+        conn.executemany(
+            f"INSERT INTO comments ({', '.join(nomes)}) VALUES ({', '.join('?' * len(nomes))})", linhas
+        )
+        conn.commit()
+        conn.close()
+        conn = initialize_database(str(db_path))
+        self.addCleanup(conn.close)
+        return conn
+
+    def test_a_bare_table_gains_every_column_table_and_index(self):
+        conn = self.banco("", [(1, "the rook", "a torre", "pt"), (2, "same", "same", "pt")])
+
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        colunas = [row[1] for row in conn.execute("PRAGMA table_info(comments)")]
+        self.assertEqual(colunas, [
+            "id", "original_comment", "translated_comment", "source_language", "target_language",
+            "verified", "created_at", "updated_at", "verified_at", "quality_warning", "review_status",
+            "reviewer_note", "inserted_run_id", "writing_revision",
+        ])
+        linhas = conn.execute(
+            "SELECT id, source_language, verified, created_at IS NOT NULL, updated_at IS NOT NULL,"
+            " verified_at, quality_warning, review_status, reviewer_note, inserted_run_id, writing_revision"
+            " FROM comments ORDER BY id"
+        ).fetchall()
+        self.assertEqual(linhas, [
+            (1, "", 0, 1, 1, None, 0, "", None, None, 1),
+            (2, "", 0, 1, 1, None, 1, "", None, None, 1),
+        ])
+        self.assertIn("bulk_operation_id", [row[1] for row in conn.execute("PRAGMA table_info(comment_history)")])
+        tabelas = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        self.assertTrue({"comments", "comment_history", "db_metadata", "occurrences", "translation_runs",
+                         "writing_bulk_rows"}.issubset(tabelas), tabelas)
+        indices = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'")}
+        self.assertTrue({
+            "idx_comments_target_language", "idx_comments_review_queue", "idx_comments_quality",
+            "idx_comments_counts", "idx_comments_pair_counts", "idx_comments_language_pair",
+            "idx_comment_history_comment", "idx_occurrences_comment",
+        }.issubset(indices), indices)
+        gatilhos = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+        self.assertIn("comments_writing_revision", gatilhos)
+
+    def test_verified_at_is_backfilled_only_for_verified_rows_and_odd_flags_become_zero(self):
+        conn = self.banco(", verified INTEGER DEFAULT 0", [
+            (1, "a", "x", "pt", 1), (2, "b", "y", "pt", 0), (3, "c", "z", "pt", 7), (4, "d", "w", "pt", None),
+        ])
+        self.assertEqual(conn.execute(
+            "SELECT id, verified, verified_at IS NOT NULL FROM comments ORDER BY id").fetchall(),
+            [(1, 1, 1), (2, 0, 0), (3, 0, 0), (4, 0, 0)])
+
+    def test_the_writing_revision_trigger_counts_updates(self):
+        """O gatilho entra antes do preenchimento de `quality_warning`, que ja conta um."""
+        conn = self.banco("", [(1, "the rook", "a torre", "pt")])
+        conn.execute("UPDATE comments SET translated_comment = 'torre' WHERE id = 1")
+        conn.execute("UPDATE comments SET translated_comment = 'a torre' WHERE id = 1")
+        self.assertEqual(conn.execute("SELECT writing_revision FROM comments").fetchone()[0], 3)
+
+    def test_a_table_with_source_language_gains_the_review_columns_without_a_rebuild(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        db_path = Path(sandbox.name) / "v8.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE comments (id INTEGER PRIMARY KEY AUTOINCREMENT, original_comment TEXT,"
+            " translated_comment TEXT, source_language TEXT NOT NULL DEFAULT '', target_language TEXT,"
+            " verified INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT, verified_at TEXT,"
+            " quality_warning INTEGER, UNIQUE(original_comment, source_language, target_language))"
+        )
+        conn.execute(
+            "INSERT INTO comments (id, original_comment, translated_comment, source_language,"
+            " target_language, verified, quality_warning) VALUES (5, 'the rook', 'a torre', 'en', 'pt', 1, 0)"
+        )
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+        conn.close()
+
+        conn = initialize_database(str(db_path))
+        self.addCleanup(conn.close)
+        colunas = [row[1] for row in conn.execute("PRAGMA table_info(comments)")]
+        self.assertEqual(colunas[-4:], ["review_status", "reviewer_note", "inserted_run_id", "writing_revision"])
+        self.assertEqual(
+            conn.execute("SELECT id, source_language, verified, review_status, reviewer_note,"
+                         " inserted_run_id FROM comments").fetchall(),
+            [(5, "en", 1, "", None, None)],
+        )
+
+    def test_migrating_from_before_version_nine_rebuilds_the_count_indexes(self):
+        conn = self.banco("", [(1, "the rook", "a torre", "pt")])
+        conn.execute("DROP INDEX idx_comments_counts")
+        conn.execute("CREATE INDEX idx_comments_counts ON comments(target_language)")
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+        database._migrate_database(conn, from_version=8)
+        colunas = [row[2] for row in conn.execute("PRAGMA index_info(idx_comments_counts)")]
+        self.assertEqual(colunas, ["target_language", "verified", "quality_warning", "review_status"])
+
+        conn.execute("DROP INDEX idx_comments_counts")
+        conn.execute("CREATE INDEX idx_comments_counts ON comments(target_language)")
+        database._migrate_database(conn, from_version=9)
+        colunas = [row[2] for row in conn.execute("PRAGMA index_info(idx_comments_counts)")]
+        self.assertEqual(colunas, ["target_language"])
+
+
+class ReviewWhereClauseTests(unittest.TestCase):
+    """O texto exato do `WHERE` de cada filtro: os indices dependem dele (R5)."""
+
+    LIKE = "(original_comment LIKE ? ESCAPE '\\' OR translated_comment LIKE ? ESCAPE '\\')"
+
+    def test_each_status_filter_has_its_own_clause(self):
+        esperado = {
+            "all": ("target_language = ?", ["pt"]),
+            "xyz": ("target_language = ?", ["pt"]),
+            "pending": ("target_language = ? AND verified <> 1", ["pt"]),
+            "verified": ("target_language = ? AND verified = 1", ["pt"]),
+            REVIEW_STATUS_REJECTED: ("target_language = ? AND verified <> 1 AND review_status = ?",
+                                     ["pt", REVIEW_STATUS_REJECTED]),
+            REVIEW_STATUS_DOUBT: ("target_language = ? AND verified <> 1 AND review_status = ?",
+                                  ["pt", REVIEW_STATUS_DOUBT]),
+            "warnings": ("target_language = ? AND quality_warning = 1", ["pt"]),
+            "pending_warnings": ("target_language = ? AND verified <> 1 AND quality_warning = 1", ["pt"]),
+        }
+        for status, clausula in esperado.items():
+            with self.subTest(status=status):
+                self.assertEqual(database._review_where("pt", status_filter=status), clausula)
+
+    def test_without_a_status_the_pending_flag_decides(self):
+        self.assertEqual(database._review_where("pt", only_unverified=True),
+                         ("target_language = ? AND verified <> 1", ["pt"]))
+        self.assertEqual(database._review_where("pt", only_unverified=False), ("target_language = ?", ["pt"]))
+        self.assertEqual(database._review_where("pt", only_unverified=True, status_filter="all"),
+                         ("target_language = ?", ["pt"]))
+
+    def test_every_filter_together_in_order(self):
+        self.assertEqual(
+            database._review_where("pt", only_unverified=True, search_text=" 50% ", source_language="",
+                                   source_file="a.pgn"),
+            ("target_language = ? AND source_language = ? AND id IN (SELECT comment_id FROM occurrences"
+             " WHERE source_file = ?) AND verified <> 1 AND " + self.LIKE,
+             ["pt", "", "a.pgn", "%50\\%%", "%50\\%%"]),
+        )
+
+    def test_empty_search_and_empty_file_add_nothing(self):
+        for search in ("", "   ", None):
+            with self.subTest(search=search):
+                self.assertEqual(database._review_where("pt", search_text=search, source_file=""),
+                                 ("target_language = ?", ["pt"]))
+
+    def test_terms_use_the_index_only_when_there_is_one_and_a_usable_term(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        conn = initialize_database(str(Path(sandbox.name) / "cache.db"))
+        self.addCleanup(conn.close)
+        cur = conn.cursor()
+        if not fts_index_ready(cur):
+            self.skipTest("SQLite sem FTS5")
+        fts = f"id IN (SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?)"
+        self.assertEqual(
+            database._review_where("pt", search_text="bispo", search_mode=database.SEARCH_MODE_TERMS, cursor=cur),
+            ("target_language = ? AND " + fts, ["pt", database.build_fts_match_query("bispo")]),
+        )
+        self.assertEqual(
+            database._review_where("pt", search_text="bispo", search_mode=database.SEARCH_MODE_TERMS),
+            ("target_language = ? AND " + self.LIKE, ["pt", "%bispo%", "%bispo%"]),
+        )
+        self.assertEqual(
+            database._review_where("pt", search_text="bispo", cursor=cur),
+            ("target_language = ? AND " + self.LIKE, ["pt", "%bispo%", "%bispo%"]),
+        )
+        self.assertIsNone(database.build_fts_match_query('"*"'))
+        self.assertEqual(
+            database._review_where("pt", search_text='"*"', search_mode=database.SEARCH_MODE_TERMS, cursor=cur),
+            ("target_language = ? AND " + self.LIKE, ["pt", '%"*"%', '%"*"%']),
+        )
+
+
+class RowWriteStateTests(unittest.TestCase):
+    """Texto, `verified`, status, nota e historico depois de cada escrita por id."""
+
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.conn = initialize_database(str(Path(sandbox.name) / "cache.db"))
+        self.addCleanup(self.conn.close)
+        self.cur = self.conn.cursor()
+        save_translation(self.cur, "The rook is strong.", "A torre e forte.", "pt", "en")
+        self.id = self.cur.execute("SELECT id FROM comments").fetchone()[0]
+
+    def estado(self):
+        return self.cur.execute(
+            "SELECT translated_comment, verified, verified_at IS NOT NULL, review_status, reviewer_note,"
+            " quality_warning FROM comments WHERE id = ?", (self.id,)).fetchone()
+
+    def acoes(self):
+        return [row[0] for row in self.cur.execute(
+            "SELECT action FROM comment_history WHERE comment_id = ? ORDER BY id", (self.id,))]
+
+    def test_update_names_the_history_action_by_what_changed(self):
+        self.assertEqual(update_translation_by_id(self.cur, self.id, "A torre e forte!"), 1)
+        self.assertEqual(update_translation_by_id(self.cur, self.id, "A torre e forte!", True), 1)
+        self.assertEqual(update_translation_by_id(self.cur, self.id, "A torre e forte!", True), 0)
+        self.assertEqual(update_translation_by_id(self.cur, self.id, "Torre forte.", True), 1)
+        self.assertEqual(update_translation_by_id(self.cur, self.id, "Torre forte?", history_action="manual"), 1)
+        self.assertEqual(self.acoes(), ["edit", "verify", "edit", "manual"])
+        self.assertEqual(update_translation_by_id(self.cur, 999, "x", True), 0)
+
+    def test_update_keeps_the_status_unless_it_verifies(self):
+        set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_DOUBT, note="duvida")
+        update_translation_by_id(self.cur, self.id, "The rook is strong.")
+        self.assertEqual(self.estado(), ("The rook is strong.", 0, 0, REVIEW_STATUS_DOUBT, "duvida", 1))
+        update_translation_by_id(self.cur, self.id, "A torre e forte.", True)
+        self.assertEqual(self.estado(), ("A torre e forte.", 1, 1, "", "duvida", 0))
+        self.assertEqual(
+            self.cur.execute("SELECT previous_verified, new_verified FROM comment_history"
+                             " WHERE comment_id = ? ORDER BY id", (self.id,)).fetchall(),
+            [(0, 0), (0, 1)])
+
+    def test_verify_clears_the_status_and_pending_keeps_it(self):
+        set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_REJECTED)
+        self.assertEqual(set_translation_verified_by_id(self.cur, self.id, True), 1)
+        self.assertEqual(self.estado()[1:4], (1, 1, ""))
+        self.assertEqual(set_translation_verified_by_id(self.cur, self.id, True), 0)
+        self.cur.execute("UPDATE comments SET review_status = 'doubt' WHERE id = ?", (self.id,))
+        self.assertEqual(set_translation_verified_by_id(self.cur, self.id, False), 1)
+        self.assertEqual(self.estado()[1:4], (0, 0, "doubt"))
+        self.assertEqual(self.acoes(), ["verify", "mark_pending"])
+        self.assertEqual(set_translation_verified_by_id(self.cur, 999, True), 0)
+
+    def test_review_status_drops_verified_only_when_it_is_not_pending(self):
+        with self.assertRaisesRegex(ValueError, "status de revisao desconhecido"):
+            set_review_status_by_id(self.cur, self.id, "talvez")
+        self.assertEqual(set_review_status_by_id(self.cur, 999, REVIEW_STATUS_DOUBT), 0)
+        set_translation_verified_by_id(self.cur, self.id, True)
+
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_PENDING, note="ok"), 1)
+        self.assertEqual(self.estado()[1:5], (1, 1, "", "ok"))
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_PENDING), 0)
+
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_DOUBT), 1)
+        self.assertEqual(self.estado()[1:5], (0, 0, REVIEW_STATUS_DOUBT, "ok"))
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_DOUBT, note="ok"), 0)
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_DOUBT, note=""), 1)
+        self.assertEqual(self.estado()[4], "")
+
+    def test_an_empty_note_equals_a_missing_one(self):
+        self.assertIsNone(self.estado()[4])
+        self.assertEqual(set_review_status_by_id(self.cur, self.id, REVIEW_STATUS_PENDING, note=""), 0)
+        self.assertIsNone(self.estado()[4])
+        self.assertEqual(self.acoes(), [])
+
+
+class BulkPassCadenceTests(unittest.TestCase):
+    """Progresso, desistencia e exemplos das passadas em massa sobre o banco."""
+
+    def banco(self, n):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        conn = initialize_database(str(Path(sandbox.name) / "cache.db"))
+        self.addCleanup(conn.close)
+        cur = conn.cursor()
+        for i in range(n):
+            save_translation(cur, f"The king {i} plays K.", f"O rei {i} joga K.", "pt", "en")
+        conn.commit()
+        return conn
+
+    @staticmethod
+    def trocar_k(_original, traduzido, _origem, _destino):
+        return traduzido.replace("K", "R"), traduzido.count("K")
+
+    def test_automatic_rows_report_progress_at_the_cadence_and_at_the_end(self):
+        conn = self.banco(3)
+        relatos = []
+        linhas = list(database._iter_automatic_rule_rows(
+            conn.cursor(), "pt", progress_callback=lambda f, t: relatos.append((f, t)), progress_every=2))
+        self.assertEqual(len(linhas), 3)
+        self.assertEqual(relatos, [(0, 3), (2, 3), (3, 3), (3, 3)])
+
+    def test_automatic_rows_ask_to_cancel_every_200_rows(self):
+        conn = self.banco(401)
+        perguntas = []
+
+        def cancelar():
+            perguntas.append(len(perguntas))
+            return len(perguntas) == 2
+
+        lidas = []
+        with self.assertRaises(database.AutomaticRulesCanceled):
+            for linha in database._iter_automatic_rule_rows(conn.cursor(), "pt", should_cancel=cancelar):
+                lidas.append(linha)
+        self.assertEqual((len(perguntas), len(lidas)), (2, 399))
+
+    def test_move_passes_report_the_same_progress_and_examples(self):
+        for funcao in (database.analyze_move_notation_updates, database.apply_move_notation_updates):
+            with self.subTest(funcao=funcao.__name__):
+                conn = self.banco(3)
+                relatos = []
+                stats = funcao(conn.cursor(), "en", "pt", self.trocar_k, sample_limit=2,
+                               progress_callback=lambda f, t: relatos.append((f, t)), progress_every=2)
+                self.assertEqual(relatos, [(0, 3), (2, 3), (3, 3), (3, 3)])
+                self.assertEqual((stats["scanned"], stats["changed"], stats["moves"]), (3, 3, 3))
+                self.assertEqual(stats["examples"], [
+                    {"id": 1, "original_comment": "The king 0 plays K.",
+                     "previous_translation": "O rei 0 joga K.", "new_translation": "O rei 0 joga R."},
+                    {"id": 2, "original_comment": "The king 1 plays K.",
+                     "previous_translation": "O rei 1 joga K.", "new_translation": "O rei 1 joga R."},
+                ])
+
+    def test_move_passes_ask_to_cancel_every_200_rows(self):
+        for funcao in (database.analyze_move_notation_updates, database.apply_move_notation_updates):
+            with self.subTest(funcao=funcao.__name__):
+                conn = self.banco(401)
+                perguntas = []
+
+                def cancelar():
+                    perguntas.append(len(perguntas))
+                    return len(perguntas) == 2
+
+                with self.assertRaises(database.MoveNotationCanceled):
+                    funcao(conn.cursor(), "en", "pt", self.trocar_k, should_cancel=cancelar)
+                self.assertEqual(len(perguntas), 2)
+
+    def test_apply_skips_rows_without_moves_and_keeps_verified_in_history(self):
+        conn = self.banco(2)
+        conn.execute("UPDATE comments SET verified = 1, translated_comment = 'sem lance' WHERE id = 2")
+        conn.execute("UPDATE comments SET verified = 7 WHERE id = 1")
+        conn.commit()
+        stats = database.apply_move_notation_updates(conn.cursor(), "en", "pt", self.trocar_k,
+                                                     history_action="teste")
+        self.assertEqual((stats["changed"], stats["moves"]), (1, 1))
+        self.assertEqual(conn.execute(
+            "SELECT comment_id, action, previous_translation, new_translation, previous_verified, new_verified"
+            " FROM comment_history").fetchall(),
+            [(1, "teste", "O rei 0 joga K.", "O rei 0 joga R.", 0, 0)])
+
+
 class AdoptUnknownSourceLanguageTests(unittest.TestCase):
     """As 201.607 linhas que o banco real ja tinha nao podem ser pagas de novo.
 
@@ -3169,6 +3590,51 @@ class ReviewStatusTests(unittest.TestCase):
         self.assertEqual(
             get_review_status_counts(self.cur, "pt")[REVIEW_STATUS_REJECTED], 0
         )
+
+
+class FailedRunRecordShapeTests(unittest.TestCase):
+    """O registro de falhas que vai para as configuracoes, campo a campo."""
+
+    def test_build_ignores_empty_paths_and_converts_counts(self):
+        from tradutor_pgn import failed_runs
+        registro = failed_runs.build_failed_run_record(
+            "pt", [Path("b.pgn"), "", None, "a.pgn"], "3", when="agora",
+            source_language=None, delivery_failed_count=None,
+        )
+        self.assertEqual(registro, {
+            "target_language": "pt", "source_language": "", "files": ["a.pgn", "b.pgn"],
+            "failed_count": 3, "delivery_failed_count": 0, "when": "agora",
+        })
+
+    def test_build_without_usable_files_has_no_record(self):
+        from tradutor_pgn import failed_runs
+        self.assertIsNone(failed_runs.build_failed_run_record("pt", None, 2))
+        self.assertIsNone(failed_runs.build_failed_run_record("pt", ["", None], 2))
+        self.assertIsNone(failed_runs.build_failed_run_record("pt", ["a.pgn"], None, delivery_failed_count=0))
+
+    def test_normalize_refuses_records_without_usable_files_or_language(self):
+        from tradutor_pgn import failed_runs
+        for ruim in (
+            {"files": "a.pgn", "target_language": "pt"},
+            {"files": ["", None], "target_language": "pt"},
+            {"files": ["a.pgn"], "target_language": 7},
+        ):
+            with self.subTest(registro=ruim):
+                self.assertIsNone(failed_runs.normalize_failed_run_record(ruim))
+
+    def test_normalize_fills_optional_fields(self):
+        from tradutor_pgn import failed_runs
+        registro = failed_runs.normalize_failed_run_record({
+            "files": ["", "a.pgn", 5], "target_language": "pt", "source_language": 3,
+            "failed_count": None, "delivery_failed_count": 2,
+        })
+        self.assertEqual(registro, {
+            "target_language": "pt", "source_language": "", "files": ["a.pgn", "5"],
+            "failed_count": 0, "delivery_failed_count": 2, "when": None,
+        })
+        self.assertEqual(failed_runs.normalize_failed_run_record({
+            "files": ["a.pgn"], "target_language": "pt", "source_language": "es", "failed_count": 1,
+        })["source_language"], "es")
 
 
 if __name__ == "__main__":

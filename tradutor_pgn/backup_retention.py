@@ -94,6 +94,63 @@ def is_backup_of_family(name, prefix, extension):
     return backup_timestamp(base) is not None
 
 
+def _dated_backups(names):
+    """Backups com carimbo, do mais novo para o mais velho; os sem carimbo somem."""
+    dated = []
+    for name in names:
+        stamp = backup_timestamp(name)
+        if stamp is None:
+            continue
+        base = os.path.basename(str(name))
+        dated.append((stamp, uniqueness_suffix(base), base, name))
+
+    # Mais novo primeiro. Empate de segundo e resolvido pelo sufixo numerico,
+    # que cresce com a ordem de criacao (ver `uniqueness_suffix`).
+    dated.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return dated
+
+
+def _age_cutoff(now, max_age_days):
+    if max_age_days is not None and max_age_days > 0:
+        return now - timedelta(days=max_age_days)
+    return None
+
+
+def _doomed_by_count_or_age(rank, stamp, keep_count, cutoff, keep_minimum):
+    if keep_count is not None and keep_count > 0 and rank >= keep_count:
+        return True
+    return cutoff is not None and stamp < cutoff and rank >= keep_minimum
+
+
+def _budget_rule_on(max_total_bytes, sizes):
+    """Sem teto positivo ou sem os tamanhos, a regra de espaco fica desligada."""
+    return max_total_bytes is not None and max_total_bytes > 0 and sizes is not None
+
+
+def _doomed_by_budget(sobreviventes, sizes, max_total_bytes, keep_minimum, protected_names):
+    """Terceira regra: teto de espaco.
+
+    Percorre os sobreviventes do mais novo para o mais velho somando o tamanho;
+    a partir de onde a soma estoura o teto, o resto sai. Guarda-se o maior
+    conjunto de copias RECENTES que cabe, que e o que interessa numa restauracao.
+    """
+    if not _budget_rule_on(max_total_bytes, sizes):
+        return []
+    doomed = []
+    acumulado = 0
+    estourou = False
+    for rank, base, name in sobreviventes:
+        acumulado += sizes.get(base, sizes.get(name, 0))
+        if not estourou and acumulado > max_total_bytes:
+            estourou = True
+        # O mesmo piso da regra de idade: as `keep_minimum` mais novas
+        # ficam mesmo que uma copia sozinha ja estoure o teto. Sem isso um
+        # banco maior que o teto deixaria o usuario sem backup nenhum.
+        if estourou and rank >= keep_minimum and base not in protected_names:
+            doomed.append(name)
+    return doomed
+
+
 def select_backups_to_delete(
     names,
     keep_count=GLOSSARY_BACKUP_KEEP_COUNT,
@@ -122,54 +179,20 @@ def select_backups_to_delete(
     """
     now = now or datetime.now()
     protected_names = {os.path.basename(str(item)) for item in protected}
-
-    dated = []
-    for name in names:
-        stamp = backup_timestamp(name)
-        if stamp is None:
-            continue
-        base = os.path.basename(str(name))
-        dated.append((stamp, uniqueness_suffix(base), base, name))
-
-    # Mais novo primeiro. Empate de segundo e resolvido pelo sufixo numerico,
-    # que cresce com a ordem de criacao (ver `uniqueness_suffix`).
-    dated.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-
     keep_minimum = max(0, keep_minimum or 0)
-    cutoff = None
-    if max_age_days is not None and max_age_days > 0:
-        cutoff = now - timedelta(days=max_age_days)
+    cutoff = _age_cutoff(now, max_age_days)
 
     doomed = []
     sobreviventes = []
-    for rank, (stamp, _suffix, base, name) in enumerate(dated):
-        if base in protected_names:
-            sobreviventes.append((rank, base, name))
-            continue
-        if keep_count is not None and keep_count > 0 and rank >= keep_count:
-            doomed.append(name)
-        elif cutoff is not None and stamp < cutoff and rank >= keep_minimum:
+    for rank, (stamp, _suffix, base, name) in enumerate(_dated_backups(names)):
+        if base not in protected_names and _doomed_by_count_or_age(
+                rank, stamp, keep_count, cutoff, keep_minimum):
             doomed.append(name)
         else:
             sobreviventes.append((rank, base, name))
 
-    # Terceira regra: teto de espaco. Percorre os sobreviventes do mais novo
-    # para o mais velho somando o tamanho; a partir de onde a soma estoura o
-    # teto, o resto sai. Guarda-se o maior conjunto de copias RECENTES que cabe,
-    # que e o que interessa numa restauracao.
-    if max_total_bytes is not None and max_total_bytes > 0 and sizes is not None:
-        acumulado = 0
-        estourou = False
-        for rank, base, name in sobreviventes:
-            acumulado += sizes.get(base, sizes.get(name, 0))
-            if not estourou and acumulado > max_total_bytes:
-                estourou = True
-            # O mesmo piso da regra de idade: as `keep_minimum` mais novas
-            # ficam mesmo que uma copia sozinha ja estoure o teto. Sem isso um
-            # banco maior que o teto deixaria o usuario sem backup nenhum.
-            if estourou and rank >= keep_minimum and base not in protected_names:
-                doomed.append(name)
-
+    doomed.extend(_doomed_by_budget(
+        sobreviventes, sizes, max_total_bytes, keep_minimum, protected_names))
     return doomed
 
 
@@ -203,19 +226,7 @@ def prune_backups(
     except OSError:
         return []
 
-    # Os tamanhos sao lidos aqui para `select_backups_to_delete` continuar sem
-    # tocar o disco. Um arquivo que suma entre a listagem e a medicao conta
-    # zero: some sozinho do resultado, e nao vale derrubar a limpeza por isso.
-    sizes = {}
-    if max_total_bytes:
-        for name in candidates:
-            try:
-                sizes[name] = os.path.getsize(os.path.join(backup_dir, name))
-            except OSError:
-                sizes[name] = 0
-
-    removed = []
-    for name in select_backups_to_delete(
+    doomed = select_backups_to_delete(
         candidates,
         keep_count=keep_count,
         max_age_days=max_age_days,
@@ -223,15 +234,35 @@ def prune_backups(
         now=now,
         protected=protected,
         max_total_bytes=max_total_bytes,
-        sizes=sizes if max_total_bytes else None,
-    ):
+        sizes=_measure_sizes(backup_dir, candidates) if max_total_bytes else None,
+    )
+    return _remove_backups(backup_dir, doomed)
+
+
+def _measure_sizes(backup_dir, candidates):
+    """Tamanhos lidos aqui para `select_backups_to_delete` continuar sem tocar o disco.
+
+    Um arquivo que suma entre a listagem e a medicao conta zero: some sozinho
+    do resultado, e nao vale derrubar a limpeza por isso.
+    """
+    sizes = {}
+    for name in candidates:
+        try:
+            sizes[name] = os.path.getsize(os.path.join(backup_dir, name))
+        except OSError:
+            sizes[name] = 0
+    return sizes
+
+
+def _remove_backups(backup_dir, names):
+    removed = []
+    for name in names:
         target = os.path.join(backup_dir, name)
         try:
             os.remove(target)
         except OSError:
             continue
         removed.append(target)
-
     return removed
 
 

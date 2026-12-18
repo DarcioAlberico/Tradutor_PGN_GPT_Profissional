@@ -9,21 +9,27 @@ import subprocess
 import tempfile
 
 
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _valid_delivery_paths(paths, output):
+    names = [path.name for path in paths]
+    return (bool(paths) and len({name.casefold() for name in names}) == len(names)
+            and not any("\n" in name or "\r" in name for name in names)
+            and not any(path.resolve() == output.resolve() for path in paths))
+
+
 def write_checksums(paths, output):
     output = Path(output)
     paths = [Path(path) for path in paths]
-    names = [path.name for path in paths]
-    if (not paths or len({name.casefold() for name in names}) != len(names)
-            or any("\n" in name or "\r" in name for name in names)
-            or any(path.resolve() == output.resolve() for path in paths)):
+    if not _valid_delivery_paths(paths, output):
         raise ValueError("Arquivos de entrega inválidos")
-    lines = []
-    for path in paths:
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        lines.append(f"{digest.hexdigest()}  {path.name}\n")
+    lines = [f"{_file_sha256(path)}  {path.name}\n" for path in paths]
     fd, temp = tempfile.mkstemp(prefix=".hashes-", suffix=".tmp", dir=output.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
@@ -94,53 +100,68 @@ def verify_checksums(manifest):
         try:
             if path.is_symlink() or not path.is_file():
                 raise OSError("Arquivo indisponível")
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != expected:
+            if _file_sha256(path) != expected:
                 failures.append(name)
         except OSError:
             failures.append(name)
     return failures
 
 
-def verify_provenance(provenance, manifest, sbom):
+def _read_provenance(provenance):
     with open(provenance, "rb") as stream:
         raw = stream.read(65537)
     if len(raw) > 65536:
         raise ValueError("Registro de proveniência excede o limite")
     try:
-        info = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"))
     except RecursionError as exc:
         raise ValueError("Registro de proveniência inválido") from exc
-    if (not isinstance(info, dict) or type(info.get("schema_version")) is not int
-            or info["schema_version"] != 1 or not isinstance(info.get("version"), str)
-            or info.get("dirty") not in (True, False, None)
-            or (info.get("dirty") is not None and type(info["dirty"]) is not bool)
-            or (info.get("commit") is not None and
-                (not isinstance(info["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", info["commit"])))
-            or any(not isinstance(info.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", info[key])
-                   for key in ("lock_sha256", "checksums_sha256", "sbom_sha256"))):
-        raise ValueError("Registro de proveniência inválido")
-    manifest_path = Path(manifest)
-    sbom_path = Path(sbom)
+
+
+def _valid_provenance_commit(info):
+    commit = info.get("commit")
+    return commit is None or (isinstance(commit, str)
+                              and bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)))
+
+
+def _valid_provenance_dirty(info):
+    dirty = info.get("dirty")
+    return dirty in (True, False, None) and (dirty is None or type(dirty) is bool)
+
+
+def _valid_provenance_hashes(info):
+    return all(isinstance(info.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", info[key])
+               for key in ("lock_sha256", "checksums_sha256", "sbom_sha256"))
+
+
+def _valid_provenance(info):
+    if not isinstance(info, dict) or type(info.get("schema_version")) is not int:
+        return False
+    return (info["schema_version"] == 1 and isinstance(info.get("version"), str)
+            and _valid_provenance_dirty(info) and _valid_provenance_commit(info)
+            and _valid_provenance_hashes(info))
+
+
+def _sbom_listed_in_manifest(manifest_path, sbom_path, sbom_sha256):
     try:
         entries = _checksum_entries(manifest_path)
-        listed = (sbom_path.resolve().parent == manifest_path.resolve().parent
-                  and any(os.path.normcase(name) == os.path.normcase(sbom_path.name) and digest == info["sbom_sha256"]
-                          for name, digest in entries))
+        return (sbom_path.resolve().parent == manifest_path.resolve().parent
+                and any(os.path.normcase(name) == os.path.normcase(sbom_path.name) and digest == sbom_sha256
+                        for name, digest in entries))
     except (OSError, ValueError, UnicodeError):
-        listed = False
+        return False
+
+
+def verify_provenance(provenance, manifest, sbom):
+    info = _read_provenance(provenance)
+    if not _valid_provenance(info):
+        raise ValueError("Registro de proveniência inválido")
+    listed = _sbom_listed_in_manifest(Path(manifest), Path(sbom), info["sbom_sha256"])
     failures = [] if listed else ["inventário no manifesto"]
     for label, path, key in (("manifesto", manifest, "checksums_sha256"),
                              ("inventário", sbom, "sbom_sha256")):
         try:
-            digest = hashlib.sha256()
-            with open(path, "rb") as stream:
-                for block in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(block)
-            if digest.hexdigest() != info[key]:
+            if _file_sha256(path) != info[key]:
                 failures.append(label)
         except OSError:
             failures.append(label)
