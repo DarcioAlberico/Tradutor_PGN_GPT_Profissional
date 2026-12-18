@@ -1058,13 +1058,18 @@ def _emptied_comment_span(content: str, start: int, end: int, fim_anterior: int)
     nunca a quebra de linha, que estrutura o resto do arquivo, e
     nunca outro span: `{a}{b}` colados nao tem espaco entre si.
 
+    O espaco de ANTES so sai quando o comentario termina a linha (ou o
+    arquivo). Com um lance ou outro comentario colado a direita, leva-lo
+    grudava o que estava dos dois lados: `e5 {c}{d} Nf3` virava `e5Nf3`.
+
     Uma traducao que FALHOU nunca chega aqui: ela nao entra no
     `translated_map`, e o comentario original fica como esta
     (garantia T3). O unico "" do mapa e o da limpeza.
     """
     if end < len(content) and content[end] in " \t":
         return start, end + 1
-    if start > fim_anterior and content[start - 1] in " \t":
+    termina_a_linha = end == len(content) or content[end] in "\r\n"
+    if termina_a_linha and start > fim_anterior and content[start - 1] in " \t":
         return start - 1, end
     return start, end
 

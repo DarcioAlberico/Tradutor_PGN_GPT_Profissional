@@ -2058,6 +2058,21 @@ class GenerateTranslatedPgnBranchTests(unittest.TestCase):
         self.assertTrue(self.gerar({"c": ""}))
         self.assertEqual(self.lido(), "1. e4 {a} {b} e5\n2. d4 *\n")
 
+    def test_an_emptied_comment_never_glues_the_moves_around_it(self):
+        """O espaco de ANTES so sai junto quando nada vem depois na linha. Com
+        um lance ou outro comentario colado a direita, leva-lo grudava os
+        lances: `e5 {c}{d} Nf3` com os dois esvaziados virava `e5Nf3`, que o
+        ChessBase le como outro lance."""
+        casos = (
+            ("1. e4 e5 {c}{d} 2. Nf3 *", {"c": "", "d": ""}, "1. e4 e5 2. Nf3 *"),
+            ("1. e4 e5 {c}2. Nf3 *", {"c": ""}, "1. e4 e5 2. Nf3 *"),
+            ("1. e4 e5 {c}{d} 2. Nf3 *", {"c": ""}, "1. e4 e5 {d} 2. Nf3 *"),
+        )
+        for conteudo, mapa, esperado in casos:
+            with self.subTest(conteudo=conteudo, mapa=mapa):
+                self.assertTrue(self.gerar(mapa, conteudo=conteudo))
+                self.assertEqual(self.lido(), esperado)
+
     def test_an_emptied_comment_glued_to_others_takes_no_brace(self):
         conteudo = "1. e4 {a}{b}{c} e5 *"
         self.assertTrue(self.gerar({"b": ""}, conteudo=conteudo))
