@@ -91,6 +91,20 @@ def check_credentials(api_key, source, target, *, get=None):
     cota para uma tradução posterior."""
     if not api_key:
         return False, "Sem chave do Google Cloud Translation."
+    dados, erro = _list_languages(api_key, get)
+    if erro is not None:
+        return False, erro
+    codigos = _language_codes(dados)
+    if codigos is None:
+        return False, "O Google Cloud Translation devolveu uma lista de idiomas inválida."
+    falta = _missing_language(codigos, source, target)
+    if falta is not None:
+        return False, falta
+    return True, "Chave aceita; o par de idiomas selecionado está disponível."
+
+
+def _list_languages(api_key, get):
+    """`(dados, None)` com a resposta da lista de idiomas, ou `(None, mensagem)`."""
     try:
         response = (get or requests.get)(
             ENDPOINT + "/languages", params={"target": "en"},
@@ -98,28 +112,35 @@ def check_credentials(api_key, source, target, *, get=None):
         )
         try:
             if response.status_code != 200:
-                return False, _http_error(response.status_code)
-            dados = response.json()
+                return None, _http_error(response.status_code)
+            return response.json(), None
         finally:
             response.close()
     except requests.RequestException as exc:
-        return False, _network_error(exc)
+        return None, _network_error(exc)
     except (ValueError, AttributeError):
-        return False, "O Google Cloud Translation devolveu uma resposta inválida."
+        return None, "O Google Cloud Translation devolveu uma resposta inválida."
+
+
+def _language_codes(dados):
     try:
-        codigos = {item["language"].lower() for item in dados["data"]["languages"]}
+        return {item["language"].lower() for item in dados["data"]["languages"]}
     except (KeyError, TypeError, AttributeError):
-        return False, "O Google Cloud Translation devolveu uma lista de idiomas inválida."
+        return None
 
-    def presente(codigo):
-        codigo = (codigo or "").lower()
-        return codigo in codigos or codigo.split("-")[0] in {c.split("-")[0] for c in codigos}
 
-    if source and source != "auto" and not presente(source):
-        return False, f"O idioma de origem {source} não é oferecido pelo Google Cloud Translation."
-    if not target or not presente(target):
-        return False, f"O idioma de destino {target or '?'} não é oferecido pelo Google Cloud Translation."
-    return True, "Chave aceita; o par de idiomas selecionado está disponível."
+def _offers(codigos, codigo):
+    """O idioma esta na lista, exato ou pela parte antes do hifen (`pt` ~ `pt-BR`)."""
+    codigo = (codigo or "").lower()
+    return codigo in codigos or codigo.split("-")[0] in {c.split("-")[0] for c in codigos}
+
+
+def _missing_language(codigos, source, target):
+    if source and source != "auto" and not _offers(codigos, source):
+        return f"O idioma de origem {source} não é oferecido pelo Google Cloud Translation."
+    if not target or not _offers(codigos, target):
+        return f"O idioma de destino {target or '?'} não é oferecido pelo Google Cloud Translation."
+    return None
 
 
 def _groups(texts):
@@ -134,6 +155,35 @@ def _groups(texts):
         tamanho += len(texto)
     if grupo:
         yield grupo
+
+
+def _cancelled(cancel_flag):
+    return cancel_flag is not None and cancel_flag.is_set()
+
+
+def _place_translations(resultado, grupo, parte, traducoes, log_message):
+    """Poe cada traducao do grupo no seu indice; False = lote invalido (ja registrado)."""
+    if not isinstance(traducoes, list) or len(traducoes) != len(parte):
+        log_message("[ERRO] O Google Cloud Translation devolveu um lote incompleto.")
+        return False
+    for indice, item in zip(grupo, traducoes):
+        texto = item.get("translatedText") if isinstance(item, dict) else None
+        if not isinstance(texto, str) or not texto.strip():
+            log_message("[ERRO] O Google Cloud Translation devolveu uma tradução vazia.")
+            return False
+        # `format=text`: a resposta vem sem entidades HTML, e o texto
+        # é gravado como veio (desfazer `&amp;` mudaria um original
+        # que contenha essa sequência literalmente).
+        resultado[indice] = texto
+    return True
+
+
+class _Tentativa:
+    """O que uma requisicao deixou, mesmo quando ela falhou no meio."""
+
+    def __init__(self):
+        self.status = None
+        self.retry_after = None
 
 
 class GoogleCloudTranslator:
@@ -156,53 +206,32 @@ class GoogleCloudTranslator:
     def translate_batch(self, texts, target, log_message, cancel_flag, contexts=None):
         resultado = [None] * len(texts)
         for grupo in _groups(texts):
-            if cancel_flag is not None and cancel_flag.is_set():
+            if _cancelled(cancel_flag):
                 return None
             parte = [texts[i] for i in grupo]
-            payload = {"q": parte, "target": self.target or target, "format": "text"}
-            if self.source:
-                payload["source"] = self.source
-            traducoes = self._send_group(payload, parte, log_message, cancel_flag)
+            traducoes = self._send_group(self._payload(parte, target), parte, log_message, cancel_flag)
             if traducoes is None:
                 return None
-            if not isinstance(traducoes, list) or len(traducoes) != len(parte):
-                log_message("[ERRO] O Google Cloud Translation devolveu um lote incompleto.")
+            if not _place_translations(resultado, grupo, parte, traducoes, log_message):
                 return None
-            for indice, item in zip(grupo, traducoes):
-                texto = item.get("translatedText") if isinstance(item, dict) else None
-                if not isinstance(texto, str) or not texto.strip():
-                    log_message("[ERRO] O Google Cloud Translation devolveu uma tradução vazia.")
-                    return None
-                # `format=text`: a resposta vem sem entidades HTML, e o texto
-                # é gravado como veio (desfazer `&amp;` mudaria um original
-                # que contenha essa sequência literalmente).
-                resultado[indice] = texto
-        if cancel_flag is not None and cancel_flag.is_set():
+        if _cancelled(cancel_flag):
             return None
         return resultado
+
+    def _payload(self, parte, target):
+        payload = {"q": parte, "target": self.target or target, "format": "text"}
+        if self.source:
+            payload["source"] = self.source
+        return payload
 
     def _send_group(self, payload, parte, log_message, cancel_flag):
         """Uma requisição com novas tentativas; a lista `translations` ou `None`."""
         for tentativa in range(1, MAX_ATTEMPTS + 1):
-            if cancel_flag is not None and cancel_flag.is_set():
+            if _cancelled(cancel_flag):
                 return None
-            status = None
-            retry_after = None
+            estado = _Tentativa()
             try:
-                self.requests_made += 1
-                self.characters_sent += sum(len(t) for t in parte)
-                response = self.post(
-                    ENDPOINT, json=payload, headers=_headers(self.api_key),
-                    timeout=(10, 120), allow_redirects=False,
-                )
-                try:
-                    status = response.status_code
-                    if status == 200:
-                        return response.json()["data"]["translations"]
-                    headers = getattr(response, "headers", None) or {}
-                    retry_after = parse_retry_after(headers.get("Retry-After"))
-                finally:
-                    response.close()
+                traducoes = self._post_once(payload, parte, estado)
             except requests.RequestException as exc:
                 if tentativa == MAX_ATTEMPTS:
                     log_message("[ERRO] " + _network_error(exc))
@@ -210,18 +239,44 @@ class GoogleCloudTranslator:
             except (ValueError, KeyError, TypeError, AttributeError):
                 log_message("[ERRO] O Google Cloud Translation devolveu uma resposta inválida.")
                 return None
-            if status is not None and (status not in RETRYABLE_STATUS or tentativa == MAX_ATTEMPTS):
-                log_message("[ERRO] " + _http_error(status))
-                return None
-            espera = retry_after if retry_after is not None else retry_delay_seconds(tentativa, status)
-            if espera > MAX_SERVER_WAIT_SECONDS:
-                log_message("[ERRO] " + _http_error(status or 503)
-                            + f" O servidor pediu {espera:.0f} s de espera; lote interrompido.")
-                return None
-            log_message(f"[AVISO] Google Cloud Translation: nova tentativa em {espera:.1f} s.")
-            if self.wait(espera, cancel_flag):
+            else:
+                if estado.status == 200:
+                    return traducoes
+            if not self._wait_for_retry(tentativa, estado, log_message, cancel_flag):
                 return None
         return None
+
+    def _post_once(self, payload, parte, estado):
+        """Envia o grupo; num 200 devolve `translations`, senao anota o Retry-After."""
+        self.requests_made += 1
+        self.characters_sent += sum(len(t) for t in parte)
+        response = self.post(
+            ENDPOINT, json=payload, headers=_headers(self.api_key),
+            timeout=(10, 120), allow_redirects=False,
+        )
+        try:
+            estado.status = response.status_code
+            if estado.status == 200:
+                return response.json()["data"]["translations"]
+            headers = getattr(response, "headers", None) or {}
+            estado.retry_after = parse_retry_after(headers.get("Retry-After"))
+            return None
+        finally:
+            response.close()
+
+    def _wait_for_retry(self, tentativa, estado, log_message, cancel_flag):
+        """Decide se ha nova tentativa e espera por ela; False = o lote para aqui."""
+        status = estado.status
+        if status is not None and (status not in RETRYABLE_STATUS or tentativa == MAX_ATTEMPTS):
+            log_message("[ERRO] " + _http_error(status))
+            return False
+        espera = estado.retry_after if estado.retry_after is not None else retry_delay_seconds(tentativa, status)
+        if espera > MAX_SERVER_WAIT_SECONDS:
+            log_message("[ERRO] " + _http_error(status or 503)
+                        + f" O servidor pediu {espera:.0f} s de espera; lote interrompido.")
+            return False
+        log_message(f"[AVISO] Google Cloud Translation: nova tentativa em {espera:.1f} s.")
+        return not self.wait(espera, cancel_flag)
 
     def usage_summary(self):
         custo = self.characters_sent * USD_PER_MILLION_CHARS / 1_000_000

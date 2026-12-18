@@ -17,84 +17,154 @@ def _fingerprint(original, translation):
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+def _filled(value):
+    """Texto com algo além de espaços."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _valid_strata(strata):
+    """Estratos das amostras: nomes e valores textuais não vazios."""
+    return isinstance(strata, dict) and all(_filled(k) and _filled(v) for k, v in strata.items())
+
+
+def _distinct_names(names):
+    """Lista não vazia de nomes preenchidos, sem repetição."""
+    return (isinstance(names, list) and bool(names) and all(_filled(name) for name in names)
+            and len(set(names)) == len(names))
+
+
+def _valid_rating(rating):
+    return rating is None or type(rating) is bool
+
+
+def _strata_values(sample, names):
+    strata = sample.get("estratos") if isinstance(sample, dict) else None
+    return tuple(strata.get(name) for name in names) if isinstance(strata, dict) else ()
+
+
+def _group_by_strata(samples, names):
+    """Índices das amostras por combinação de valores dos estratos `names`."""
+    groups = defaultdict(list)
+    for index, sample in enumerate(samples):
+        values = _strata_values(sample, names)
+        if len(values) != len(names) or not all(_filled(value) for value in values):
+            raise ValueError("Todas as amostras precisam do estrato informado.")
+        groups[values].append(index)
+    return groups
+
+
 def select_stratified_samples(samples, stratum, count, *, seed=None):
     """Sorteia uma cota por combinação observada de valores dos estratos."""
     names = [stratum] if isinstance(stratum, str) else stratum
-    if (not isinstance(samples, list) or not samples or not isinstance(names, list)
-            or not names or any(not isinstance(name, str) or not name.strip() for name in names)
-            or len(set(names)) != len(names) or type(count) is not int or count < 1):
+    if not _valid_selection(samples, names, count):
         raise ValueError("Informe amostras, um estrato e uma quantidade positiva.")
-    groups = defaultdict(list)
-    for index, sample in enumerate(samples):
-        strata = sample.get("estratos") if isinstance(sample, dict) else None
-        values = tuple(strata.get(name) for name in names) if isinstance(strata, dict) else ()
-        if len(values) != len(names) or any(not isinstance(value, str) or not value.strip() for value in values):
-            raise ValueError("Todas as amostras precisam do estrato informado.")
-        groups[values].append(index)
+    groups = _group_by_strata(samples, names)
     if any(len(indices) < count for indices in groups.values()):
         raise ValueError("Há estrato com menos exemplos do que a quantidade solicitada.")
+    return [samples[index] for index in _draw(groups, count, seed)]
+
+
+def _valid_selection(samples, names, count):
+    return (isinstance(samples, list) and bool(samples) and _distinct_names(names)
+            and type(count) is int and count >= 1)
+
+
+def _draw(groups, count, seed):
+    """`count` índices de cada grupo, sorteados em ordem fixa de grupo e devolvidos em ordem."""
     rng = random.SystemRandom() if seed is None else random.Random(seed)
-    selected = sorted(index for value in sorted(groups) for index in rng.sample(groups[value], count))
-    return [samples[index] for index in selected]
+    return sorted(index for value in sorted(groups) for index in rng.sample(groups[value], count))
 
 
 def inspect_sample_strata(samples, *, intersection=None):
     """Conta rótulos e ausências sem incluir originais ou traduções."""
     if not isinstance(samples, list) or not samples:
         raise ValueError("Forneça uma lista não vazia de amostras.")
+    counts, originals = _count_strata(samples)
+    report = _strata_report(len(samples), counts, originals)
+    if intersection is not None:
+        report["cruzamento"] = _intersection_report(samples, intersection, counts, report["ausentes"])
+    return report
+
+
+def _count_strata(samples):
+    """Contagem de cada valor de cada estrato, e de cada original."""
     counts = defaultdict(lambda: defaultdict(int))
     originals = Counter()
     for sample in samples:
         if not isinstance(sample, dict):
             raise ValueError("Cada amostra deve ser um objeto.")
         original = sample.get("original")
-        if not isinstance(original, str) or not original.strip():
+        if not _filled(original):
             raise ValueError("Cada amostra exige original não vazio.")
         originals[original] += 1
         strata = sample.get("estratos", {})
-        if (not isinstance(strata, dict) or
-                any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
-                    for k, v in strata.items())):
+        if not _valid_strata(strata):
             raise ValueError("Estratos devem associar nomes a valores textuais não vazios.")
         for name, value in strata.items():
             counts[name][value] += 1
-    report = {"total": len(samples), "originais_distintos": len(originals),
-              "amostras_com_original_repetido": sum(n for n in originals.values() if n > 1),
-              "ocorrencias_adicionais": sum(n - 1 for n in originals.values()),
-              "estratos": {name: dict(values) for name, values in counts.items()},
-              "ausentes": {name: len(samples) - sum(values.values()) for name, values in counts.items()}}
-    if intersection is not None:
-        if (not isinstance(intersection, list) or not intersection or
-                any(not isinstance(name, str) or not name.strip() for name in intersection) or
-                len(set(intersection)) != len(intersection) or
-                any(name not in counts or report["ausentes"][name] for name in intersection)):
-            raise ValueError("Cada estrato do cruzamento deve existir em todas as amostras e não se repetir.")
-        combinations = Counter(tuple(sample["estratos"][name] for name in intersection) for sample in samples)
-        report["cruzamento"] = {
-            "estratos": intersection,
-            "observadas": [{"valores": list(values), "total": count}
-                           for values, count in sorted(combinations.items())],
-            "combinacoes_ausentes": math.prod(len(counts[name]) for name in intersection) - len(combinations),
-        }
-    return report
+    return counts, originals
+
+
+def _strata_report(total, counts, originals):
+    return {"total": total, "originais_distintos": len(originals),
+            "amostras_com_original_repetido": sum(n for n in originals.values() if n > 1),
+            "ocorrencias_adicionais": sum(n - 1 for n in originals.values()),
+            "estratos": {name: dict(values) for name, values in counts.items()},
+            "ausentes": {name: total - sum(values.values()) for name, values in counts.items()}}
+
+
+def _intersection_report(samples, intersection, counts, absent):
+    if not (_distinct_names(intersection)
+            and all(name in counts and not absent[name] for name in intersection)):
+        raise ValueError("Cada estrato do cruzamento deve existir em todas as amostras e não se repetir.")
+    combinations = Counter(tuple(sample["estratos"][name] for name in intersection) for sample in samples)
+    return {
+        "estratos": intersection,
+        "observadas": [{"valores": list(values), "total": count}
+                       for values, count in sorted(combinations.items())],
+        "combinacoes_ausentes": math.prod(len(counts[name]) for name in intersection) - len(combinations),
+    }
 
 
 def blind_progress(blind):
     """Conta decisões sem acesso à chave; não autentica as fichas."""
-    if (not isinstance(blind, dict) or blind.get("versao") != 1 or
-            not isinstance(blind.get("experimento"), str) or not blind["experimento"] or
-            not isinstance(blind.get("fichas"), list) or not blind["fichas"]):
+    if not (isinstance(blind, dict) and blind.get("versao") == 1 and
+            isinstance(blind.get("experimento"), str) and blind["experimento"] and
+            isinstance(blind.get("fichas"), list) and blind["fichas"]):
         raise ValueError("Fichas inválidas.")
     seen = set()
     completed = 0
     for card in blind["fichas"]:
-        if (not isinstance(card, dict) or not isinstance(card.get("id"), str) or
-                not card["id"] or card["id"] in seen or "aceita" not in card or
-                (card["aceita"] is not None and type(card["aceita"]) is not bool)):
+        if not _new_decision(card, seen):
             raise ValueError("Ficha repetida ou decisão inválida.")
         seen.add(card["id"])
         completed += card["aceita"] is not None
     return {"total": len(seen), "avaliadas": completed, "pendentes": len(seen) - completed}
+
+
+def _new_decision(card, seen):
+    """Ficha com id ainda não visto e decisão vazia, aceita ou recusada."""
+    return (isinstance(card, dict) and isinstance(card.get("id"), str) and bool(card["id"])
+            and card["id"] not in seen and "aceita" in card and _valid_rating(card["aceita"]))
+
+
+def _checked_pair_strata(sample):
+    """Os estratos de uma amostra de par, depois de conferir os três textos."""
+    if not isinstance(sample, dict):
+        raise ValueError("Cada amostra deve ser um objeto.")
+    if not all(_filled(sample.get(name)) for name in ("original", "a", "b")):
+        raise ValueError("Cada amostra exige original, a e b não vazios.")
+    strata = sample.get("estratos", {})
+    if not _valid_strata(strata):
+        raise ValueError("Estratos devem associar nomes a valores textuais não vazios.")
+    return strata
+
+
+def _new_card_id(mapping):
+    card_id = secrets.token_hex(16)
+    while card_id in mapping:
+        card_id = secrets.token_hex(16)
+    return card_id
 
 
 def prepare_evaluation(samples, *, seed=None):
@@ -104,20 +174,9 @@ def prepare_evaluation(samples, *, seed=None):
     experiment = secrets.token_hex(16)
     rng = random.SystemRandom() if seed is None else random.Random(seed)
     for pair, sample in enumerate(samples):
-        if not isinstance(sample, dict):
-            raise ValueError("Cada amostra deve ser um objeto.")
-        if any(not isinstance(sample.get(name), str) or not sample[name].strip()
-               for name in ("original", "a", "b")):
-            raise ValueError("Cada amostra exige original, a e b não vazios.")
-        strata = sample.get("estratos", {})
-        if (not isinstance(strata, dict) or
-                any(not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
-                    for k, v in strata.items())):
-            raise ValueError("Estratos devem associar nomes a valores textuais não vazios.")
+        strata = _checked_pair_strata(sample)
         for engine in ("a", "b"):
-            card_id = secrets.token_hex(16)
-            while card_id in mapping:
-                card_id = secrets.token_hex(16)
+            card_id = _new_card_id(mapping)
             original, translation = sample["original"], sample[engine]
             cards.append({"id": card_id, "original": original, "traducao": translation, "aceita": None})
             mapping[card_id] = {"par": pair, "motor": engine, "estratos": dict(strata),
@@ -140,72 +199,129 @@ def wilson_interval(successes, total):
     return [max(0.0, center - margin), min(1.0, center + margin)]
 
 
+def _acceptance(accepted, n):
+    return {"aceitas": accepted, "total": n, "taxa": accepted / n if n else None,
+            "intervalo_wilson_95": wilson_interval(accepted, n)}
+
+
+def _paired_difference(accepted_a, accepted_b, n):
+    """`(diferença A - B, intervalo de 95%)`, ou `(None, None)` sem pares completos."""
+    if not n:
+        return None, None
+    difference = (accepted_a - accepted_b) / n
+    # Cada diferença pareada está em [-1, 1]; Hoeffding dá cobertura
+    # conservadora sem supor distribuição normal ou pares discordantes.
+    margin = math.sqrt(2 * math.log(40) / n)
+    return difference, [max(-1.0, difference - margin), min(1.0, difference + margin)]
+
+
+def _agreement(complete):
+    """`(ambos aceitos, ambos rejeitados, só A, só B)` entre os pares completos."""
+    return (sum(a and b for a, b in complete), sum(not a and not b for a, b in complete),
+            sum(a and not b for a, b in complete), sum(b and not a for a, b in complete))
+
+
+def _card_counts(pairs):
+    """`(fichas avaliadas, fichas pendentes)`, contando as duas de cada par."""
+    ratings = [pair[engine] for pair in pairs for engine in ("a", "b")]
+    return sum(rating is not None for rating in ratings), sum(rating is None for rating in ratings)
+
+
 def _summarize(pairs):
     complete = [(pair["a"], pair["b"]) for pair in pairs
                 if pair["a"] is not None and pair["b"] is not None]
     n = len(complete)
     accepted_a = sum(a for a, _ in complete)
     accepted_b = sum(b for _, b in complete)
-    difference = (accepted_a - accepted_b) / n if n else None
-    # Cada diferença pareada está em [-1, 1]; Hoeffding dá cobertura
-    # conservadora sem supor distribuição normal ou pares discordantes.
-    margin = math.sqrt(2 * math.log(40) / n) if n else None
-
-    def metrics(accepted):
-        return {"aceitas": accepted, "total": n, "taxa": accepted / n if n else None,
-                "intervalo_wilson_95": wilson_interval(accepted, n)}
-
+    difference, interval = _paired_difference(accepted_a, accepted_b, n)
+    both_accepted, both_rejected, only_a, only_b = _agreement(complete)
+    evaluated, pending = _card_counts(pairs)
     return {"pares_completos": n, "pares_pendentes": len(pairs) - n,
-            "a": metrics(accepted_a), "b": metrics(accepted_b),
-            "ambos_aceitos": sum(a and b for a, b in complete),
-            "ambos_rejeitados": sum(not a and not b for a, b in complete),
-            "fichas_avaliadas": sum(pair[engine] is not None for pair in pairs for engine in ("a", "b")),
-            "fichas_pendentes": sum(pair[engine] is None for pair in pairs for engine in ("a", "b")),
-            "so_a": sum(a and not b for a, b in complete),
-            "so_b": sum(b and not a for a, b in complete),
+            "a": _acceptance(accepted_a, n), "b": _acceptance(accepted_b, n),
+            "ambos_aceitos": both_accepted, "ambos_rejeitados": both_rejected,
+            "fichas_avaliadas": evaluated, "fichas_pendentes": pending,
+            "so_a": only_a, "so_b": only_b,
             "diferenca_a_menos_b": difference,
-            "intervalo_diferenca_pareada_95":
-                [max(-1.0, difference - margin), min(1.0, difference + margin)] if n else None}
+            "intervalo_diferenca_pareada_95": interval}
 
 
-def evaluate(blind, key):
-    if (not isinstance(blind, dict) or not isinstance(key, dict) or
-            blind.get("versao") != 1 or key.get("versao") != 1 or
-            not isinstance(blind.get("experimento"), str) or not blind["experimento"] or
-            blind["experimento"] != key.get("experimento") or
-            not isinstance(blind.get("fichas"), list) or not isinstance(key.get("fichas"), dict)):
-        raise ValueError("Fichas ou chave incompatíveis.")
-    mapping, seen, pairs = key["fichas"], set(), {}
-    for card in blind["fichas"]:
-        if not isinstance(card, dict) or not isinstance(card.get("id"), str):
-            raise ValueError("Ficha inválida.")
-        card_id = card["id"]
-        if card_id in seen or card_id not in mapping:
-            raise ValueError("Ficha repetida ou desconhecida.")
+def _compatible(blind, key):
+    """Fichas e chave da mesma versão e do mesmo experimento."""
+    return (isinstance(blind, dict) and isinstance(key, dict) and
+            blind.get("versao") == 1 and key.get("versao") == 1 and
+            isinstance(blind.get("experimento"), str) and bool(blind["experimento"]) and
+            blind["experimento"] == key.get("experimento") and
+            isinstance(blind.get("fichas"), list) and isinstance(key.get("fichas"), dict))
+
+
+def _known_card_id(card, mapping, seen):
+    if not isinstance(card, dict) or not isinstance(card.get("id"), str):
+        raise ValueError("Ficha inválida.")
+    card_id = card["id"]
+    if card_id in seen or card_id not in mapping:
+        raise ValueError("Ficha repetida ou desconhecida.")
+    return card_id
+
+
+def _checked_rating(card, meta):
+    """A decisão da ficha, depois de conferir que o texto é o que a chave registrou."""
+    original, translation, rating = card.get("original"), card.get("traducao"), card.get("aceita")
+    if not ("aceita" in card and isinstance(original, str) and isinstance(translation, str) and
+            _fingerprint(original, translation) == meta.get("hash") and _valid_rating(rating)):
+        raise ValueError("Texto alterado ou decisão inválida na ficha.")
+    return rating
+
+
+def _checked_meta(meta):
+    """`(par, motor, estratos)` da chave. Aqui basta o texto não ser vazio: espaço vale."""
+    pair, engine, strata = meta.get("par"), meta.get("motor"), meta.get("estratos")
+    if not (type(pair) is int and pair >= 0 and engine in ("a", "b") and _key_strata(strata)):
+        raise ValueError("Metadados inválidos na chave.")
+    return pair, engine, strata
+
+
+def _key_strata(strata):
+    return isinstance(strata, dict) and all(
+        isinstance(k, str) and k and isinstance(v, str) and v for k, v in strata.items())
+
+
+def _complete_pairs(seen, mapping, pairs):
+    return seen == set(mapping) and bool(pairs) and all("a" in p and "b" in p for p in pairs.values())
+
+
+def _pairs_from_cards(cards, mapping):
+    """Par -> estratos e decisão de cada motor, conferindo cada ficha contra a chave."""
+    seen, pairs = set(), {}
+    for card in cards:
+        card_id = _known_card_id(card, mapping, seen)
         seen.add(card_id)
         meta = mapping[card_id]
         if not isinstance(meta, dict):
             raise ValueError("Chave inválida.")
-        original, translation, rating = card.get("original"), card.get("traducao"), card.get("aceita")
-        if ("aceita" not in card or not isinstance(original, str) or not isinstance(translation, str) or
-                _fingerprint(original, translation) != meta.get("hash") or
-                (rating is not None and type(rating) is not bool)):
-            raise ValueError("Texto alterado ou decisão inválida na ficha.")
-        pair, engine, strata = meta.get("par"), meta.get("motor"), meta.get("estratos")
-        if (type(pair) is not int or pair < 0 or engine not in ("a", "b") or
-                not isinstance(strata, dict) or
-                any(not isinstance(k, str) or not k or not isinstance(v, str) or not v for k, v in strata.items())):
-            raise ValueError("Metadados inválidos na chave.")
+        rating = _checked_rating(card, meta)
+        pair, engine, strata = _checked_meta(meta)
         entry = pairs.setdefault(pair, {"estratos": strata})
         if entry["estratos"] != strata or engine in entry:
             raise ValueError("Par ou estratos inconsistentes na chave.")
         entry[engine] = rating
-    if seen != set(mapping) or not pairs or any("a" not in p or "b" not in p for p in pairs.values()):
+    if not _complete_pairs(seen, mapping, pairs):
         raise ValueError("Fichas incompletas ou chave inconsistente.")
+    return pairs
+
+
+def _group_pairs(pairs):
     groups = defaultdict(lambda: defaultdict(list))
     for pair in pairs.values():
         for name, value in pair["estratos"].items():
             groups[name][value].append(pair)
+    return groups
+
+
+def evaluate(blind, key):
+    if not _compatible(blind, key):
+        raise ValueError("Fichas ou chave incompatíveis.")
+    pairs = _pairs_from_cards(blind["fichas"], key["fichas"])
+    groups = _group_pairs(pairs)
     warnings = []
     if "selecao" in key:
         warnings.append("O resultado global é não ponderado; o sorteio por estratos não garante representatividade.")
@@ -241,7 +357,7 @@ def _write_new_pair(blind_path, key_path, blind, key):
         raise
 
 
-def main(argv=None):
+def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare = commands.add_parser("preparar", help="cria fichas cegas e chave separada")
@@ -259,30 +375,47 @@ def main(argv=None):
     inspect.add_argument("--estrato", action="append", help="inclui cruzamento dos estratos informados")
     progress = commands.add_parser("progresso", help="conta decisões sem precisar da chave")
     progress.add_argument("cego", type=Path)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _prepare_command(args):
+    samples = _read_json(args.amostras)
+    if (args.estrato is None) != (args.por_estrato is None):
+        raise ValueError("Use --estrato e --por-estrato juntos.")
+    if args.estrato is None and args.semente is not None:
+        raise ValueError("--semente exige seleção por estrato.")
+    population = len(samples) if isinstance(samples, list) else None
+    if args.estrato is not None:
+        samples = select_stratified_samples(samples, args.estrato, args.por_estrato, seed=args.semente)
+    blind, key = prepare_evaluation(samples)
+    if args.estrato is not None:
+        key["selecao"] = {"estratos": args.estrato, "por_estrato": args.por_estrato,
+                          "semente": args.semente, "populacao": population,
+                          "selecionadas": len(samples)}
+    _write_new_pair(args.cego, args.chave, blind, key)
+    print(f"Criadas {len(blind['fichas'])} fichas. Guarde a chave separada do revisor.")
+
+
+def _inspect_command(args):
+    print(json.dumps(inspect_sample_strata(_read_json(args.amostras), intersection=args.estrato), ensure_ascii=True, indent=2))
+
+
+def _progress_command(args):
+    print(json.dumps(blind_progress(_read_json(args.cego)), ensure_ascii=True, indent=2))
+
+
+def _report_command(args):
+    print(json.dumps(evaluate(_read_json(args.cego), _read_json(args.chave)), ensure_ascii=True, indent=2))
+
+
+_COMMANDS = {"preparar": _prepare_command, "inspecionar": _inspect_command,
+             "progresso": _progress_command, "relatorio": _report_command}
+
+
+def main(argv=None):
+    args = _parser().parse_args(argv)
     try:
-        if args.command == "preparar":
-            samples = _read_json(args.amostras)
-            if (args.estrato is None) != (args.por_estrato is None):
-                raise ValueError("Use --estrato e --por-estrato juntos.")
-            if args.estrato is None and args.semente is not None:
-                raise ValueError("--semente exige seleção por estrato.")
-            population = len(samples) if isinstance(samples, list) else None
-            if args.estrato is not None:
-                samples = select_stratified_samples(samples, args.estrato, args.por_estrato, seed=args.semente)
-            blind, key = prepare_evaluation(samples)
-            if args.estrato is not None:
-                key["selecao"] = {"estratos": args.estrato, "por_estrato": args.por_estrato,
-                                  "semente": args.semente, "populacao": population,
-                                  "selecionadas": len(samples)}
-            _write_new_pair(args.cego, args.chave, blind, key)
-            print(f"Criadas {len(blind['fichas'])} fichas. Guarde a chave separada do revisor.")
-        elif args.command == "inspecionar":
-            print(json.dumps(inspect_sample_strata(_read_json(args.amostras), intersection=args.estrato), ensure_ascii=True, indent=2))
-        elif args.command == "progresso":
-            print(json.dumps(blind_progress(_read_json(args.cego)), ensure_ascii=True, indent=2))
-        else:
-            print(json.dumps(evaluate(_read_json(args.cego), _read_json(args.chave)), ensure_ascii=True, indent=2))
+        _COMMANDS[args.command](args)
     except (OSError, ValueError) as exc:
         print(f"Erro: {exc}", file=sys.stderr)
         return 1

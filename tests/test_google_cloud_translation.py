@@ -257,3 +257,139 @@ def test_worker_without_key_aborts_before_any_call(tmp_path, monkeypatch):
 
     app, _ = harness.run_worker(tmp_path, no_gtx, provider="google-cloud")
     assert any("Sem chave do Google Cloud" in line for line in app.logs)
+
+
+def test_credentials_check_explains_each_failure():
+    def raising(exc):
+        def get(*_a, **_k):
+            raise exc
+        return get
+
+    def answering(response):
+        return lambda *_a, **_k: response
+
+    casos = [
+        (raising(requests.ConnectionError("https://x?key=segredo")),
+         "Não foi possível conectar ao Google Cloud Translation. Confira a rede."),
+        (raising(requests.Timeout()), "O Google Cloud Translation excedeu o tempo de resposta."),
+        (answering(Response(payload=ValueError("json"))),
+         "O Google Cloud Translation devolveu uma resposta inválida."),
+        (answering(Response(payload={"data": {}})),
+         "O Google Cloud Translation devolveu uma lista de idiomas inválida."),
+        (answering(Response(payload=None)),
+         "O Google Cloud Translation devolveu uma lista de idiomas inválida."),
+        (answering(languages("pt")),
+         "O idioma de origem xx não é oferecido pelo Google Cloud Translation."),
+    ]
+    for get, mensagem in casos:
+        assert gct.check_credentials("k", "xx", "pt", get=get) == (False, mensagem)
+    assert gct.check_credentials("k", "en", "", get=answering(languages("en", "pt"))) == (
+        False, "O idioma de destino ? não é oferecido pelo Google Cloud Translation.")
+    assert gct.check_credentials("k", "EN-gb", "PT", get=answering(languages("en", "pt-BR"))) == (
+        True, "Chave aceita; o par de idiomas selecionado está disponível.")
+
+
+def test_retries_are_announced_and_the_last_status_is_explained(monkeypatch):
+    monkeypatch.setattr(gct, "retry_delay_seconds", lambda tentativa, status: tentativa * 1.25)
+    respostas = [Response(429, headers={"Retry-After": "7"}), Response(503), Response(502), Response(500)]
+    logs = []
+    esperas = []
+    client = GoogleCloudTranslator("k", "en", "pt", post=lambda *a, **k: respostas.pop(0),
+                                   wait=lambda d, c: esperas.append((d, c)) or False)
+    cancel = Event()
+    assert client.translate_batch(["a"], "pt", logs.append, cancel) is None
+    assert logs == [
+        "[AVISO] Google Cloud Translation: nova tentativa em 7.0 s.",
+        "[AVISO] Google Cloud Translation: nova tentativa em 2.5 s.",
+        "[AVISO] Google Cloud Translation: nova tentativa em 3.8 s.",
+        "[ERRO] Google Cloud Translation respondeu HTTP 500.",
+    ]
+    assert esperas == [(7.0, cancel), (2.5, cancel), (3.75, cancel)]
+    assert client.requests_made == 4
+
+
+def test_a_huge_server_wait_names_the_wait_and_stops():
+    logs = []
+    client = GoogleCloudTranslator("k", "en", "pt", post=lambda *a, **k: Response(503, headers={"Retry-After": "3600"}),
+                                   wait=lambda *_: pytest.fail("esperou"))
+    assert client.translate_batch(["a"], "pt", logs.append, None) is None
+    assert logs == ["[ERRO] Google Cloud Translation respondeu HTTP 503. "
+                    "O servidor pediu 3600 s de espera; lote interrompido."]
+
+
+def test_a_network_error_is_retried_then_the_batch_goes_through(monkeypatch):
+    monkeypatch.setattr(gct, "retry_delay_seconds", lambda tentativa, status: 0.5 if status is None else 99)
+    respostas = [requests.Timeout("segredo"), Response(payload={"data": {"translations": [{"translatedText": "ok"}]}})]
+
+    def post(*_a, **_k):
+        resposta = respostas.pop(0)
+        if isinstance(resposta, Exception):
+            raise resposta
+        return resposta
+
+    logs = []
+    client = GoogleCloudTranslator("k", "en", "pt", post=post, wait=lambda *_: False)
+    assert client.translate_batch(["a"], "pt", logs.append, None) == ["ok"]
+    assert logs == ["[AVISO] Google Cloud Translation: nova tentativa em 0.5 s."]
+    assert client.requests_made == 2 and client.characters_sent == 2
+
+
+def test_an_unreadable_200_from_the_library_is_not_retried():
+    """`requests` levanta JSONDecodeError (uma RequestException) num 200 ilegivel."""
+    chamadas = []
+
+    def post(*_a, **_k):
+        chamadas.append(1)
+        return Response(payload=requests.JSONDecodeError("x", "doc", 0))
+
+    logs = []
+    client = GoogleCloudTranslator("k", "en", "pt", post=post, wait=lambda *_: pytest.fail("esperou"))
+    assert client.translate_batch(["a"], "pt", logs.append, None) is None
+    assert logs == ["[ERRO] Google Cloud Translation respondeu HTTP 200."]
+    assert len(chamadas) == 1
+
+
+def test_null_translations_fail_quietly():
+    client = GoogleCloudTranslator("k", "en", "pt", post=lambda *a, **k: Response(payload={"data": {"translations": None}}))
+    logs = []
+    assert client.translate_batch(["a"], "pt", logs.append, None) is None
+    assert logs == []
+
+
+@pytest.mark.parametrize(("translations", "mensagem"), [
+    ("ab", "[ERRO] O Google Cloud Translation devolveu um lote incompleto."),
+    (["x", "y"], "[ERRO] O Google Cloud Translation devolveu uma tradução vazia."),
+    ([{"translatedText": "x"}, {"translatedText": 5}], "[ERRO] O Google Cloud Translation devolveu uma tradução vazia."),
+])
+def test_malformed_translations_name_the_problem(translations, mensagem):
+    client = GoogleCloudTranslator("k", "en", "pt",
+                                   post=lambda *a, **k: Response(payload={"data": {"translations": translations}}))
+    logs = []
+    assert client.translate_batch(["a", "b"], "pt", logs.append, None) is None
+    assert logs == [mensagem]
+
+
+def test_cancel_between_groups_and_after_the_last_one(monkeypatch):
+    monkeypatch.setattr(gct, "MAX_SEGMENTS", 1)
+    for grupos in (1, 2):
+        cancel = Event()
+        calls = []
+        post = echo_post(calls)
+
+        def cancelling_post(*a, _post=post, _cancel=cancel, **k):
+            _cancel.set()
+            return _post(*a, **k)
+
+        client = GoogleCloudTranslator("k", "en", "pt", post=cancelling_post)
+        assert client.translate_batch(["a", "b"][:grupos], "pt", print, cancel) is None
+        assert len(calls) == 1
+
+
+def test_the_target_given_at_build_time_wins_and_the_call_target_fills_in():
+    calls = []
+    GoogleCloudTranslator("k", "en", "pt", post=echo_post(calls)).translate_batch(["x"], "es", print, None)
+    GoogleCloudTranslator("k", None, "", post=echo_post(calls)).translate_batch(["x"], "es", print, None)
+    assert [c[1]["json"] for c in calls] == [
+        {"q": ["x"], "target": "pt", "format": "text", "source": "en"},
+        {"q": ["x"], "target": "es", "format": "text"},
+    ]

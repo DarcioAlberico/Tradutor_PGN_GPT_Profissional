@@ -186,6 +186,23 @@ def anthropic_sdk_available() -> bool:
     return True
 
 
+def _cancelled(cancel_flag: CancelFlag | None) -> bool:
+    return cancel_flag is not None and cancel_flag.is_set()
+
+
+def _aligned_contexts(contexts: Sequence[tuple[str, str]] | None, total: int) -> list[tuple[str, str]]:
+    """Um contexto por item; se a lista nao casa com o lote, todos em branco."""
+    contextos = list(contexts or [])
+    if len(contextos) != total:
+        return [("", "")] * total
+    return contextos
+
+
+def _local_cli_command(command: str | None) -> str:
+    """O comando da IA local: o explicito (testes) ou o das configuracoes."""
+    return command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
+
+
 class ChatClient(Protocol):
     """O que um cliente de `chat/completions` precisa ter: `post` (o lote) e
     `get` (a conferencia de chave e modelo)."""
@@ -317,23 +334,27 @@ class LLMTranslator:
         """Traduz comentarios individualizados, preservando separadores literais."""
         if not parts or self.fatal_error is not None:
             return None
-        if cancel_flag is not None and cancel_flag.is_set():
+        if _cancelled(cancel_flag):
             return None
         partes = list(parts)
-        contextos = list(contexts or [])
-        if len(contextos) != len(partes):
-            contextos = [("", "")] * len(partes)
-        if len(partes) == 1 and partes[0] in self._divided:
-            # Ja saiu certo de uma das metades do ultimo lote dividido.
-            return [self._divided[partes[0]]]
-        if len(partes) > 1:
-            self._divided = {}
+        contextos = _aligned_contexts(contexts, len(partes))
+        ja_traduzida = self._from_last_division(partes)
+        if ja_traduzida is not None:
+            return ja_traduzida
         traduzidas = self._translate_parts(partes, contextos, log_message, cancel_flag)
         if traduzidas is None or not any(traduzidas):
             return None
         # O que faltou volta vazio: o worker ve o vazio como parte deslocada e
         # reenvia o comentario sozinho — o mesmo caminho do lote desalinhado.
         return [t or "" for t in traduzidas]
+
+    def _from_last_division(self, partes: list[str]) -> list[str] | None:
+        """O item sozinho que ja saiu certo do ultimo lote dividido; um lote novo esquece o anterior."""
+        if len(partes) == 1 and partes[0] in self._divided:
+            return [self._divided[partes[0]]]
+        if len(partes) > 1:
+            self._divided = {}
+        return None
 
     def _translate_parts(
         self,
@@ -355,7 +376,7 @@ class LLMTranslator:
         worker reenviar sozinho os itens do lote (a parte vazia e
         desalinhamento para ele), os que ja tem traducao nao pagam de novo.
         """
-        if cancel_flag is not None and cancel_flag.is_set():
+        if _cancelled(cancel_flag):
             return None
         itens = [
             {"id": n, "texto": parte, "antes": antes, "depois": depois}
@@ -364,35 +385,54 @@ class LLMTranslator:
         sugestoes = sugestoes_para_o_lote(partes, self.suggestion_rules)
         resposta, motivo = self._call(mensagem_do_lote(itens, sugestoes), log_message, cancel_flag)
         if resposta is None:
-            if motivo not in (REASON_CUT, REASON_REFUSAL):
-                return None
-            if len(partes) == 1:
-                return [None]
-            meio = len(partes) // 2
-            if log_message:
-                log_message(
-                    f"  - {self.spec.label}: lote de {len(partes)} itens dividido em "
-                    f"{meio} + {len(partes) - meio}"
-                )
-            esquerda = self._translate_parts(partes[:meio], contextos[:meio], log_message, cancel_flag)
-            if esquerda is None:
-                return None
-            direita = self._translate_parts(partes[meio:], contextos[meio:], log_message, cancel_flag)
-            if direita is None:
-                return None
-            traduzidas = esquerda + direita
+            traduzidas = self._split_and_retry(motivo, partes, contextos, log_message, cancel_flag)
         else:
-            por_id, problemas = validar_lote(resposta, range(1, len(partes) + 1))
-            if problemas and log_message:
-                log_message(f"  - {self.spec.label}: {'; '.join(problemas[:3])}")
-                self.usage.problems.extend(problemas)
-            if not por_id:
-                return None
-            traduzidas = [por_id.get(n) for n in range(1, len(partes) + 1)]
+            traduzidas = self._read_answer(resposta, len(partes), log_message)
+        if traduzidas is None:
+            return None
         for parte, traducao in zip(partes, traduzidas):
             if traducao:
                 self._divided[parte] = traducao
         return traduzidas
+
+    def _split_and_retry(
+        self,
+        motivo: str,
+        partes: list[str],
+        contextos: list[tuple[str, str]],
+        log_message: LogMessage | None,
+        cancel_flag: CancelFlag | None,
+    ) -> list[str | None] | None:
+        """Sem resposta: cortada ou recusada, cada metade de novo (B1); o resto e `None`."""
+        if motivo not in (REASON_CUT, REASON_REFUSAL):
+            return None
+        if len(partes) == 1:
+            return [None]
+        meio = len(partes) // 2
+        if log_message:
+            log_message(
+                f"  - {self.spec.label}: lote de {len(partes)} itens dividido em "
+                f"{meio} + {len(partes) - meio}"
+            )
+        esquerda = self._translate_parts(partes[:meio], contextos[:meio], log_message, cancel_flag)
+        if esquerda is None:
+            return None
+        direita = self._translate_parts(partes[meio:], contextos[meio:], log_message, cancel_flag)
+        if direita is None:
+            return None
+        return esquerda + direita
+
+    def _read_answer(
+        self, resposta: str, total: int, log_message: LogMessage | None
+    ) -> list[str | None] | None:
+        """A traducao de cada id, na ordem; `None` se nenhum id veio."""
+        por_id, problemas = validar_lote(resposta, range(1, total + 1))
+        if problemas and log_message:
+            log_message(f"  - {self.spec.label}: {'; '.join(problemas[:3])}")
+            self.usage.problems.extend(problemas)
+        if not por_id:
+            return None
+        return [por_id.get(n) for n in range(1, total + 1)]
 
     def _call(
         self, mensagem: str, log_message: LogMessage | None, cancel_flag: CancelFlag | None
@@ -439,6 +479,11 @@ class LLMTranslator:
         except OSError as exc:
             self._fatal(f"não foi possível iniciar a IA local ({exc})", log_message)
             return None, REASON_ERROR
+        return self._read_cli_result(resultado, log_message)
+
+    def _read_cli_result(
+        self, resultado: local_cli.CliResult, log_message: LogMessage | None
+    ) -> tuple[str | None, str]:
         if resultado.canceled:
             return None, REASON_ERROR
         if resultado.timed_out:
@@ -493,30 +538,39 @@ class LLMTranslator:
                 messages=[{"role": "user", "content": mensagem}],
                 output_config={"format": {"type": "json_schema", "schema": ESQUEMA_DO_LOTE}},
             )
-        except anthropic.AuthenticationError as exc:
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+            self._anthropic_failure(exc, log_message)
+            return None, REASON_ERROR
+        self._count_anthropic_usage(resposta)
+        return self._read_anthropic_answer(resposta, log_message)
+
+    def _anthropic_failure(self, exc: Exception, log_message: LogMessage | None) -> None:
+        """Conta da Anthropic (chave, permissao, modelo) e fatal; o resto e falha do lote."""
+        import anthropic
+
+        if isinstance(exc, anthropic.AuthenticationError):
             self._fatal(f"chave recusada pela Anthropic ({exc.status_code})", log_message)
-            return None, REASON_ERROR
-        except anthropic.PermissionDeniedError as exc:
+        elif isinstance(exc, anthropic.PermissionDeniedError):
             self._fatal(f"chave sem permissao na Anthropic ({exc.status_code})", log_message)
-            return None, REASON_ERROR
-        except anthropic.NotFoundError:
+        elif isinstance(exc, anthropic.NotFoundError):
             self._fatal(f"modelo '{self.model}' nao existe na Anthropic", log_message)
-            return None, REASON_ERROR
-        except anthropic.RateLimitError:
+        elif isinstance(exc, anthropic.RateLimitError):
             self._failure("limite de requisicoes da Anthropic (429) esgotou as tentativas", log_message)
-            return None, REASON_ERROR
-        except anthropic.APIStatusError as exc:
+        elif isinstance(exc, anthropic.APIStatusError):
             self._failure(f"erro {exc.status_code} da Anthropic", log_message)
-            return None, REASON_ERROR
-        except anthropic.APIConnectionError:
+        else:
             self._failure("sem conexao com a Anthropic", log_message)
-            return None, REASON_ERROR
+
+    def _count_anthropic_usage(self, resposta: Any) -> None:
         uso = getattr(resposta, "usage", None)
-        if uso is not None:
-            self.usage.input_tokens += getattr(uso, "input_tokens", 0) or 0
-            self.usage.output_tokens += getattr(uso, "output_tokens", 0) or 0
-            self.usage.cache_read_tokens += getattr(uso, "cache_read_input_tokens", 0) or 0
-            self.usage.cache_write_tokens += getattr(uso, "cache_creation_input_tokens", 0) or 0
+        if uso is None:
+            return
+        self.usage.input_tokens += getattr(uso, "input_tokens", 0) or 0
+        self.usage.output_tokens += getattr(uso, "output_tokens", 0) or 0
+        self.usage.cache_read_tokens += getattr(uso, "cache_read_input_tokens", 0) or 0
+        self.usage.cache_write_tokens += getattr(uso, "cache_creation_input_tokens", 0) or 0
+
+    def _read_anthropic_answer(self, resposta: Any, log_message: LogMessage | None) -> tuple[str | None, str]:
         if getattr(resposta, "stop_reason", None) == "refusal":
             self._failure("a Anthropic recusou o lote (refusal)", log_message)
             return None, REASON_REFUSAL
@@ -551,7 +605,7 @@ class LLMTranslator:
         cabecalhos = {"Authorization": f"Bearer {self.api_key}"}
         url = f"{self.spec.base_url}/chat/completions"
         for tentativa in range(1, MAX_ATTEMPTS + 1):
-            if cancel_flag is not None and cancel_flag.is_set():
+            if _cancelled(cancel_flag):
                 return None, REASON_ERROR
             self.usage.requests += 1
             try:
@@ -564,23 +618,29 @@ class LLMTranslator:
                     continue
                 self._failure(f"sem conexao com {self.spec.label}", log_message)
                 return None, REASON_ERROR
+            # 401, 403 e 404 nao estao em RETRYABLE_STATUS: decidem na primeira.
             status = resposta.status_code
-            if status in (401, 403):
-                self._fatal(f"chave recusada por {self.spec.label} ({status})", log_message)
-                return None, REASON_ERROR
-            if status == 404:
-                self._fatal(f"modelo '{self.model}' nao existe em {self.spec.label}", log_message)
-                return None, REASON_ERROR
-            if status in RETRYABLE_STATUS and tentativa < MAX_ATTEMPTS:
-                time.sleep(retry_delay_seconds(tentativa, status))
-                continue
-            if status != 200:
-                self._failure(
-                    f"erro {status} de {self.spec.label}", log_message
-                )
-                return None, REASON_ERROR
-            return self._parse_chat_completion(resposta, log_message)
+            if status not in RETRYABLE_STATUS or tentativa == MAX_ATTEMPTS:
+                return self._chat_outcome(resposta, log_message)
+            time.sleep(retry_delay_seconds(tentativa, status))
         return None, REASON_ERROR
+
+    def _chat_outcome(
+        self, resposta: requests.Response, log_message: LogMessage | None
+    ) -> tuple[str | None, str]:
+        status = resposta.status_code
+        if status in (401, 403):
+            self._fatal(f"chave recusada por {self.spec.label} ({status})", log_message)
+            return None, REASON_ERROR
+        if status == 404:
+            self._fatal(f"modelo '{self.model}' nao existe em {self.spec.label}", log_message)
+            return None, REASON_ERROR
+        if status != 200:
+            self._failure(
+                f"erro {status} de {self.spec.label}", log_message
+            )
+            return None, REASON_ERROR
+        return self._parse_chat_completion(resposta, log_message)
 
     def _parse_chat_completion(
         self, resposta: requests.Response, log_message: LogMessage | None
@@ -590,14 +650,7 @@ class LLMTranslator:
         except ValueError:
             self._failure(f"resposta de {self.spec.label} nao e JSON", log_message)
             return None, REASON_ERROR
-        uso = dados.get("usage") or {}
-        detalhes = uso.get("prompt_tokens_details") or {}
-        em_cache = int(detalhes.get("cached_tokens") or uso.get("prompt_cache_hit_tokens") or 0)
-        # `prompt_tokens` INCLUI o que veio do cache; `Usage.input_tokens` e
-        # so o que foi cobrado inteiro (ver o docstring de `Usage`).
-        self.usage.input_tokens += max(0, int(uso.get("prompt_tokens") or 0) - em_cache)
-        self.usage.cache_read_tokens += em_cache
-        self.usage.output_tokens += int(uso.get("completion_tokens") or 0)
+        self._count_chat_usage(dados)
         try:
             escolha = dados["choices"][0]
             mensagem = escolha["message"]
@@ -614,6 +667,16 @@ class LLMTranslator:
         if not isinstance(conteudo, str):
             conteudo = json.dumps(conteudo)
         return conteudo, REASON_OK
+
+    def _count_chat_usage(self, dados: Any) -> None:
+        uso = dados.get("usage") or {}
+        detalhes = uso.get("prompt_tokens_details") or {}
+        em_cache = int(detalhes.get("cached_tokens") or uso.get("prompt_cache_hit_tokens") or 0)
+        # `prompt_tokens` INCLUI o que veio do cache; `Usage.input_tokens` e
+        # so o que foi cobrado inteiro (ver o docstring de `Usage`).
+        self.usage.input_tokens += max(0, int(uso.get("prompt_tokens") or 0) - em_cache)
+        self.usage.cache_read_tokens += em_cache
+        self.usage.output_tokens += int(uso.get("completion_tokens") or 0)
 
     # ---------------------------------------------------------------- erros
 
@@ -658,8 +721,7 @@ def check_credentials(
     if spec is None:
         return False, f"provedor desconhecido: {provider_id!r}"
     if spec.kind == "cli":
-        comando = command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
-        return local_cli.check_command(comando, model)
+        return local_cli.check_command(_local_cli_command(command), model)
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         return False, "sem chave para testar"
@@ -684,19 +746,25 @@ def _check_anthropic(spec: ProviderSpec, modelo: str, chave: str, client: Any) -
         )
     try:
         resposta = client.models.retrieve(modelo)
-    except anthropic.AuthenticationError:
-        return False, "chave recusada (401)"
-    except anthropic.PermissionDeniedError:
-        return False, "chave sem permissão (403)"
-    except anthropic.NotFoundError:
-        return False, f"modelo '{modelo}' não existe"
-    except anthropic.APIConnectionError:
-        return False, "sem conexão com a Anthropic"
-    except anthropic.APIStatusError as exc:
-        return False, f"erro {exc.status_code} da Anthropic"
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+        return False, _anthropic_check_error(exc, modelo)
     nome = getattr(resposta, "display_name", "") or ""
     detalhe = f" ({nome})" if nome and nome != modelo else ""
     return True, f"chave aceita; modelo {modelo}{detalhe} existe"
+
+
+def _anthropic_check_error(exc: Exception, modelo: str) -> str:
+    import anthropic
+
+    if isinstance(exc, anthropic.AuthenticationError):
+        return "chave recusada (401)"
+    if isinstance(exc, anthropic.PermissionDeniedError):
+        return "chave sem permissão (403)"
+    if isinstance(exc, anthropic.NotFoundError):
+        return f"modelo '{modelo}' não existe"
+    if isinstance(exc, anthropic.APIStatusError):
+        return f"erro {exc.status_code} da Anthropic"
+    return "sem conexão com a Anthropic"
 
 
 def _check_chat_completions(
@@ -716,11 +784,19 @@ def _check_chat_completions(
         return False, f"erro {status} do provedor"
     # 404: o modelo nao existe — ou o provedor nao tem o endpoint do id (a
     # DeepSeek documenta so a lista). A lista decide.
+    return _model_in_list(modelo, _listed_models(spec, cabecalhos, session))
+
+
+def _listed_models(spec: ProviderSpec, cabecalhos: dict[str, str], session: ChatClient) -> list[str]:
+    """Os ids de `GET /models`; vazia se a lista nao veio ou nao se le."""
     try:
         lista = session.get(f"{spec.base_url}/models", headers=cabecalhos, timeout=CHECK_TIMEOUT, allow_redirects=False)
-        ids = [str(item.get("id", "")) for item in (lista.json().get("data") or [])] if lista.status_code == 200 else []
+        return [str(item.get("id", "")) for item in (lista.json().get("data") or [])] if lista.status_code == 200 else []
     except (requests.RequestException, ValueError, AttributeError):
-        ids = []
+        return []
+
+
+def _model_in_list(modelo: str, ids: list[str]) -> tuple[bool, str]:
     if modelo in ids:
         return True, f"chave aceita; modelo {modelo} existe"
     if ids:
@@ -749,16 +825,8 @@ def build_translator(
     if spec is None:
         raise ValueError(f"provedor desconhecido: {provider_id!r}")
     if spec.kind == "cli":
-        comando = command if command is not None else read_llm_settings(load_settings())[COMMAND_SETTING_KEY]
-        try:
-            argv = local_cli.split_command(comando, model)
-        except local_cli.CommandError as exc:
-            raise LookupError(f"IA local: {exc}") from exc
-        if local_cli.resolve_executable(argv) is None:
-            raise LookupError(f"IA local: programa '{argv[0]}' não encontrado no PATH")
-        return LLMTranslator(
-            spec, model, "", source_language, target_language,
-            automatic_rules, suggestion_rules, command=comando,
+        return _build_cli_translator(
+            spec, model, source_language, target_language, automatic_rules, suggestion_rules, command
         )
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
@@ -767,4 +835,26 @@ def build_translator(
         raise ImportError("o pacote 'anthropic' nao esta instalado (uv sync --extra llm)")
     return LLMTranslator(
         spec, model, chave, source_language, target_language, automatic_rules, suggestion_rules
+    )
+
+
+def _build_cli_translator(
+    spec: ProviderSpec,
+    model: str,
+    source_language: str,
+    target_language: str,
+    automatic_rules: list[Any] | None,
+    suggestion_rules: list[Any] | None,
+    command: str | None,
+) -> LLMTranslator:
+    comando = _local_cli_command(command)
+    try:
+        argv = local_cli.split_command(comando, model)
+    except local_cli.CommandError as exc:
+        raise LookupError(f"IA local: {exc}") from exc
+    if local_cli.resolve_executable(argv) is None:
+        raise LookupError(f"IA local: programa '{argv[0]}' não encontrado no PATH")
+    return LLMTranslator(
+        spec, model, "", source_language, target_language,
+        automatic_rules, suggestion_rules, command=comando,
     )

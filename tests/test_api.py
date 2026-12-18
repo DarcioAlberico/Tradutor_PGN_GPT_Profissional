@@ -530,6 +530,37 @@ class TranslateTextChunkTests(unittest.TestCase):
         )
 
 
+class SplitTextTests(unittest.TestCase):
+    """Onde o texto longo e cortado antes de ir para a API."""
+
+    def test_short_text_goes_whole(self):
+        self.assertEqual(split_text_for_translation("  oi.  tchau  ", max_chars=20), ["  oi.  tchau  "])
+
+    def test_sentences_are_joined_while_they_fit(self):
+        self.assertEqual(
+            split_text_for_translation("Ab. Cd. Ef. Gh.", max_chars=8),
+            ["Ab. Cd.", "Ef. Gh."],
+        )
+
+    def test_a_sentence_that_does_not_fit_starts_a_new_part(self):
+        self.assertEqual(
+            split_text_for_translation("Um dois. Tres quatro. Cinco.", max_chars=12),
+            ["Um dois.", "Tres quatro.", "Cinco."],
+        )
+
+    def test_an_oversized_sentence_closes_the_current_part_and_is_cut(self):
+        self.assertEqual(
+            split_text_for_translation("Ab. Cd. Efghijklmnop. Qr.", max_chars=10),
+            ["Ab. Cd.", "Efghijklmn", "op.", "Qr."],
+        )
+
+    def test_trailing_space_after_the_last_sentence_adds_nothing(self):
+        self.assertEqual(
+            split_text_for_translation("Ab. Cd. Ef. ", max_chars=5),
+            ["Ab.", "Cd.", "Ef."],
+        )
+
+
 class TranslateTextTests(unittest.TestCase):
     """A camada acima: divisao em partes e cancelamento."""
 

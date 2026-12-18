@@ -39,29 +39,59 @@ def check_instance(url, source, target, *, get=None):
         endpoint = validate_url(url) + "/languages"
     except (ValueError, TypeError):
         return False, "Endereço LibreTranslate inválido."
+    languages, error = _fetch_languages(endpoint, get)
+    if error is not None:
+        return False, error
+    if not _valid_languages(languages):
+        return False, "O servidor devolveu uma lista de idiomas inválida."
+    if not _offers_pair(languages, source, target):
+        return False, "O servidor não oferece o par de idiomas selecionado. Instale os modelos correspondentes."
+    return True, f"Conexão disponível; idioma de origem {source or 'automático'} e destino {target} disponíveis."
+
+
+def _fetch_languages(endpoint, get):
+    """`(idiomas, None)` com a resposta da instância, ou `(None, mensagem)`."""
     try:
         response = (get or requests.get)(endpoint, timeout=(5, 10), allow_redirects=False)
         try:
             if response.status_code != 200:
-                return False, _http_error(response.status_code)
-            languages = response.json()
+                return None, _http_error(response.status_code)
+            return response.json(), None
         finally:
             response.close()
     except requests.RequestException as exc:
-        return False, _network_error(exc)
+        return None, _network_error(exc)
     except (ValueError, AttributeError):
-        return False, "O servidor devolveu uma lista de idiomas inválida."
-    if not isinstance(languages, list) or not languages or any(
-        not isinstance(item, dict) or not isinstance(item.get("code"), str)
-        or not isinstance(item.get("targets"), list)
-        or any(not isinstance(code, str) for code in item["targets"])
-        for item in languages
-    ):
-        return False, "O servidor devolveu uma lista de idiomas inválida."
+        return None, "O servidor devolveu uma lista de idiomas inválida."
+
+
+def _valid_language(item):
+    return (
+        isinstance(item, dict) and isinstance(item.get("code"), str)
+        and isinstance(item.get("targets"), list)
+        and all(isinstance(code, str) for code in item["targets"])
+    )
+
+
+def _valid_languages(languages):
+    return isinstance(languages, list) and bool(languages) and all(_valid_language(item) for item in languages)
+
+
+def _offers_pair(languages, source, target):
     available = [item for item in languages if not source or source == "auto" or item["code"] == source]
-    if not target or not any(target in item["targets"] for item in available):
-        return False, "O servidor não oferece o par de idiomas selecionado. Instale os modelos correspondentes."
-    return True, f"Conexão disponível; idioma de origem {source or 'automático'} e destino {target} disponíveis."
+    return bool(target) and any(target in item["targets"] for item in available)
+
+
+def _cancelled(cancel_flag):
+    return cancel_flag is not None and cancel_flag.is_set()
+
+
+def _complete_batch(result, texts):
+    """Uma traducao nao vazia para cada texto enviado."""
+    return (
+        isinstance(result, list) and len(result) == len(texts)
+        and all(isinstance(item, str) and item.strip() for item in result)
+    )
 
 
 class LibreTranslator:
@@ -78,29 +108,38 @@ class LibreTranslator:
         return "Motor LibreTranslate configurado."
 
     def translate_batch(self, texts, target, log_message, cancel_flag, contexts=None):
-        if cancel_flag is not None and cancel_flag.is_set():
+        if _cancelled(cancel_flag):
             return None
+        answered, result = self._request(self._payload(texts), log_message)
+        if not answered:
+            return None
+        if _cancelled(cancel_flag):
+            return None
+        if not _complete_batch(result, texts):
+            log_message("[ERRO] LibreTranslate devolveu um lote incompleto ou inválido.")
+            return None
+        return result
+
+    def _payload(self, texts):
         payload = {"q": texts, "source": self.source, "target": self.target, "format": "text"}
         if self.api_key:
             payload["api_key"] = self.api_key
+        return payload
+
+    def _request(self, payload, log_message):
+        """`(True, translatedText)`, ou `(False, None)` com o erro ja registrado."""
         try:
             response = self.post(self.url + "/translate", json=payload, timeout=(10, 120), allow_redirects=False)
             try:
                 if response.status_code != 200:
                     log_message("[ERRO] " + _http_error(response.status_code))
-                    return None
-                result = response.json().get("translatedText")
+                    return False, None
+                return True, response.json().get("translatedText")
             finally:
                 response.close()
         except requests.RequestException as exc:
             log_message("[ERRO] " + _network_error(exc))
-            return None
+            return False, None
         except (ValueError, AttributeError):
             log_message("[ERRO] Não foi possível obter resposta válida do LibreTranslate. Confira se a instância está em execução.")
-            return None
-        if cancel_flag is not None and cancel_flag.is_set():
-            return None
-        if not isinstance(result, list) or len(result) != len(texts) or any(not isinstance(item, str) or not item.strip() for item in result):
-            log_message("[ERRO] LibreTranslate devolveu um lote incompleto ou inválido.")
-            return None
-        return result
+            return False, None

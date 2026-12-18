@@ -182,29 +182,37 @@ def unprotect(registro: object) -> str | None:
     if not isinstance(registro, dict):
         return None
     if registro.get("cifra") == CIFRA_KEYRING:
-        modulo = _keyring_module()
-        conta = registro.get("conta")
-        if modulo is None or not isinstance(conta, str) or not conta:
-            return None
-        try:
-            valor = modulo.get_password(KEYRING_SERVICE, conta)
-        except Exception:
-            return None
-        return valor if isinstance(valor, str) and valor else None
+        return _from_keyring(registro)
     try:
         bruto = base64.b64decode(str(registro.get("valor", "")), validate=True)
     except (ValueError, TypeError):
         return None
-    cifra = registro.get("cifra")
     try:
-        if cifra == CIFRA_DPAPI:
-            if not dpapi_available():
-                return None
-            return _dpapi("CryptUnprotectData", bruto).decode("utf-8")
-        if cifra == CIFRA_NENHUMA:
-            return bruto.decode("utf-8")
+        return _decipher(registro.get("cifra"), bruto)
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _from_keyring(registro: dict[Any, Any]) -> str | None:
+    modulo = _keyring_module()
+    conta = registro.get("conta")
+    if modulo is None or not isinstance(conta, str) or not conta:
+        return None
+    try:
+        valor = modulo.get_password(KEYRING_SERVICE, conta)
+    except Exception:
+        return None
+    return valor if isinstance(valor, str) and valor else None
+
+
+def _decipher(cifra: object, bruto: bytes) -> str | None:
+    """Decifra `bruto` conforme a cifra; `None` se a cifra nao e conhecida aqui."""
+    if cifra == CIFRA_DPAPI:
+        if not dpapi_available():
+            return None
+        return _dpapi("CryptUnprotectData", bruto).decode("utf-8")
+    if cifra == CIFRA_NENHUMA:
+        return bruto.decode("utf-8")
     return None
 
 

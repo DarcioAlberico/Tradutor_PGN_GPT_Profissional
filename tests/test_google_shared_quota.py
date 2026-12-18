@@ -158,3 +158,76 @@ def test_daily_limit_wait_can_be_cancelled_instead_of_immediate_failure(tmp_path
 
     assert control.wait(Flag()) is False
     assert waits == [1]
+
+
+def _store(path, sql, *params):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(str(path))) as connection, connection:
+        connection.execute(sql, params)
+
+
+@pytest.mark.parametrize(('now', 'monotonic_now'), [(float('nan'), 1000), (1000, float('inf'))])
+def test_a_non_finite_clock_reading_is_refused(tmp_path, now, monotonic_now):
+    control = GoogleCooldown(tmp_path / 'quota.db')
+    with pytest.raises(ValueError, match='invalid clock value'):
+        control.reserve(now=now, monotonic_now=monotonic_now)
+
+
+def test_a_corrupt_stored_clock_is_refused(tmp_path):
+    control = GoogleCooldown(tmp_path / 'quota.db')
+    assert control.reserve(now=1000, monotonic_now=1000) == 0
+    _store(control.path, "UPDATE quota_clock SET wall='inf'")
+    with pytest.raises(ValueError, match='invalid clock state'):
+        control.reserve(now=1001, monotonic_now=1001)
+
+
+def test_a_corrupt_cooldown_is_refused_with_or_without_a_clock_jump(tmp_path):
+    for jump in (False, True):
+        control = GoogleCooldown(tmp_path / f'quota-{jump}.db')
+        control.defer(30, now=1000)
+        _store(control.path, "UPDATE cooldown SET deadline='nan'")
+        with pytest.raises(ValueError, match='invalid cooldown state'):
+            control.reserve(now=90000 if jump else 1001, monotonic_now=10 if jump else 1001)
+
+
+def test_a_clock_jump_restarts_the_cooldown_from_the_new_time(tmp_path):
+    control = GoogleCooldown(tmp_path / 'quota.db')
+    control.defer(30, now=1000)
+    assert control.reserve(now=1010, monotonic_now=1010) == 20
+    delay = control.reserve(now=5000, monotonic_now=1011)
+    assert delay == 20 and delay.reason == 'cooldown'
+
+
+def test_an_endless_wait_is_announced_and_refused_without_sleeping(tmp_path, monkeypatch):
+    control = GoogleCooldown(tmp_path / 'quota.db')
+    monkeypatch.setattr(control, 'reserve', lambda: float('inf'))
+    messages, waits = [], []
+
+    class Flag:
+        def is_set(self):
+            return False
+
+        def wait(self, delay):
+            waits.append(delay)
+            return True
+
+    assert control.wait(Flag(), on_wait=lambda: messages.append('waiting')) is False
+    assert messages == ['waiting'] and waits == []
+
+
+def test_without_a_cancel_flag_the_wait_sleeps_and_reports_each_pause(tmp_path, monkeypatch):
+    from tradutor_pgn import google_cooldown
+    from tradutor_pgn.google_cooldown import ReservationDelay
+
+    control = GoogleCooldown(tmp_path / 'quota.db')
+    delays = iter([ReservationDelay(0.5, 'cooldown'), 3.0, 0.0])
+    monkeypatch.setattr(control, 'reserve', lambda: next(delays))
+    clock = iter([10.0, 10.5, 20.0, 21.0])
+    monkeypatch.setattr(google_cooldown.time, 'monotonic', lambda: next(clock))
+    sleeps, observed = [], []
+    monkeypatch.setattr(google_cooldown.time, 'sleep', sleeps.append)
+    assert control.wait(on_delay=lambda reason, seconds: observed.append((reason, seconds))) is True
+    assert sleeps == [0.5, 1.0]
+    assert observed == [('cooldown', 0.5), (None, 1.0)]

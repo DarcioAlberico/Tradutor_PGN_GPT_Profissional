@@ -1,5 +1,6 @@
 """RG-051: fora do Windows, a chave vai para o chaveiro do sistema quando ha um."""
 
+import base64
 import json
 import os
 import stat
@@ -122,6 +123,77 @@ class NoKeyringTests(unittest.TestCase):
         erros.KeyringError = Exception
         with patch.dict(sys.modules, {"keyring": modulo, "keyring.errors": erros}):
             self.assertIsNone(api_keys._keyring_module())
+
+
+class UnprotectTests(unittest.TestCase):
+    """O que `unprotect` devolve para cada tipo de registro, inclusive os estragados."""
+
+    def setUp(self):
+        self.fake = FakeKeyring()
+        for alvo, valor in (
+            ("tradutor_pgn.api_keys.dpapi_available", False),
+            ("tradutor_pgn.api_keys._keyring_module", self.fake),
+        ):
+            p = patch(alvo, return_value=valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def aberto(dados):
+        return {"cifra": api_keys.CIFRA_NENHUMA, "valor": base64.b64encode(dados).decode("ascii")}
+
+    def test_something_that_is_not_a_record_is_unreadable(self):
+        for registro in (None, "c2stMQ==", ["nenhuma", "c2stMQ=="]):
+            with self.subTest(registro=registro):
+                self.assertIsNone(api_keys.unprotect(registro))
+
+    def test_a_keyring_record_reads_only_a_filled_text(self):
+        conta = {"cifra": api_keys.CIFRA_KEYRING, "valor": "", "conta": "openai@x"}
+        for guardado, esperado in (("sk-1", "sk-1"), ("", None), (b"sk-1", None)):
+            with self.subTest(guardado=guardado):
+                self.fake.store[(api_keys.KEYRING_SERVICE, "openai@x")] = guardado
+                self.assertEqual(api_keys.unprotect(conta), esperado)
+        for ruim in ("", None, 3):
+            with self.subTest(conta=ruim):
+                self.assertIsNone(api_keys.unprotect({**conta, "conta": ruim}))
+
+    def test_a_keyring_record_without_keyring_is_unreadable_even_with_a_value(self):
+        registro = {"cifra": api_keys.CIFRA_KEYRING, "valor": "c2stMQ==", "conta": "openai@x"}
+        with patch("tradutor_pgn.api_keys._keyring_module", return_value=None):
+            self.assertIsNone(api_keys.unprotect(registro))
+
+    def test_a_keyring_that_fails_to_read_is_unreadable(self):
+        def trancado(service, account):
+            raise RuntimeError("trancado")
+
+        self.fake.get_password = trancado
+        self.assertIsNone(api_keys.unprotect(
+            {"cifra": api_keys.CIFRA_KEYRING, "valor": "c2stMQ==", "conta": "openai@x"}))
+
+    def test_a_plain_record_decodes_the_base64(self):
+        self.assertEqual(api_keys.unprotect(self.aberto(("sk-" + chr(0xE7)).encode())), "sk-" + chr(0xE7))
+        self.assertEqual(api_keys.unprotect({"cifra": api_keys.CIFRA_NENHUMA}), "")
+
+    def test_a_damaged_value_is_unreadable(self):
+        for registro in (self.aberto(b"\xff\xfe"), {"cifra": api_keys.CIFRA_NENHUMA, "valor": "@@@@"},
+                         {"cifra": api_keys.CIFRA_NENHUMA, "valor": 123}):
+            with self.subTest(registro=registro):
+                self.assertIsNone(api_keys.unprotect(registro))
+
+    def test_an_unknown_cipher_is_unreadable(self):
+        self.assertIsNone(api_keys.unprotect({**self.aberto(b"sk-1"), "cifra": "rot13"}))
+        self.assertIsNone(api_keys.unprotect({"valor": base64.b64encode(b"sk-1").decode("ascii")}))
+
+    def test_a_dpapi_record_is_only_deciphered_on_windows(self):
+        registro = {**self.aberto(b"cifrado"), "cifra": api_keys.CIFRA_DPAPI}
+        with patch("tradutor_pgn.api_keys._dpapi", side_effect=AssertionError("fora do Windows")):
+            self.assertIsNone(api_keys.unprotect(registro))
+        with patch("tradutor_pgn.api_keys.dpapi_available", return_value=True):
+            for saida, esperado in ((b"sk-1", "sk-1"), (OSError(13, "outra conta"), None), (b"\xff", None)):
+                with self.subTest(saida=saida), \
+                        patch("tradutor_pgn.api_keys._dpapi", side_effect=[saida]) as dpapi:
+                    self.assertEqual(api_keys.unprotect(registro), esperado)
+                    dpapi.assert_called_once_with("CryptUnprotectData", b"cifrado")
 
 
 if __name__ == "__main__":

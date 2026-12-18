@@ -94,3 +94,85 @@ def test_settings_check_runs_in_background_and_updates_the_ui(monkeypatch):
     scheduled.pop()()
     assert window.libre_test_button.values["state"] == "normal"
     assert window.libre_test_label.values["text"] == "servidor disponível"
+
+
+def _answer(status, payload):
+    return lambda *a, **k: Response(status, payload)
+
+
+def test_connection_test_names_each_failure_exactly():
+    invalida = "O servidor devolveu uma lista de idiomas inválida."
+
+    def raising(*_a, **_k):
+        raise requests.ConnectionError("private")
+
+    class Unreadable(Response):
+        def json(self):
+            raise ValueError("private")
+
+    casos = [
+        ("ftp://localhost:5000", _answer(200, []), "Endereço LibreTranslate inválido."),
+        (None, _answer(200, []), "Endereço LibreTranslate inválido."),
+        ("http://localhost:5000", _answer(500, {}),
+         "LibreTranslate respondeu HTTP 500; confira a instância, os idiomas e a chave."),
+        ("http://localhost:5000", raising,
+         "Não foi possível estabelecer conexão com o LibreTranslate. Confira o endereço e se o servidor está em execução."),
+        ("http://localhost:5000", lambda *a, **k: Unreadable(200, None), invalida),
+    ]
+    for payload in ([], ["en"], [{"code": 1, "targets": []}], [{"code": "en"}],
+                    [{"code": "en", "targets": ["pt", 1]}], {"code": "en"}):
+        casos.append(("http://localhost:5000", _answer(200, payload), invalida))
+    for url, get, mensagem in casos:
+        assert check_instance(url, "en", "pt", get=get) == (False, mensagem)
+
+
+def test_connection_test_matches_source_and_target():
+    par = "O servidor não oferece o par de idiomas selecionado. Instale os modelos correspondentes."
+    langs = _answer(200, [{"code": "en", "targets": ["pt"]}, {"code": "es", "targets": ["fr"]}])
+    assert check_instance("http://localhost:5000", "auto", "fr", get=langs) == (
+        True, "Conexão disponível; idioma de origem auto e destino fr disponíveis.")
+    assert check_instance("http://localhost:5000", "", "pt", get=langs) == (
+        True, "Conexão disponível; idioma de origem automático e destino pt disponíveis.")
+    assert check_instance("http://localhost:5000", "en", "fr", get=langs) == (False, par)
+    assert check_instance("http://localhost:5000", "en", "", get=langs) == (False, par)
+    vazio = _answer(200, [{"code": "en", "targets": [""]}])
+    assert check_instance("http://localhost:5000", "en", "", get=vazio) == (False, par)
+
+
+def test_batch_failures_after_the_request_are_explained():
+    incompleto = "[ERRO] LibreTranslate devolveu um lote incompleto ou inválido."
+
+    class Unreadable(Response):
+        def json(self):
+            raise ValueError("private")
+
+    casos = [
+        (Unreadable(200, None),
+         "[ERRO] Não foi possível obter resposta válida do LibreTranslate. Confira se a instância está em execução."),
+        (Response(200, ["not", "a dict"]),
+         "[ERRO] Não foi possível obter resposta válida do LibreTranslate. Confira se a instância está em execução."),
+        (Response(200, {}), incompleto),
+        (Response(200, {"translatedText": "Olá mundo"}), incompleto),
+        (Response(200, {"translatedText": ["Olá", "  "]}), incompleto),
+        (Response(200, {"translatedText": ["Olá", 3]}), incompleto),
+    ]
+    for response, mensagem in casos:
+        logs = []
+        client = LibreTranslator("http://localhost:5000", None, "en", "pt", post=lambda *a, _r=response, **k: _r)
+        assert client.translate_batch(["a", "b"], "pt", logs.append, Event()) is None
+        assert logs == [mensagem]
+        assert response.closed
+
+
+def test_cancel_during_the_request_discards_the_answer_quietly():
+    cancel = Event()
+    logs = []
+
+    def post(*_a, **_k):
+        cancel.set()
+        return Response(200, {"translatedText": ["Olá"]})
+
+    client = LibreTranslator("http://localhost:5000", None, "en", "pt", post=post)
+    assert client.translate_batch(["a"], "pt", logs.append, cancel) is None
+    assert logs == []
+    assert client.translate_batch(["a"], "pt", logs.append, None) == ["Olá"]

@@ -317,3 +317,127 @@ class WiringTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitCommandEdgeTests(unittest.TestCase):
+    def test_an_unclosed_quote_is_named(self):
+        with self.assertRaisesRegex(local_cli.CommandError, "^comando mal formado: "):
+            local_cli.split_command('"C:\\sem fim\\lms.exe chat {modelo}', "m")
+
+    def test_every_placeholder_is_replaced_and_the_model_is_trimmed(self):
+        self.assertEqual(
+            local_cli.split_command("prog --a={modelo} --b={model}{modelo} x", "  qwen  "),
+            ["prog", "--a=qwen", "--b=qwenqwen", "x"],
+        )
+
+    @unittest.skipUnless(os.name == "nt", "as aspas so ficam no argumento no modo nao-POSIX")
+    def test_only_matching_outer_quotes_are_removed(self):
+        self.assertEqual(
+            local_cli.split_command("prog 'a b' \"c\" {modelo}", "m"),
+            ["prog", "a b", "c", "m"],
+        )
+
+
+class ListModelsTests(unittest.TestCase):
+    """`_list_models`/`check_command` com o `run_cli` trocado: so o que ele faz com a saida."""
+
+    SAIDA = "\n".join([
+        "NAME            ID        SIZE",
+        "qwen3:8b        abc       5 GB",
+        "-----------------------------",
+        "",
+        "llama3@q4       def       4 GB",
+        "You have 2 models",
+        "EMBEDDING x",
+    ])
+
+    def confere(self, modelo, resultado=None, erro=None, programa="ollama"):
+        resultado = resultado or local_cli.CliResult(self.SAIDA, "", 0)
+        with mock.patch.object(local_cli, "resolve_executable", return_value=f"C:/bin/{programa}.exe"), \
+                mock.patch.object(local_cli, "run_cli", return_value=resultado, side_effect=erro) as rodou:
+            resposta = local_cli.check_command(f"{programa} run {{modelo}}", modelo)
+        return resposta, rodou
+
+    def test_ollama_lists_with_list_and_lms_with_ls(self):
+        for programa, sub in (("ollama", "list"), ("lms", "ls")):
+            with self.subTest(programa=programa):
+                _resposta, rodou = self.confere("qwen3", programa=programa)
+                self.assertEqual(rodou.call_args.args, ([f"C:/bin/{programa}.exe", sub], ""))
+                self.assertEqual(rodou.call_args.kwargs, {"timeout": local_cli.CHECK_TIMEOUT})
+
+    def test_a_model_matches_by_name_tag_or_variant(self):
+        for modelo in ("qwen3:8b", "qwen3", "llama3"):
+            with self.subTest(modelo=modelo):
+                self.assertEqual(self.confere(modelo)[0], (True, f"programa encontrado e modelo {modelo} baixado"))
+
+    def test_a_missing_model_lists_what_is_there_without_the_headers(self):
+        self.assertEqual(
+            self.confere("mistral")[0],
+            (False, "modelo 'mistral' não está entre os baixados (qwen3:8b, llama3@q4)"),
+        )
+        vazio = local_cli.CliResult("NAME ID\n", "", 0)
+        self.assertEqual(self.confere("mistral", vazio)[0],
+                         (False, "modelo 'mistral' não está entre os baixados (nenhum)"))
+        muitos = local_cli.CliResult("\n".join(f"m{n}" for n in range(9)), "", 0)
+        self.assertEqual(self.confere("mistral", muitos)[0],
+                         (False, "modelo 'mistral' não está entre os baixados (m0, m1, m2, m3, m4, m5, m6, m7, …)"))
+
+    def test_a_list_that_cannot_be_had_only_checks_the_program(self):
+        encontrado = (True, "programa encontrado: C:/bin/ollama.exe")
+        self.assertEqual(self.confere("mistral", local_cli.CliResult(self.SAIDA, "", 1))[0], encontrado)
+        self.assertEqual(self.confere("mistral", local_cli.CliResult(self.SAIDA, "", 0, timed_out=True))[0], encontrado)
+        self.assertEqual(self.confere("mistral", erro=OSError("x"))[0], encontrado)
+        self.assertEqual(self.confere("  ")[0][0], False)
+
+    def test_other_programs_and_bad_commands_are_not_listed(self):
+        with mock.patch.object(local_cli, "resolve_executable", return_value="C:/bin/meu.exe"), \
+                mock.patch.object(local_cli, "run_cli") as rodou:
+            self.assertEqual(local_cli.check_command("meu {modelo}", "m"), (True, "programa encontrado: C:/bin/meu.exe"))
+            self.assertEqual(local_cli.check_command("", "m"), (False, "nenhum comando configurado"))
+        rodou.assert_not_called()
+        with mock.patch.object(local_cli, "resolve_executable", return_value="C:/bin/lms.exe"), \
+                mock.patch.object(local_cli, "run_cli") as rodou:
+            self.assertEqual(local_cli.check_command("lms chat x", ""), (True, "programa encontrado: C:/bin/lms.exe"))
+        rodou.assert_called_once()
+
+
+class RunCliKillTests(unittest.TestCase):
+    def test_a_kill_that_fails_does_not_stop_the_cancel(self):
+        terminou = threading.Event()
+        mortes = []
+
+        class Processo:
+            def communicate(self, _entrada):
+                terminou.wait(5)
+                return b"parcial", b""
+
+            def kill(self):
+                mortes.append(True)
+                terminou.set()
+                raise OSError("ja morreu")
+
+            def poll(self):
+                return None
+
+        resultado = local_cli.run_cli([sys.executable], "x", should_cancel=lambda: True,
+                                      popen=lambda *a, **k: Processo())
+        self.assertEqual(mortes, [True])
+        self.assertEqual(resultado, local_cli.CliResult("parcial", "", None, timed_out=False, canceled=True))
+
+    def test_the_deadline_kills_when_nobody_cancels(self):
+        terminou = threading.Event()
+
+        class Processo:
+            def communicate(self, _entrada):
+                terminou.wait(5)
+                return None, b"erro"
+
+            def kill(self):
+                terminou.set()
+
+            def poll(self):
+                return -9
+
+        resultado = local_cli.run_cli([sys.executable], "x", timeout=0, should_cancel=lambda: False,
+                                      popen=lambda *a, **k: Processo())
+        self.assertEqual(resultado, local_cli.CliResult("", "erro", -9, timed_out=True, canceled=False))

@@ -690,3 +690,360 @@ class BuildTranslatorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
+
+
+# ================================================= ramos de falha, um a um
+
+
+def _falha(motivo):
+    return f"  - Falha na API: {motivo}"
+
+
+def _fatal(motivo):
+    return f"[ERRO] {motivo}. Nenhuma outra requisicao sera feita nesta execucao."
+
+
+class _PostSession:
+    """`post` que levanta excecoes da lista ou devolve as respostas, na ordem."""
+
+    def __init__(self, respostas):
+        self.respostas = list(respostas)
+        self.chamadas = 0
+
+    def post(self, url, **kwargs):
+        self.chamadas += 1
+        resposta = self.respostas.pop(0)
+        if isinstance(resposta, Exception):
+            raise resposta
+        return resposta
+
+
+class ChatCompletionsFailureTests(unittest.TestCase):
+    def tradutor(self, respostas):
+        t = LLMTranslator(PROVIDERS["deepseek"], "modelo-x", CHAVE, "en", "pt")
+        t._client = _PostSession(respostas)
+        self.logs = []
+        return t
+
+    def test_404_and_403_are_fatal_and_other_statuses_are_failures(self):
+        casos = [
+            (404, _fatal("modelo 'modelo-x' nao existe em DeepSeek"), True),
+            (403, _fatal("chave recusada por DeepSeek (403)"), True),
+            (400, _falha("erro 400 de DeepSeek"), False),
+        ]
+        for status, linha, fatal in casos:
+            with self.subTest(status=status):
+                t = self.tradutor([FakeResponse(status, text="x")])
+                self.assertIsNone(t.translate("one", "pt", self.logs.append))
+                self.assertEqual(self.logs, [linha])
+                self.assertEqual(t.fatal_error is not None, fatal)
+                self.assertEqual((t.usage.requests, t.usage.failures), (1, 1))
+
+    def test_a_network_error_is_retried_with_the_backoff_and_then_given_up(self):
+        import requests
+
+        with mock.patch.object(llm_providers.time, "sleep") as dormiu, \
+                mock.patch.object(llm_providers, "retry_delay_seconds", side_effect=lambda n, s=None: n * 10 + (s or 0)):
+            t = self.tradutor([requests.ConnectionError("x"), FakeResponse(503, text="x"),
+                               resposta_ok([{"id": 1, "traducao": "um"}])])
+            self.assertEqual(t.translate("one", "pt", self.logs.append), "um")
+            self.assertEqual([c.args for c in dormiu.call_args_list], [(10,), (523,)])
+            self.assertEqual(t.usage.requests, 3)
+
+            t = self.tradutor([requests.ConnectionError("x")] * llm_providers.MAX_ATTEMPTS)
+            self.assertIsNone(t.translate("one", "pt", self.logs.append))
+            self.assertEqual(self.logs, [_falha("sem conexao com DeepSeek")])
+            self.assertEqual(t.usage.requests, llm_providers.MAX_ATTEMPTS)
+
+    def test_a_cancel_during_the_backoff_stops_the_next_attempt(self):
+        flag = types.SimpleNamespace(set=False)
+        flag.is_set = lambda: flag.set
+        with mock.patch.object(llm_providers.time, "sleep", side_effect=lambda _s: setattr(flag, "set", True)):
+            t = self.tradutor([FakeResponse(500, text="x"), resposta_ok([{"id": 1, "traducao": "um"}])])
+            self.assertIsNone(t.translate("one", "pt", self.logs.append, flag))
+        self.assertEqual((t._client.chamadas, t.usage.failures), (1, 0))
+
+    def test_an_answer_without_choices_and_one_with_structured_content(self):
+        t = self.tradutor([FakeResponse(200, {"choices": [], "usage": {"prompt_tokens": 7}})])
+        self.assertIsNone(t.translate("one", "pt", self.logs.append))
+        self.assertEqual(self.logs, [_falha("resposta de DeepSeek sem 'choices'")])
+        self.assertEqual(t.usage.input_tokens, 7)
+
+        estruturado = FakeResponse(200, {"choices": [{"message": {"content": {"itens": [{"id": 1, "traducao": "um"}]}}}]})
+        t = self.tradutor([estruturado])
+        self.assertEqual(t.translate("one", "pt", self.logs.append), "um")
+
+    def test_deepseek_cache_hits_are_counted_apart(self):
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}],
+                                       usage={"prompt_tokens": 100, "prompt_cache_hit_tokens": 60,
+                                              "completion_tokens": 9})])
+        t.translate("one", "pt")
+        self.assertEqual((t.usage.input_tokens, t.usage.cache_read_tokens, t.usage.output_tokens), (40, 60, 9))
+        t = self.tradutor([FakeResponse(200, {"choices": [{"message": {"content": '{"itens": []}'}}], "usage": None})])
+        t.translate("one", "pt")
+        self.assertEqual((t.usage.input_tokens, t.usage.cache_read_tokens, t.usage.output_tokens), (0, 0, 0))
+
+
+class BatchFlowTests(unittest.TestCase):
+    def tradutor(self, respostas):
+        t = LLMTranslator(PROVIDERS["deepseek"], "modelo-x", CHAVE, "en", "pt")
+        t._client = FakeSession(respostas)
+        self.logs = []
+        return t
+
+    def test_a_fatal_error_or_an_empty_batch_sends_nothing(self):
+        t = self.tradutor([])
+        self.assertIsNone(t.translate_batch([], "pt"))
+        t.fatal_error = "chave recusada"
+        self.assertIsNone(t.translate_batch(["one"], "pt"))
+        self.assertEqual(t._client.chamadas, [])
+
+    def test_contexts_that_do_not_match_the_batch_go_blank(self):
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 2, "traducao": "dois"}])])
+        t.translate_batch(["one", "two"], "pt", contexts=[("a", "b")])
+        enviado = t._client.chamadas[0][1]["json"]["messages"][1]["content"]
+        self.assertNotIn('"antes": "a"', enviado)
+        self.assertIn('"antes": ""', enviado)
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 2, "traducao": "dois"}])])
+        t.translate_batch(["one", "two"], "pt", contexts=[("a", "b"), ("c", "d")])
+        self.assertIn('"antes": "a"', t._client.chamadas[0][1]["json"]["messages"][1]["content"])
+
+    def test_an_answer_with_no_translation_at_all_is_a_failure(self):
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": ""}, {"id": 2, "traducao": ""}])])
+        self.assertIsNone(t.translate_batch(["one", "two"], "pt"))
+
+    def test_a_half_that_fails_fails_the_whole_split(self):
+        corte = resposta_ok([{"id": 1, "traducao": "x"}], finish="length")
+        for respostas, chamadas in (
+            ([corte, FakeResponse(401, text="x")], 2),
+            ([corte, resposta_ok([{"id": 1, "traducao": "um"}]), FakeResponse(401, text="x")], 3),
+        ):
+            with self.subTest(chamadas=chamadas):
+                t = self.tradutor(respostas)
+                self.assertIsNone(t.translate_batch(["one", "two"], "pt", self.logs.append))
+                self.assertEqual(len(t._client.chamadas), chamadas)
+
+    @unittest.skipUnless(llm_providers.anthropic_sdk_available(), "sem o SDK anthropic")
+    def test_a_cancel_during_the_cut_answer_stops_before_the_halves(self):
+        """A Anthropic nao confere o flag na chamada: so o lote o confere."""
+        flag = types.SimpleNamespace(set=False)
+        flag.is_set = lambda: flag.set
+
+        class Messages(FakeAnthropicMessages):
+            def create(self, **kwargs):
+                flag.set = True
+                return super().create(**kwargs)
+
+        t = LLMTranslator(PROVIDERS["anthropic"], "claude-x", CHAVE, "en", "pt")
+        t._client = types.SimpleNamespace(messages=Messages([resposta_anthropic([], stop_reason="max_tokens")]))
+        self.assertIsNone(t.translate_batch(["one", "two"], "pt", None, flag))
+        self.assertEqual(len(t._client.messages.chamadas), 1)
+
+    def test_problems_in_the_answer_are_logged_and_kept(self):
+        t = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 1, "traducao": "de novo"}])])
+        t.translate_batch(["one", "two"], "pt", self.logs.append)
+        self.assertEqual(len(self.logs), 1)
+        self.assertTrue(self.logs[0].startswith("  - DeepSeek: "), self.logs)
+        self.assertTrue(t.usage.problems)
+        sem_log = self.tradutor([resposta_ok([{"id": 1, "traducao": "um"}, {"id": 1, "traducao": "de novo"}])])
+        sem_log.translate_batch(["one", "two"], "pt")
+        self.assertEqual(sem_log.usage.problems, [])
+
+
+class CliCallTests(unittest.TestCase):
+    def tradutor(self, comando="prog {modelo}"):
+        self.logs = []
+        return LLMTranslator(PROVIDERS["local_cli"], "m", "", "en", "pt", command=comando)
+
+    def resultado(self, **campos):
+        base = {"stdout": "", "stderr": "", "returncode": 0, "timed_out": False, "canceled": False}
+        base.update(campos)
+        return llm_providers.local_cli.CliResult(**base)
+
+    def test_an_invalid_command_is_fatal_without_running_anything(self):
+        t = self.tradutor("")
+        with mock.patch.object(llm_providers.local_cli, "run_cli") as rodou:
+            self.assertIsNone(t.translate_batch(["one"], "pt", self.logs.append))
+        rodou.assert_not_called()
+        self.assertEqual(len(self.logs), 1)
+        self.assertTrue(self.logs[0].startswith("[ERRO] comando da IA local inválido: "), self.logs)
+        self.assertEqual(t.usage.requests, 0)
+
+    def test_a_program_that_cannot_start_is_fatal(self):
+        for erro, linha in (
+            (FileNotFoundError("x"), _fatal("programa 'prog' da IA local não encontrado")),
+            (PermissionError("negado"), _fatal("não foi possível iniciar a IA local (negado)")),
+        ):
+            with self.subTest(erro=type(erro).__name__):
+                t = self.tradutor()
+                with mock.patch.object(llm_providers.local_cli, "run_cli", side_effect=erro):
+                    self.assertIsNone(t.translate_batch(["one"], "pt", self.logs.append))
+                self.assertEqual(self.logs, [linha])
+                self.assertIsNotNone(t.fatal_error)
+
+    def test_the_outcomes_of_a_run(self):
+        ok = '{"itens": [{"id": 1, "traducao": "um"}]}'
+        casos = [
+            (self.resultado(canceled=True, stdout=ok), None, []),
+            (self.resultado(timed_out=True), None,
+             [_falha(f"a IA local não respondeu em {llm_providers.local_cli.CLI_TIMEOUT} s")]),
+            (self.resultado(returncode=2, stdout="saiu mal"), None,
+             [_falha("a IA local terminou com código 2: saiu mal")]),
+            (self.resultado(stdout="   "), None, [_falha("a IA local não devolveu o JSON do lote: saída vazia")]),
+            (self.resultado(returncode=None, stdout=ok), ["um"], []),
+        ]
+        for resultado, saida, logs in casos:
+            with self.subTest(resultado=resultado):
+                t = self.tradutor()
+                with mock.patch.object(llm_providers.local_cli, "run_cli", return_value=resultado) as rodou:
+                    self.assertEqual(t.translate_batch(["one"], "pt", self.logs.append), saida)
+                self.assertEqual(self.logs, logs)
+                self.assertEqual(t.usage.requests, 1)
+                self.assertIsNone(rodou.call_args.kwargs["should_cancel"])
+                self.assertTrue(rodou.call_args.args[1].endswith("sem texto antes ou depois e sem ```."))
+
+    def test_the_cancel_flag_reaches_the_program(self):
+        flag = types.SimpleNamespace(is_set=lambda: False)
+        t = self.tradutor()
+        with mock.patch.object(llm_providers.local_cli, "run_cli",
+                               return_value=self.resultado(canceled=True)) as rodou:
+            t.translate_batch(["one"], "pt", None, flag)
+        self.assertIs(rodou.call_args.kwargs["should_cancel"], flag.is_set)
+
+
+def _erro_anthropic(nome, status=None):
+    import anthropic
+
+    classe = getattr(anthropic, nome)
+    erro = classe.__new__(classe)
+    Exception.__init__(erro, "falhou")
+    if status is not None:
+        erro.status_code = status
+    return erro
+
+
+@unittest.skipUnless(llm_providers.anthropic_sdk_available(), "sem o SDK anthropic")
+class AnthropicFailureTests(unittest.TestCase):
+    def tradutor(self, respostas):
+        t = LLMTranslator(PROVIDERS["anthropic"], "claude-x", CHAVE, "en", "pt")
+        t._client = types.SimpleNamespace(messages=FakeAnthropicMessages(respostas))
+        self.logs = []
+        return t
+
+    def test_each_sdk_error_is_named_and_only_the_account_ones_are_fatal(self):
+        casos = [
+            (_erro_anthropic("AuthenticationError", 401), _fatal("chave recusada pela Anthropic (401)"), True),
+            (_erro_anthropic("PermissionDeniedError", 403), _fatal("chave sem permissao na Anthropic (403)"), True),
+            (_erro_anthropic("NotFoundError", 404), _fatal("modelo 'claude-x' nao existe na Anthropic"), True),
+            (_erro_anthropic("RateLimitError", 429),
+             _falha("limite de requisicoes da Anthropic (429) esgotou as tentativas"), False),
+            (_erro_anthropic("InternalServerError", 529), _falha("erro 529 da Anthropic"), False),
+            (_erro_anthropic("APIConnectionError"), _falha("sem conexao com a Anthropic"), False),
+            (_erro_anthropic("APITimeoutError"), _falha("sem conexao com a Anthropic"), False),
+        ]
+        for erro, linha, fatal in casos:
+            with self.subTest(erro=type(erro).__name__):
+                t = self.tradutor([erro])
+                self.assertIsNone(t.translate("one", "pt", self.logs.append))
+                self.assertEqual(self.logs, [linha])
+                self.assertEqual(t.fatal_error is not None, fatal)
+                self.assertEqual((t.usage.requests, t.usage.failures), (1, 1))
+
+    def test_an_answer_without_text_or_usage(self):
+        vazia = types.SimpleNamespace(content=[types.SimpleNamespace(type="thinking")], stop_reason="end_turn")
+        t = self.tradutor([vazia])
+        self.assertIsNone(t.translate("one", "pt", self.logs.append))
+        self.assertEqual(self.logs, [_falha("resposta sem texto")])
+        self.assertEqual((t.usage.input_tokens, t.usage.output_tokens), (0, 0))
+
+    def test_refusal_and_cut_are_named(self):
+        for motivo, linha in (("refusal", "a Anthropic recusou o lote (refusal)"),
+                              ("max_tokens", "resposta cortada por max_tokens")):
+            with self.subTest(motivo=motivo):
+                t = self.tradutor([resposta_anthropic([], stop_reason=motivo)])
+                self.assertIsNone(t.translate("one", "pt", self.logs.append))
+                self.assertEqual(self.logs, [_falha(linha)])
+                self.assertEqual(t.usage.input_tokens, 200)
+
+
+class CheckCredentialsBranchTests(unittest.TestCase):
+    def confere(self, respostas, provider="openai", modelo="gpt-5"):
+        return llm_providers.check_credentials(provider, modelo, api_key=CHAVE, session=FakeSession(respostas))
+
+    def test_a_list_that_cannot_be_read_means_model_not_found(self):
+        import requests
+
+        for lista in (requests.ConnectionError("x"), FakeResponse(200, text="<html>"), FakeResponse(200, [1])):
+            with self.subTest(lista=lista):
+                self.assertEqual(self.confere([FakeResponse(404, {"e": 1}), lista]),
+                                 (False, "modelo 'gpt-5' não encontrado (404)"))
+
+    def test_a_long_list_is_cut_at_eight(self):
+        ids = [f"m{n}" for n in range(9)]
+        lista = FakeResponse(200, {"data": [{"id": i} for i in ids]})
+        self.assertEqual(self.confere([FakeResponse(404, {"e": 1}), lista]),
+                         (False, "modelo 'gpt-5' não está na lista do provedor (m0, m1, m2, m3, m4, m5, m6, m7, …)"))
+        lista = FakeResponse(200, {"data": [{"id": i} for i in ids[:8]]})
+        self.assertEqual(self.confere([FakeResponse(404, {"e": 1}), lista]),
+                         (False, "modelo 'gpt-5' não está na lista do provedor (m0, m1, m2, m3, m4, m5, m6, m7)"))
+
+    def test_a_blank_model_checks_the_default(self):
+        sessao = FakeSession([FakeResponse(200, {"id": "x"})])
+        ok, texto = llm_providers.check_credentials("deepseek", "  ", api_key=CHAVE, session=sessao)
+        padrao = PROVIDERS["deepseek"].default_model
+        self.assertEqual((ok, texto), (True, f"chave aceita; modelo {padrao} existe"))
+        self.assertTrue(sessao.chamadas[0][0].endswith(f"/models/{padrao}"))
+
+    def test_without_the_sdk_anthropic_is_not_checked(self):
+        with mock.patch.object(llm_providers, "anthropic_sdk_available", return_value=False):
+            self.assertEqual(llm_providers.check_credentials("anthropic", "claude-x", api_key=CHAVE),
+                             (False, "o pacote anthropic não está instalado (uv sync --extra llm)"))
+
+    @unittest.skipUnless(llm_providers.anthropic_sdk_available(), "sem o SDK anthropic")
+    def test_each_anthropic_check_error_is_named(self):
+        class Models:
+            def __init__(self, resultado):
+                self.resultado = resultado
+
+            def retrieve(self, _modelo):
+                if isinstance(self.resultado, Exception):
+                    raise self.resultado
+                return self.resultado
+
+        casos = [
+            (_erro_anthropic("PermissionDeniedError", 403), (False, "chave sem permissão (403)")),
+            (_erro_anthropic("APIConnectionError"), (False, "sem conexão com a Anthropic")),
+            (_erro_anthropic("APITimeoutError"), (False, "sem conexão com a Anthropic")),
+            (_erro_anthropic("InternalServerError", 500), (False, "erro 500 da Anthropic")),
+            (types.SimpleNamespace(display_name="claude-x"), (True, "chave aceita; modelo claude-x existe")),
+            (types.SimpleNamespace(), (True, "chave aceita; modelo claude-x existe")),
+        ]
+        for resultado, esperado in casos:
+            with self.subTest(resultado=resultado):
+                cliente = types.SimpleNamespace(models=Models(resultado))
+                self.assertEqual(
+                    llm_providers.check_credentials("anthropic", "claude-x", api_key=CHAVE, client=cliente), esperado)
+
+    def test_the_local_command_comes_from_the_settings_when_not_given(self):
+        gravadas = {"llm": {"local_cli_command": "prog-gravado {modelo}"}}
+        with mock.patch.object(llm_providers, "load_settings", return_value=gravadas), \
+                mock.patch.object(llm_providers.local_cli, "check_command", return_value=(True, "ok")) as conferiu:
+            self.assertEqual(llm_providers.check_credentials("local_cli", "m"), (True, "ok"))
+            llm_providers.check_credentials("local_cli", "m", command="outro {modelo}")
+        self.assertEqual([c.args for c in conferiu.call_args_list],
+                         [("prog-gravado {modelo}", "m"), ("outro {modelo}", "m")])
+
+
+class BuildCliTranslatorTests(unittest.TestCase):
+    def test_the_command_is_checked_before_building(self):
+        with mock.patch.object(llm_providers.local_cli, "resolve_executable", return_value=None):
+            with self.assertRaisesRegex(LookupError, "^IA local: programa 'prog' não encontrado no PATH$"):
+                build_translator("local_cli", "m", "en", "pt", command="prog {modelo}")
+        with self.assertRaisesRegex(LookupError, "^IA local: ") as erro:
+            build_translator("local_cli", "m", "en", "pt", command="")
+        self.assertIsInstance(erro.exception.__cause__, llm_providers.local_cli.CommandError)
+        with mock.patch.object(llm_providers.local_cli, "resolve_executable", return_value="C:/prog.exe"):
+            t = build_translator("local_cli", "m", "en", "pt", [("a", "b", "automatic")], [("c", "d", "s")],
+                                 command="prog {modelo}")
+        self.assertEqual((t.command, t.model, t.api_key, t.suggestion_rules), ("prog {modelo}", "m", "", [("c", "d", "s")]))
+        self.assertEqual(len(t.system_blocks), 2)

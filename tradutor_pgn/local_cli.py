@@ -105,26 +105,34 @@ def split_command(template: str, model: str) -> list[str]:
     texto = (template or "").strip()
     if not texto:
         raise CommandError("nenhum comando configurado")
+    partes = _shell_words(texto)
+    modelo = (model or "").strip()
+    usa_modelo = any(marca in parte for parte in partes for marca in MODEL_PLACEHOLDERS)
+    if usa_modelo and not modelo:
+        raise CommandError("o comando usa {modelo}, mas nenhum modelo foi informado")
+    return [_with_model(parte, modelo) for parte in partes]
+
+
+def _shell_words(texto: str) -> list[str]:
     posix = os.name != "nt"
     try:
         partes = shlex.split(texto, posix=posix)
     except ValueError as exc:
         raise CommandError(f"comando mal formado: {exc}") from exc
     if not posix:
-        partes = [
-            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p
-            for p in partes
-        ]
-    modelo = (model or "").strip()
-    usa_modelo = any(marca in parte for parte in partes for marca in MODEL_PLACEHOLDERS)
-    if usa_modelo and not modelo:
-        raise CommandError("o comando usa {modelo}, mas nenhum modelo foi informado")
-    argv = []
-    for parte in partes:
-        for marca in MODEL_PLACEHOLDERS:
-            parte = parte.replace(marca, modelo)
-        argv.append(parte)
-    return argv
+        partes = [_unquote(p) for p in partes]
+    return partes
+
+
+def _unquote(parte: str) -> str:
+    """Tira as aspas de fora que o `shlex` nao-POSIX deixa no argumento."""
+    return parte[1:-1] if len(parte) >= 2 and parte[0] == parte[-1] and parte[0] in "\"'" else parte
+
+
+def _with_model(parte: str, modelo: str) -> str:
+    for marca in MODEL_PLACEHOLDERS:
+        parte = parte.replace(marca, modelo)
+    return parte
 
 
 def resolve_executable(argv: list[str]) -> str | None:
@@ -209,6 +217,23 @@ def run_cli(
 
     conversa = threading.Thread(target=conversar, daemon=True)
     conversa.start()
+    estourou, cancelado = _watch(conversa, processo, timeout, should_cancel)
+    return CliResult(
+        stdout=_decode(saida.get("out")),
+        stderr=_decode(saida.get("err")),
+        returncode=processo.poll(),
+        timed_out=estourou,
+        canceled=cancelado,
+    )
+
+
+def _watch(
+    conversa: threading.Thread, processo: Any, timeout: float, should_cancel: Callable[[], bool] | None
+) -> tuple[bool, bool]:
+    """Acompanha a conversa a cada 0,2 s; mata o programa no prazo ou no cancelamento.
+
+    Devolve `(estourou, cancelado)`.
+    """
     limite = time.monotonic() + timeout
     estourou = cancelado = False
     while conversa.is_alive():
@@ -220,19 +245,17 @@ def run_cli(
         elif time.monotonic() > limite:
             estourou = True
         if cancelado or estourou:
-            try:
-                processo.kill()
-            except OSError:
-                pass
+            _kill(processo)
             conversa.join(10)
             break
-    return CliResult(
-        stdout=_decode(saida.get("out")),
-        stderr=_decode(saida.get("err")),
-        returncode=processo.poll(),
-        timed_out=estourou,
-        canceled=cancelado,
-    )
+    return estourou, cancelado
+
+
+def _kill(processo: Any) -> None:
+    try:
+        processo.kill()
+    except OSError:
+        pass
 
 
 def _decode(dados: bytes | None) -> str:
@@ -315,23 +338,28 @@ def error_tail(texto: str) -> str:
 # ------------------------------------------------------------- conferencia
 
 
+# O subcomando que lista os modelos baixados, por programa.
+_LIST_SUBCOMMANDS = {"lms": "ls", "ollama": "list"}
+
+
 def _list_models(argv: list[str]) -> list[str] | None:
     """Os modelos que o programa diz ter baixado, quando ele sabe dizer."""
-    nome = executable_name(argv)
-    if nome == "lms":
-        consulta = [argv[0], "ls"]
-    elif nome == "ollama":
-        consulta = [argv[0], "list"]
-    else:
+    listar = _LIST_SUBCOMMANDS.get(executable_name(argv))
+    if listar is None:
         return None
     try:
-        resultado = run_cli(consulta, "", timeout=CHECK_TIMEOUT)
+        resultado = run_cli([argv[0], listar], "", timeout=CHECK_TIMEOUT)
     except OSError:
         return None
     if resultado.returncode != 0 or resultado.timed_out:
         return None
+    return _model_names(resultado.stdout)
+
+
+def _model_names(saida: str) -> list[str]:
+    """A primeira coluna de cada linha da lista, sem cabecalhos nem tracejados."""
     modelos = []
-    for linha in clean_output(resultado.stdout).splitlines():
+    for linha in clean_output(saida).splitlines():
         campos = linha.split()
         if not campos:
             continue
@@ -360,6 +388,11 @@ def check_command(template: str, model: str) -> tuple[bool, str]:
     modelo = (model or "").strip()
     if modelos is None or not modelo:
         return True, f"programa encontrado: {caminho}"
+    return _model_downloaded(modelo, modelos)
+
+
+def _model_downloaded(modelo: str, modelos: list[str]) -> tuple[bool, str]:
+    """O modelo esta na lista, pelo nome ou com etiqueta (`:8b`) ou variante (`@q4`)?"""
     if any(m == modelo or m.startswith(modelo + ":") or m.startswith(modelo + "@") for m in modelos):
         return True, f"programa encontrado e modelo {modelo} baixado"
     mostrados = ", ".join(modelos[:8]) + (", …" if len(modelos) > 8 else "")

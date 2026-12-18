@@ -5,7 +5,7 @@ import re
 import time
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import Callable, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 import requests
 
@@ -238,7 +238,7 @@ def split_text_for_translation(text: str, max_chars: int = MAX_TRANSLATE_CHARS) 
     if len(text) <= max_chars:
         return [text]
 
-    chunks = []
+    chunks: list[str] = []
     current = ""
     parts = re.split(r'(?<=[.!?;:])\s+', text)
 
@@ -247,26 +247,226 @@ def split_text_for_translation(text: str, max_chars: int = MAX_TRANSLATE_CHARS) 
             continue
 
         if len(part) > max_chars:
-            if current:
-                chunks.append(current)
-                current = ""
-
-            for start in range(0, len(part), max_chars):
-                chunks.append(part[start:start + max_chars])
+            _close_part(chunks, current)
+            current = ""
+            chunks.extend(_cut_every(part, max_chars))
             continue
 
         candidate = part if not current else f"{current} {part}"
         if len(candidate) <= max_chars:
             current = candidate
         else:
-            if current:
-                chunks.append(current)
+            _close_part(chunks, current)
             current = part
 
+    _close_part(chunks, current)
+    return chunks
+
+
+def _close_part(chunks: list[str], current: str) -> None:
     if current:
         chunks.append(current)
 
-    return chunks
+
+def _cut_every(part: str, max_chars: int) -> list[str]:
+    """Frase maior que o limite: cortada a cada `max_chars`, sem olhar palavra."""
+    return [part[start:start + max_chars] for start in range(0, len(part), max_chars)]
+
+
+def _gtx_params(text: str, target_language: str, source_language: str) -> dict[str, str]:
+    return {
+        "client": "gtx",
+        "sl": source_language or "auto",
+        "tl": target_language,
+        "dt": "t",
+        "q": text,
+    }
+
+
+def _cancelled(cancel_flag: CancelFlag | None) -> bool:
+    return cancel_flag is not None and cancel_flag.is_set()
+
+
+def _honor_pending_server_wait(pacer: RequestPacer | None, cancel_flag: CancelFlag | None) -> bool:
+    """Cumpre o Retry-After que a chamada anterior deixou pendente; False = desistir."""
+    if pacer is None:
+        return True
+    if pacer.retry_after_blocked:
+        return False
+    remaining = max(0.0, pacer.retry_after_not_before - time.monotonic())
+    if remaining:
+        if wait_for_server_delay(remaining, cancel_flag) or _cancelled(cancel_flag):
+            return False
+    pacer.retry_after_not_before = 0.0
+    return True
+
+
+def _ready_for_attempt(
+    pacer: RequestPacer | None, cancel_flag: CancelFlag | None, log_message: LogMessage | None
+) -> bool:
+    if _cancelled(cancel_flag):
+        return False
+    if pacer is not None and not pacer.wait_shared(cancel_flag, log_message):
+        return False
+    return not _cancelled(cancel_flag)
+
+
+@dataclass
+class _AttemptState:
+    """O que uma tentativa deixa para a espera antes da seguinte."""
+
+    status_code: int | None = None
+    server_wait: float | None = None
+
+
+def _response_retry_after(response: Any) -> float | None:
+    return parse_retry_after(getattr(response, "headers", {}).get("Retry-After"))
+
+
+def _defer_after_forbidden(
+    response: Any, status_code: int, pacer: RequestPacer | None, log_message: LogMessage | None
+) -> bool:
+    """Um 403 pausa o controle compartilhado por 5 min no minimo; False = desistir."""
+    if status_code != 403 or pacer is None:
+        return True
+    retry_after = _response_retry_after(response)
+    return pacer.defer_shared(max(300.0, retry_after or 0.0), log_message)
+
+
+def _read_translation(response: Any, pacer: RequestPacer | None) -> str:
+    result = response.json()
+    traduzido = ''.join(s[0] for s in result[0] if s and s[0])
+    # So depois de a resposta ser lida com sucesso: uma 200 ilegivel
+    # nao e sinal de que o ritmo esta bom.
+    if pacer is not None:
+        pacer.record_success()
+    return traduzido
+
+
+def _share_server_wait(
+    status_code: int, server_wait: float | None, pacer: RequestPacer | None, log_message: LogMessage | None
+) -> bool:
+    """Grava no controle compartilhado a pausa pedida pelo servidor; False = desistir."""
+    if pacer is None or (status_code != 429 and server_wait is None):
+        return True
+    shared_wait = max(server_wait or 0.0, 30.0 if status_code == 429 else 0.0)
+    if pacer.defer_shared(shared_wait, log_message):
+        return True
+    if status_code == 429:
+        pacer.notify_rate_limited()
+    return False
+
+
+def _keep_server_wait(
+    status_code: int, server_wait: float | None, pacer: RequestPacer | None, log_message: LogMessage | None
+) -> bool:
+    """Guarda o Retry-After para a proxima chamada; False = espera longa demais."""
+    if server_wait is None:
+        return True
+    if server_wait > MAX_SERVER_WAIT_SECONDS:
+        if pacer is not None:
+            pacer.retry_after_blocked = True
+            if status_code == 429:
+                pacer.notify_rate_limited()
+        if log_message:
+            log_message("[ERRO API] Espera solicitada muito longa; novas tentativas interrompidas nesta execução.")
+        return False
+    if pacer is not None:
+        pacer.retry_after_not_before = time.monotonic() + server_wait
+    return True
+
+
+def _handle_retryable(
+    response: Any,
+    status_code: int,
+    state: _AttemptState,
+    pacer: RequestPacer | None,
+    log_message: LogMessage | None,
+) -> bool:
+    """Status que merece nova tentativa; False = desistir desta execucao."""
+    if status_code == 429 and pacer is not None:
+        # Desacelera as próximas requisições, inclusive se a espera
+        # solicitada for longa demais para continuar esta execução.
+        pacer.record_rate_limited()
+    state.server_wait = _response_retry_after(response)
+    if not _share_server_wait(status_code, state.server_wait, pacer, log_message):
+        return False
+    if not _keep_server_wait(status_code, state.server_wait, pacer, log_message):
+        return False
+    if status_code == 429 and pacer is not None:
+        pacer.notify_rate_limited()
+    return True
+
+
+def _handle_response(
+    response: Any,
+    state: _AttemptState,
+    attempt: int,
+    pacer: RequestPacer | None,
+    log_message: LogMessage | None,
+) -> tuple[bool, str | None]:
+    """Devolve (terminou, traducao): terminou=False pede nova tentativa."""
+    status_code = response.status_code
+    state.status_code = status_code
+    if pacer is not None:
+        pacer.metrics.record_status(status_code)
+    if not _defer_after_forbidden(response, status_code, pacer, log_message):
+        return True, None
+    if status_code == 200:
+        return True, _read_translation(response, pacer)
+    if status_code not in RETRYABLE_STATUS:
+        if log_message:
+            log_message(f"[ERRO API] Codigo HTTP {status_code}")
+        return True, None
+    if not _handle_retryable(response, status_code, state, pacer, log_message):
+        return True, None
+    if log_message:
+        log_message(
+            f"[ERRO API] Codigo HTTP {status_code}; "
+            f"tentativa {attempt}/{MAX_ATTEMPTS}"
+        )
+    return False, None
+
+
+def _attempt_request(
+    http_client: Any,
+    url: str,
+    params: dict[str, str],
+    state: _AttemptState,
+    attempt: int,
+    pacer: RequestPacer | None,
+    log_message: LogMessage | None,
+) -> tuple[bool, str | None]:
+    """Uma tentativa: (terminou, traducao), como em `_handle_response`."""
+    try:
+        if pacer is not None:
+            pacer.metrics.record_attempt(len(params["q"]))
+        response = http_client.get(url, params=params, timeout=30, allow_redirects=False)
+        return _handle_response(response, state, attempt, pacer, log_message)
+    except requests.RequestException:
+        if log_message:
+            log_message(f"[ERRO API] Falha de rede; tentativa {attempt}/{MAX_ATTEMPTS}")
+        return False, None
+    except Exception:
+        if log_message:
+            log_message("[ERRO API] Resposta inesperada do serviço.")
+        return True, None
+
+
+def _wait_before_retry(
+    attempt: int, state: _AttemptState, pacer: RequestPacer | None, cancel_flag: CancelFlag | None
+) -> bool:
+    """Espera antes da proxima tentativa; False = cancelado."""
+    if _cancelled(cancel_flag):
+        return False
+    delay = retry_delay_seconds(attempt, state.status_code)
+    if state.server_wait is not None:
+        delay = max(delay, state.server_wait)
+    if wait_for_server_delay(delay, cancel_flag):
+        return False
+    if state.server_wait is not None and pacer is not None:
+        pacer.retry_after_not_before = 0.0
+    return True
 
 
 def translate_text_chunk(
@@ -302,119 +502,24 @@ def translate_text_chunk(
     Devolve `None` ao cancelar, que e o que os chamadores ja tratam como "nao
     traduziu": para eles, cancelado e falha sao o mesmo caminho.
     """
-    def cancelado() -> bool:
-        return cancel_flag is not None and cancel_flag.is_set()
-
-    if cancelado():
+    if _cancelled(cancel_flag):
         return None
-    if pacer is not None and pacer.retry_after_blocked:
+    if not _honor_pending_server_wait(pacer, cancel_flag):
         return None
-    if pacer is not None:
-        remaining = max(0.0, pacer.retry_after_not_before - time.monotonic())
-        if remaining:
-            if wait_for_server_delay(remaining, cancel_flag) or cancelado():
-                return None
-        pacer.retry_after_not_before = 0.0
 
     url = "https://translate.googleapis.com/translate_a/single"
-    params = {
-        "client": "gtx",
-        "sl": source_language or "auto",
-        "tl": target_language,
-        "dt": "t",
-        "q": text,
-    }
+    params = _gtx_params(text, target_language, source_language)
     http_client = session or requests
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        if cancelado():
+        if not _ready_for_attempt(pacer, cancel_flag, log_message):
             return None
-        if pacer is not None and not pacer.wait_shared(cancel_flag, log_message):
+        state = _AttemptState()
+        finished, translated = _attempt_request(http_client, url, params, state, attempt, pacer, log_message)
+        if finished:
+            return translated
+        if attempt < MAX_ATTEMPTS and not _wait_before_retry(attempt, state, pacer, cancel_flag):
             return None
-        if cancelado():
-            return None
-        status_code = None
-        server_wait = None
-        try:
-            if pacer is not None:
-                pacer.metrics.record_attempt(len(text))
-            response = http_client.get(url, params=params, timeout=30, allow_redirects=False)
-            status_code = response.status_code
-            if pacer is not None:
-                pacer.metrics.record_status(status_code)
-
-            if status_code == 403 and pacer is not None:
-                retry_after = parse_retry_after(getattr(response, "headers", {}).get("Retry-After"))
-                if not pacer.defer_shared(max(300.0, retry_after or 0.0), log_message):
-                    return None
-
-            if status_code == 200:
-                result = response.json()
-                traduzido = ''.join(s[0] for s in result[0] if s and s[0])
-                # So depois de a resposta ser lida com sucesso: uma 200 ilegivel
-                # nao e sinal de que o ritmo esta bom.
-                if pacer is not None:
-                    pacer.record_success()
-                return traduzido
-
-            if status_code not in RETRYABLE_STATUS:
-                if log_message:
-                    log_message(f"[ERRO API] Codigo HTTP {status_code}")
-                return None
-
-            if status_code == 429 and pacer is not None:
-                # Desacelera as próximas requisições, inclusive se a espera
-                # solicitada for longa demais para continuar esta execução.
-                pacer.record_rate_limited()
-
-            headers = getattr(response, "headers", {})
-            server_wait = parse_retry_after(headers.get("Retry-After"))
-            if pacer is not None and (status_code == 429 or server_wait is not None):
-                shared_wait = max(server_wait or 0.0, 30.0 if status_code == 429 else 0.0)
-                deferred = pacer.defer_shared(shared_wait, log_message)
-                if not deferred:
-                    if status_code == 429:
-                        pacer.notify_rate_limited()
-                    return None
-            if server_wait is not None:
-                if server_wait > MAX_SERVER_WAIT_SECONDS:
-                    if pacer is not None:
-                        pacer.retry_after_blocked = True
-                        if status_code == 429:
-                            pacer.notify_rate_limited()
-                    if log_message:
-                        log_message("[ERRO API] Espera solicitada muito longa; novas tentativas interrompidas nesta execução.")
-                    return None
-                if pacer is not None:
-                    pacer.retry_after_not_before = time.monotonic() + server_wait
-
-            if status_code == 429 and pacer is not None:
-                pacer.notify_rate_limited()
-
-            if log_message:
-                log_message(
-                    f"[ERRO API] Codigo HTTP {status_code}; "
-                    f"tentativa {attempt}/{MAX_ATTEMPTS}"
-                )
-
-        except requests.RequestException:
-            if log_message:
-                log_message(f"[ERRO API] Falha de rede; tentativa {attempt}/{MAX_ATTEMPTS}")
-        except Exception:
-            if log_message:
-                log_message("[ERRO API] Resposta inesperada do serviço.")
-            return None
-
-        if attempt < MAX_ATTEMPTS:
-            if cancelado():
-                return None
-            delay = retry_delay_seconds(attempt, status_code)
-            if server_wait is not None:
-                delay = max(delay, server_wait)
-            if wait_for_server_delay(delay, cancel_flag):
-                return None
-            if server_wait is not None and pacer is not None:
-                pacer.retry_after_not_before = 0.0
 
     return None
 
