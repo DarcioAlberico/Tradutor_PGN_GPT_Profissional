@@ -56,19 +56,6 @@ jobs:
           & $pipPython -W error -c 'import requests,chardet,customtkinter,deep_translator,spylls;import tradutor_pgn.app'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Instalacao pip em ambiente limpo
-        shell: pwsh
-        run: |
-          uv run --locked python -m venv "$env:RUNNER_TEMP\pgn-pip-smoke"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $pipPython = "$env:RUNNER_TEMP\pgn-pip-smoke\Scripts\python.exe"
-          & $pipPython -m pip install -r requirements.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $pipPython -m pip check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $pipPython -W error -c 'import requests,chardet,customtkinter,deep_translator,spylls;import tradutor_pgn.app'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: compileall
         run: uv run python -m compileall -q tradutor_pgn tests ferramentas
 

@@ -1324,6 +1324,20 @@ class BuildRecipeTests(unittest.TestCase):
             for uso in usos:
                 self.assertRegex(uso, r"@[0-9a-f]{40}$", f"{nome}: {uso}")
 
+    def test_no_job_runs_the_same_step_twice(self):
+        """Um merge deixou "Instalacao pip em ambiente limpo" duas vezes no job
+        da suite: o CI pagava a instalacao em dobro e ninguem via. Um nome de
+        passo repetido no mesmo job e sempre sobra de merge."""
+        import re
+        from collections import Counter
+
+        for nome in ("testes.yml", "auditoria-dependencias.yml", "entregas.yml"):
+            texto = self._ler(".github", "workflows", nome)
+            for job in re.split(r"\n  [A-Za-z_-]+:\n", texto)[1:]:
+                passos = Counter(re.findall(r"\n      - name: (.+)", job))
+                repetidos = [passo for passo, vezes in passos.items() if vezes > 1]
+                self.assertEqual(repetidos, [], nome)
+
 
 class DeliverableContentsTests(unittest.TestCase):
     """Garantia I11: nenhuma chave de API — nem dado nenhum de quem construiu —
