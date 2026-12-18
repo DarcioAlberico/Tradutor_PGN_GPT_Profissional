@@ -33,7 +33,7 @@ ingles e esta no acervo.
 import os
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Protocol
 
 
@@ -205,6 +205,10 @@ def _is_notation(word):
     return any(c.isdigit() for c in word) or bool(NOTATION_RE.match(word))
 
 
+def _text_tokens(text: str) -> Iterator[tuple[int, int, str]]:
+    return ((m.start(), m.end(), m.group()) for m in TOKEN_RE.finditer(text))
+
+
 def spelling_candidates(
     text: str, dictionary: SpellingDictionary | None, known_words: Iterable[str] = (),
     *, tolerate_errors: bool = False,
@@ -218,22 +222,27 @@ def spelling_candidates(
     marcas = []
     cache = {}
     if tokens is None:
-        tokens = ((m.start(), m.end(), m.group()) for m in TOKEN_RE.finditer(text))
+        tokens = _text_tokens(text)
     for start, end, palavra in tokens:
         if palavra.lower() in conhecidas or _is_notation(palavra):
             continue
         if palavra not in cache:
-            try:
-                cache[palavra] = bool(
-                    dictionary.lookup(palavra) or dictionary.lookup(palavra.lower())
-                )
-            except Exception:
-                if not tolerate_errors:
-                    raise
-                cache[palavra] = True
+            cache[palavra] = _dictionary_knows(dictionary, palavra, tolerate_errors)
         if not cache[palavra]:
             marcas.append((start, end, palavra))
     return marcas
+
+
+def _dictionary_knows(
+    dictionary: SpellingDictionary, palavra: str, tolerate_errors: bool,
+) -> bool:
+    """A palavra (ou sua minuscula) esta no dicionario; erro tolerado conta como sim."""
+    try:
+        return bool(dictionary.lookup(palavra) or dictionary.lookup(palavra.lower()))
+    except Exception:
+        if not tolerate_errors:
+            raise
+        return True
 
 
 def misspelled_spans(text, dictionary, known_words=()):

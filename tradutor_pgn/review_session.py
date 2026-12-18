@@ -1,6 +1,17 @@
 """Meta efêmera de verificações individuais na janela de revisão."""
 
 
+def _compatible_snapshot(data):
+    return (isinstance(data, dict) and type(data.get("version")) is int
+            and data["version"] == 1 and "goal" in data)
+
+
+def _valid_verified_ids(ids, goal):
+    if not isinstance(ids, list) or any(type(item) is not int or item <= 0 for item in ids):
+        return False
+    return len(set(ids)) == len(ids) and not (goal is None and ids)
+
+
 class ReviewSession:
     def __init__(self):
         self.goal = None
@@ -32,14 +43,11 @@ class ReviewSession:
 
     @classmethod
     def from_snapshot(cls, data):
-        if (not isinstance(data, dict) or type(data.get("version")) is not int or
-                data["version"] != 1 or "goal" not in data):
+        if not _compatible_snapshot(data):
             raise ValueError("Sessão de revisão incompatível.")
         goal = data.get("goal")
         ids = data.get("verified_ids")
-        if not isinstance(ids, list) or any(type(item) is not int or item <= 0 for item in ids):
-            raise ValueError("Itens da sessão inválidos.")
-        if len(set(ids)) != len(ids) or (goal is None and ids):
+        if not _valid_verified_ids(ids, goal):
             raise ValueError("Itens da sessão inválidos.")
         session = cls()
         if goal is not None:

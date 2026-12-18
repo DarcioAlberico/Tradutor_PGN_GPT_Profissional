@@ -92,6 +92,46 @@ def normalize_spell_key(value, ignore_chars):
     return normalized.casefold()
 
 
+_AFFIX_KINDS = (("%Prefix", "prefix"), ("%Suffix", "suffix"))
+
+
+def _alias_record(stripped, section, ignore_chars, canonical):
+    """O registro de um apelido `=`, ou `None` sem nome acima ou sem apelido."""
+    if canonical is None:
+        return None
+    alias = strip_ssp_comment(stripped[1:])
+    if not alias:
+        return None
+    return ("entry", section, normalize_spell_key(alias, ignore_chars), canonical)
+
+
+def _line_record(line, section, ignore_chars, canonical):
+    """O que uma linha de dentro de uma secao declara: `(registro, canonico)`.
+
+    `registro` e `None` quando a linha nao emite nada; `canonico` e o nome a
+    que os apelidos `=` das linhas seguintes se referem.
+    """
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("#", "%Bio")):
+        return None, canonical
+
+    for tag, kind in _AFFIX_KINDS:
+        if stripped.startswith(tag):
+            pair = QUOTED_PAIR_RE.search(stripped)
+            return ((kind, section, pair.group(1), pair.group(2)) if pair else None), canonical
+
+    if stripped.startswith("="):
+        return _alias_record(stripped, section, ignore_chars, canonical), canonical
+
+    if line[:1].isspace():
+        return None, canonical
+
+    canonical = strip_ssp_comment(line)
+    if not canonical:
+        return None, None
+    return ("entry", section, normalize_spell_key(canonical, ignore_chars), canonical), canonical
+
+
 def iter_spelling_records(path=DEFAULT_SPELLING_PATH):
     """Percorre o `spelling.ssp` uma vez e emite o que cada linha declara.
 
@@ -135,50 +175,11 @@ def iter_spelling_records(path=DEFAULT_SPELLING_PATH):
             if current_section is None:
                 continue
 
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or stripped.startswith("%Bio"):
-                continue
-
-            if stripped.startswith("%Prefix"):
-                pair = QUOTED_PAIR_RE.search(stripped)
-                if pair:
-                    yield ("prefix", current_section, pair.group(1), pair.group(2))
-                continue
-
-            if stripped.startswith("%Suffix"):
-                pair = QUOTED_PAIR_RE.search(stripped)
-                if pair:
-                    yield ("suffix", current_section, pair.group(1), pair.group(2))
-                continue
-
-            if stripped.startswith("="):
-                if current_canonical is None:
-                    continue
-                alias = strip_ssp_comment(stripped[1:])
-                if alias:
-                    yield (
-                        "entry",
-                        current_section,
-                        normalize_spell_key(alias, ignore_chars),
-                        current_canonical,
-                    )
-                continue
-
-            if line[:1].isspace():
-                continue
-
-            canonical = strip_ssp_comment(line)
-            if not canonical:
-                current_canonical = None
-                continue
-
-            current_canonical = canonical
-            yield (
-                "entry",
-                current_section,
-                normalize_spell_key(canonical, ignore_chars),
-                canonical,
+            record, current_canonical = _line_record(
+                line, current_section, ignore_chars, current_canonical
             )
+            if record is not None:
+                yield record
 
 
 def _empty_section(ignore_chars=""):
@@ -798,26 +799,28 @@ def _normalize_pgn_metadata_files(
             stats["failed"].append({"file": pgn_file, "error": str(exc)})
             if log_message:
                 log_message(f"  - [FALHA] {os.path.basename(pgn_file)}: {exc}")
-            if progress_callback and stats["files"]:
-                progress_callback(index / stats["files"])
-            continue
-
-        if result["changed"]:
-            stats["changed_files"] += 1
-            stats["changes"] += len(result["changes"])
-            stats["outputs"].append(result["output_file"])
-            if log_message:
-                log_message(
-                    f"  - {os.path.basename(pgn_file)}: "
-                    f"{len(result['changes'])} correcao(oes) -> "
-                    f"{os.path.basename(result['output_file'])}"
-                )
         else:
-            stats["unchanged_files"] += 1
-            if log_message:
-                log_message(f"  - {os.path.basename(pgn_file)}: sem alteracoes")
+            _count_normalized_file(stats, pgn_file, result, log_message)
 
         if progress_callback and stats["files"]:
             progress_callback(index / stats["files"])
 
     return stats
+
+
+def _count_normalized_file(stats, pgn_file, result, log_message):
+    """Soma o resultado de um arquivo normalizado as estatisticas e o anuncia."""
+    if result["changed"]:
+        stats["changed_files"] += 1
+        stats["changes"] += len(result["changes"])
+        stats["outputs"].append(result["output_file"])
+        if log_message:
+            log_message(
+                f"  - {os.path.basename(pgn_file)}: "
+                f"{len(result['changes'])} correcao(oes) -> "
+                f"{os.path.basename(result['output_file'])}"
+            )
+    else:
+        stats["unchanged_files"] += 1
+        if log_message:
+            log_message(f"  - {os.path.basename(pgn_file)}: sem alteracoes")

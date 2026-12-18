@@ -67,6 +67,7 @@ from tradutor_pgn.chess_notation import (
     fix_move_notation,
 )
 from tradutor_pgn import pgn_utils
+from tradutor_pgn import pgn_positions
 from tradutor_pgn.translation_api import split_text_for_translation
 from tradutor_pgn import (
     pgn_spellcheck,
@@ -1911,6 +1912,383 @@ class SpellingIndexTests(unittest.TestCase):
 
         self.assertTrue(hasattr(registros, "__next__"))
         self.assertEqual(next(registros), ("section", "PLAYER", ",.", None))
+
+
+class DetectEncodingFromBytesTests(unittest.TestCase):
+    """Os ramos da deteccao que os testes de arquivo inteiro nao alcancam."""
+
+    def chardet(self, resposta=None, erro=None):
+        class Falso:
+            @staticmethod
+            def detect(_raw):
+                if erro is not None:
+                    raise erro
+                return resposta
+
+        patcher = unittest.mock.patch.object(pgn_utils, "chardet", Falso)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_bom_contradicted_by_the_rest_of_the_file_is_not_believed(self):
+        self.chardet({"encoding": None, "confidence": 0})
+
+        self.assertEqual(
+            pgn_utils.detect_encoding_from_bytes(b"\xef\xbb\xbfcaf\xe9"), "cp1252"
+        )
+
+    def test_a_bom_confirmed_by_the_file_wins(self):
+        self.assertEqual(
+            pgn_utils.detect_encoding_from_bytes("﻿café".encode("utf-8")),
+            "utf-8-sig",
+        )
+
+    def test_chardet_names_are_mapped_to_python_codecs(self):
+        for sugerida, esperada in (
+            ("Windows-1252", "cp1252"),
+            ("ISO-8859-1", "latin-1"),
+            ("latin-1", "latin-1"),
+            ("koi8-r", "koi8-r"),
+        ):
+            with self.subTest(sugerida=sugerida):
+                self.chardet({"encoding": sugerida, "confidence": 0.9})
+                self.assertEqual(
+                    pgn_utils.detect_encoding_from_bytes(b"caf\xe9"), esperada
+                )
+
+    def test_a_weak_or_contradictory_guess_falls_back_to_cp1252(self):
+        for resposta in (
+            {"encoding": "koi8-r", "confidence": 0.59},
+            {"encoding": "ascii", "confidence": 0.99},
+            {"encoding": "utf-8", "confidence": 0.99},
+            {"encoding": "", "confidence": 0.99},
+            {"encoding": "codec-inexistente", "confidence": 0.99},
+        ):
+            with self.subTest(resposta=resposta):
+                self.chardet(resposta)
+                self.assertEqual(
+                    pgn_utils.detect_encoding_from_bytes(b"caf\xe9"), "cp1252"
+                )
+
+    def test_an_unexpected_failure_answers_utf8(self):
+        self.chardet(erro=RuntimeError("chardet quebrado"))
+
+        self.assertEqual(pgn_utils.detect_encoding_from_bytes(b"caf\xe9"), "utf-8")
+
+    def test_pure_ascii_and_valid_utf8_are_utf8(self):
+        self.chardet(erro=AssertionError("o chardet nao devia ser consultado"))
+
+        self.assertEqual(pgn_utils.detect_encoding_from_bytes(b"1. e4 e5"), "utf-8")
+        self.assertEqual(
+            pgn_utils.detect_encoding_from_bytes("café".encode("utf-8")), "utf-8"
+        )
+
+    def test_bomless_utf16_is_recognized_before_ascii(self):
+        self.assertEqual(
+            pgn_utils.detect_encoding_from_bytes("1. e4 e5".encode("utf-16-le")),
+            "utf-16-le",
+        )
+
+
+class CollectPgnFilesTests(unittest.TestCase):
+    def test_a_chosen_file_is_taken_only_if_it_is_a_pgn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pgn = Path(tmp) / "Jogo.PGN"
+            texto = Path(tmp) / "notas.txt"
+            pgn.write_text("1. e4 *", encoding="utf-8")
+            texto.write_text("x", encoding="utf-8")
+
+            self.assertEqual(collect_pgn_files(str(pgn), False), ([str(pgn)], 0))
+            self.assertEqual(collect_pgn_files(str(texto), True), ([], 0))
+
+    def test_subfolders_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "sub").mkdir()
+            for nome in ("b.pgn", "a.pgn", "a-BR.pgn", "notas.txt", "sub/c.pgn"):
+                (base / nome).write_text("1. e4 *", encoding="utf-8")
+
+            self.assertEqual(
+                collect_pgn_files(str(base), False),
+                ([str(base / "a.pgn"), str(base / "b.pgn")], 1),
+            )
+            self.assertEqual(
+                collect_pgn_files(str(base), True),
+                (
+                    [
+                        str(base / "a.pgn"),
+                        str(base / "b.pgn"),
+                        os.path.join(str(base / "sub"), "c.pgn"),
+                    ],
+                    1,
+                ),
+            )
+
+
+class GenerateTranslatedPgnBranchTests(unittest.TestCase):
+    """O que a geracao faz com cada comentario, medido no arquivo gravado."""
+
+    CONTEUDO = "1. e4 {a} {b} e5 {c}\n2. d4 *\n"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.saida = Path(self.tmp.name) / "saida.pgn"
+        self.logs = []
+
+    def gerar(self, mapa, posicoes=None, conteudo=CONTEUDO, **kwargs):
+        if posicoes is None:
+            posicoes = pgn_utils.extract_comments_from_content(conteudo)["positions"]
+        return generate_translated_pgn(
+            "nao-lido.pgn", str(self.saida), mapa, posicoes, self.logs.append,
+            content=conteudo, encoding="utf-8", **kwargs,
+        )
+
+    def lido(self):
+        return self.saida.read_bytes().decode("utf-8")
+
+    def test_a_comment_missing_from_the_map_is_kept(self):
+        self.assertTrue(self.gerar({"b": "B"}))
+        self.assertEqual(self.lido(), "1. e4 {a} {B} e5 {c}\n2. d4 *\n")
+
+    def test_emptied_comments_take_one_neighbouring_space(self):
+        self.assertTrue(self.gerar({"a": "", "b": "", "c": ""}))
+        self.assertEqual(self.lido(), "1. e4 e5\n2. d4 *\n")
+
+    def test_an_emptied_comment_before_a_line_break_takes_the_space_before(self):
+        self.assertTrue(self.gerar({"c": ""}))
+        self.assertEqual(self.lido(), "1. e4 {a} {b} e5\n2. d4 *\n")
+
+    def test_an_emptied_comment_glued_to_others_takes_no_brace(self):
+        conteudo = "1. e4 {a}{b}{c} e5 *"
+        self.assertTrue(self.gerar({"b": ""}, conteudo=conteudo))
+        self.assertEqual(self.lido(), "1. e4 {a}{c} e5 *")
+
+    def test_an_overlapping_span_is_skipped_with_a_warning(self):
+        self.assertTrue(self.gerar({"a": "A", "b": "B"}, [(6, 9, "a"), (7, 13, "b")]))
+        self.assertEqual(self.lido(), "1. e4 {A} {b} e5 {c}\n2. d4 *\n")
+        self.assertEqual(
+            self.logs,
+            ["[AVISO] Comentario em posicao sobreposta ignorado na gravacao: offset 7."],
+        )
+
+    def test_positions_out_of_order_are_applied_in_file_order(self):
+        posicoes = list(reversed(pgn_utils.extract_comments_from_content(self.CONTEUDO)["positions"]))
+        self.assertTrue(self.gerar({"a": "A", "b": "B", "c": "C"}, posicoes))
+        self.assertEqual(self.lido(), "1. e4 {A} {B} e5 {C}\n2. d4 *\n")
+
+    def test_the_translation_is_sanitized(self):
+        self.assertTrue(self.gerar({"a": "fecha } aqui"}))
+        self.assertNotIn("fecha } aqui", self.lido())
+        self.assertEqual(self.lido().count("}"), 3)
+
+    def test_cancel_before_the_first_comment_writes_nothing(self):
+        cancelar = unittest.mock.Mock()
+        cancelar.is_set.return_value = True
+
+        self.assertFalse(self.gerar({"a": "A"}, cancel_flag=cancelar))
+        self.assertFalse(self.saida.exists())
+        self.assertEqual(self.logs, ["  - Geracao do PGN traduzido cancelada."])
+
+    def test_the_cancel_flag_is_only_looked_at_every_few_comments(self):
+        conteudo = "1. e4 " + " ".join("{c%d}" % i for i in range(600)) + " *"
+        cancelar = unittest.mock.Mock()
+        cancelar.is_set.return_value = False
+
+        self.assertTrue(self.gerar({}, conteudo=conteudo, cancel_flag=cancelar))
+        # Duas no laco (comentarios 0 e 512) e as da gravacao, uma por pedaco e
+        # uma no fim.
+        pedacos = 1
+        self.assertEqual(cancelar.is_set.call_count, 2 + pedacos + 1)
+
+    def test_a_write_failure_is_logged_and_answers_false(self):
+        self.saida = Path(self.tmp.name) / "nao-existe" / "saida.pgn"
+
+        self.assertFalse(self.gerar({"a": "A"}))
+        self.assertEqual(len(self.logs), 1)
+        self.assertTrue(self.logs[0].startswith("[ERRO] Falha ao gravar PGN traduzido: "))
+
+
+class DescribeFenTests(unittest.TestCase):
+    """A descricao inteira, campo a campo, para FENs boas e ruins."""
+
+    def test_the_initial_position_after_e4(self):
+        self.assertEqual(
+            pgn_positions.describe_fen(
+                "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1"
+            ),
+            "Posição atual (descrição dos dados da FEN):\n"
+            "Brancas: peão em e4, peão em a2, peão em b2, peão em c2, peão em d2, "
+            "peão em f2, peão em g2, peão em h2, torre em a1, cavalo em b1, "
+            "bispo em c1, dama em d1, rei em e1, bispo em f1, cavalo em g1, "
+            "torre em h1.\n"
+            "Pretas: torre em a8, cavalo em b8, bispo em c8, dama em d8, rei em e8, "
+            "bispo em f8, cavalo em g8, torre em h8, peão em a7, peão em b7, "
+            "peão em c7, peão em d7, peão em e7, peão em f7, peão em g7, peão em h7.\n"
+            "Vez: Pretas jogam.\n"
+            "Direitos de roque: brancas: pequeno e grande; pretas: pequeno e grande.\n"
+            "Casa en passant: e3 (a captura depende da posição).\n"
+            "Meios-lances desde captura ou movimento de peão: 0.\n"
+            "Número do lance: 1.",
+        )
+
+    def test_every_field_invalid(self):
+        self.assertEqual(
+            pgn_positions.describe_fen("4k3/8/8/8/8/8/8/4K3 x KK e9 ² 0"),
+            "Posição atual (descrição dos dados da FEN):\n"
+            "Brancas: rei em e1.\n"
+            "Pretas: rei em e8.\n"
+            "Vez: inválido.\n"
+            "Direitos de roque: inválido.\n"
+            "Casa en passant: inválido.\n"
+            "Meios-lances desde captura ou movimento de peão: inválido.\n"
+            "Número do lance: inválido.",
+        )
+
+    def test_missing_fields_and_partial_castling(self):
+        self.assertEqual(
+            pgn_positions.describe_fen("8/8/8/8/8/8/8/8 w Qk"),
+            "Posição atual (descrição dos dados da FEN):\n"
+            "Brancas: nenhuma peça.\n"
+            "Pretas: nenhuma peça.\n"
+            "Vez: Brancas jogam.\n"
+            "Direitos de roque: brancas: grande; pretas: pequeno.\n"
+            "Casa en passant: não informado.\n"
+            "Meios-lances desde captura ou movimento de peão: não informado.\n"
+            "Número do lance: não informado.",
+        )
+
+    def test_only_the_placement(self):
+        texto = pgn_positions.describe_fen("8/8/8/8/8/8/8/8")
+        self.assertIn("\nVez: não informado.\n", texto)
+        self.assertIn("\nDireitos de roque: não informado.\n", texto)
+
+    def test_no_castling_and_no_en_passant(self):
+        texto = pgn_positions.describe_fen("4k3/8/8/8/8/8/8/4K3 w - - 3 007")
+        self.assertIn("\nDireitos de roque: nenhum.\n", texto)
+        self.assertIn("\nCasa en passant: nenhuma casa indicada.\n", texto)
+        self.assertTrue(texto.endswith("peão: 3.\nNúmero do lance: 007."))
+
+    def test_unusable_placements(self):
+        for fen in (
+            "8/8/8 w - - 0 1",
+            "4k3/8/8/8/8/8/8/4X3 w - - 0 1",
+            "9/8/8/8/8/8/8/8 w",
+            # `0` passa na contagem das fileiras (0 + 8 = 8), mas nao e FEN.
+            "08/8/8/8/8/8/8/8 w",
+        ):
+            with self.subTest(fen=fen):
+                self.assertEqual(
+                    pgn_positions.describe_fen(fen),
+                    "Posição não disponível: disposição das peças inválida.",
+                )
+        for fen in (None, "", "   ", 42):
+            with self.subTest(fen=fen):
+                self.assertEqual(pgn_positions.describe_fen(fen), "Posição não disponível.")
+
+
+class IterSpellingRecordsLineTypesTests(unittest.TestCase):
+    """Cada tipo de linha do `spelling.ssp`, e o que ela emite."""
+
+    def test_every_kind_of_line(self):
+        fonte = "\n".join([
+            "Antes da secao",
+            '%Prefix "x" "y"',
+            '@player ".,"',
+            "=orfao",
+            "",
+            "   ",
+            "# comentario",
+            "%Bio nascido em 1963",
+            '%Prefix "van " "Van "',
+            "%Prefix sem par",
+            '%Suffix "jr" "Jr."',
+            "%Suffix",
+            "Kasparov, Garry # o campeao",
+            "  Recuado, Nome",
+            "=Kasparov G.",
+            "= # so comentario",
+            "Carlsen, Magnus",
+            "=Carlsen M.",
+            '@TOURNAMENT ""',
+            "=perdido",
+            "Linares",
+            "=Linares, Sp.",
+        ]) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            caminho = Path(tmp) / "spelling.ssp"
+            caminho.write_text(fonte, encoding="utf-8")
+
+            registros = list(iter_spelling_records(str(caminho)))
+
+        self.assertEqual(
+            registros,
+            [
+                ("section", "PLAYER", ".,", None),
+                ("prefix", "PLAYER", "van ", "Van "),
+                ("suffix", "PLAYER", "jr", "Jr."),
+                ("entry", "PLAYER", "kasparov garry", "Kasparov, Garry"),
+                ("entry", "PLAYER", "kasparov g", "Kasparov, Garry"),
+                ("entry", "PLAYER", "carlsen magnus", "Carlsen, Magnus"),
+                ("entry", "PLAYER", "carlsen m", "Carlsen, Magnus"),
+                ("section", "TOURNAMENT", "", None),
+                ("entry", "TOURNAMENT", "linares", "Linares"),
+                ("entry", "TOURNAMENT", "linares, sp.", "Linares"),
+            ],
+        )
+
+
+class NormalizerReportTests(unittest.TestCase):
+    """As linhas do log e as contas do "Normalizar PGN", arquivo a arquivo."""
+
+    def test_changed_unchanged_and_failed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            spelling = base / "spelling.ssp"
+            spelling.write_text(
+                '@PLAYER ""\nKasparov, Garry\n=Kasparov\nKarpov, Anatoly\n=Karpov\n',
+                encoding="utf-8",
+            )
+            (base / "a.pgn").write_text(
+                '[White "Kasparov"]\n[Black "Karpov"]\n\n1. e4 *\n', encoding="utf-8"
+            )
+            (base / "b.pgn").write_text('[White "Ninguem"]\n\n1. e4 *\n', encoding="utf-8")
+            (base / "c.pgn").write_text('[White "Kasparov"]\n\n1. e4 *\n', encoding="utf-8")
+            original = pgn_spellcheck.normalize_pgn_metadata_file
+
+            def falso(input_file, spelling_data, **kwargs):
+                if os.path.basename(input_file) == "c.pgn":
+                    raise OSError("em uso")
+                return original(input_file, spelling_data, **kwargs)
+
+            logs, avancos = [], []
+            with unittest.mock.patch.object(
+                pgn_spellcheck, "normalize_pgn_metadata_file", falso
+            ):
+                stats = normalize_pgn_metadata_path(
+                    str(base),
+                    spelling_path=str(spelling),
+                    log_message=logs.append,
+                    progress_callback=avancos.append,
+                )
+
+        saida = os.path.basename(stats["outputs"][0])
+        self.assertEqual(
+            [linha for linha in logs if linha.startswith("  - ")],
+            [
+                f"  - a.pgn: 2 correcao(oes) -> {saida}",
+                "  - b.pgn: sem alteracoes",
+                "  - [FALHA] c.pgn: em uso",
+            ],
+        )
+        self.assertEqual(avancos, [1 / 3, 2 / 3, 1.0])
+        self.assertEqual(
+            {chave: stats[chave] for chave in ("files", "changed_files", "unchanged_files", "changes")},
+            {"files": 3, "changed_files": 1, "unchanged_files": 1, "changes": 2},
+        )
+        self.assertEqual(
+            [(os.path.basename(f["file"]), f["error"]) for f in stats["failed"]],
+            [("c.pgn", "em uso")],
+        )
 
 
 if __name__ == "__main__":

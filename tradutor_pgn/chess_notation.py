@@ -339,11 +339,28 @@ def fix_move_notation(original, translated, source_language, target_language):
     """
     if not translated or not original:
         return translated, 0
-    if source_language == target_language:
-        return translated, 0
-    if not supports_notation(source_language) or not supports_notation(target_language):
+    if not _correctable_pair(source_language, target_language):
         return translated, 0
 
+    esperados = _expected_letters(original, source_language, target_language)
+    if not esperados:
+        return translated, 0
+
+    trocas = _planned_swaps(_translation_moves_by_anchor(translated), esperados)
+    if not trocas:
+        return translated, 0
+    return _apply_swaps(translated, trocas)
+
+
+def _correctable_pair(source_language, target_language):
+    """Origem e destino diferentes e os dois na tabela de letras."""
+    if source_language == target_language:
+        return False
+    return supports_notation(source_language) and supports_notation(target_language)
+
+
+def _expected_letters(original, source_language, target_language):
+    """Para cada ancora do original, as letras que o lance tem no destino, na ordem."""
     origem_ids = _piece_ids_by_letter(source_language)
     destino_letras = PIECE_LETTERS[target_language]
 
@@ -352,9 +369,11 @@ def fix_move_notation(original, translated, source_language, target_language):
         esperados.setdefault(_anchor(match), []).append(
             _target_letters_for(match, origem_ids, destino_letras)
         )
-    if not esperados:
-        return translated, 0
+    return esperados
 
+
+def _translation_moves_by_anchor(translated):
+    """Os lances com letra da traducao, agrupados pela ancora, na ordem do texto."""
     # A traducao e varrida com TODAS as letras conhecidas, e nao so com as dos
     # dois idiomas em jogo. Nao e generosidade: o tradutor as vezes devolve a
     # notacao inglesa mesmo num par que nao passa pelo ingles, e um `Kf1` numa
@@ -376,7 +395,11 @@ def fix_move_notation(original, translated, source_language, target_language):
     por_ancora = {}
     for match in candidatos:
         por_ancora.setdefault(_anchor(match), []).append(match)
+    return por_ancora
 
+
+def _planned_swaps(por_ancora, esperados):
+    """Os pares `(lance da traducao, letras certas)` que o pareamento permite."""
     trocas = []
     for ancora, achados in por_ancora.items():
         corretos = esperados.get(ancora)
@@ -395,10 +418,11 @@ def fix_move_notation(original, translated, source_language, target_language):
             trocas.extend(zip(achados, corretos))
         # Quantidades diferentes e ancora repetida: nao ha pareamento seguro, e
         # inventar um seria pior do que deixar como esta. Ninguem e tocado.
+    return trocas
 
-    if not trocas:
-        return translated, 0
 
+def _apply_swaps(translated, trocas):
+    """Reescreve os lances de `trocas` em `translated`; devolve `(texto, quantos mudaram)`."""
     trocas.sort(key=lambda par: par[0].start())
     pedacos = []
     fim_anterior = 0

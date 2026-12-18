@@ -143,6 +143,35 @@ def parsed_comments_by_game(content, should_cancel=None):
     return partidas
 
 
+def _alignment_lists(occurrences, parsed_by_game):
+    """As listas do parser a percorrer e se elas sao uma por partida.
+
+    Os totais de partidas divergindo, o casamento cai para uma lista so, a
+    sequencia global (ver `align_fens`).
+    """
+    total_partidas = max((partida for _i, partida, _l, _t in occurrences), default=0)
+    if len(parsed_by_game) == total_partidas:
+        return parsed_by_game, True
+    return [[item for partida in parsed_by_game for item in partida]], False
+
+
+def _match_fen(lista, j, texto):
+    """`(fen, novo ponteiro)` do texto da extracao na lista do parser a partir de `j`."""
+    if j < len(lista) and lista[j][0] == texto:
+        return lista[j][1], j + 1
+    if j < len(lista) and texto in lista[j][0]:
+        # O parser juntou dois `{}` seguidos do mesmo lance num texto so;
+        # os dois estao na MESMA posicao, e o ponteiro fica para o vizinho
+        # casar com o mesmo pedaco. Conferido ANTES da busca para a frente:
+        # um pedaco curto (":", "Instead") tambem existe sozinho mais
+        # adiante, e a busca o casaria la, pulando dezenas de comentarios.
+        return lista[j][1], j
+    for k in range(j + 1, min(len(lista), j + FORWARD_SEARCH_LIMIT)):
+        if lista[k][0] == texto:
+            return lista[k][1], k + 1
+    return None, j
+
+
 def align_fens(occurrences, parsed_by_game):
     """A FEN de cada ocorrencia da extracao, ou `None`.
 
@@ -170,13 +199,7 @@ def align_fens(occurrences, parsed_by_game):
     if parsed_by_game is None:
         return [None] * len(occurrences)
 
-    total_partidas = max((partida for _i, partida, _l, _t in occurrences), default=0)
-    por_partida = len(parsed_by_game) == total_partidas
-    if por_partida:
-        listas = parsed_by_game
-    else:
-        listas = [[item for partida in parsed_by_game for item in partida]]
-
+    listas, por_partida = _alignment_lists(occurrences, parsed_by_game)
     ponteiros = [0] * len(listas)
     fens = []
     for _indice, partida, _lance, texto in occurrences:
@@ -184,25 +207,7 @@ def align_fens(occurrences, parsed_by_game):
         if alvo >= len(listas):
             fens.append(None)
             continue
-        lista = listas[alvo]
-        j = ponteiros[alvo]
-        fen = None
-        if j < len(lista) and lista[j][0] == texto:
-            fen = lista[j][1]
-            ponteiros[alvo] = j + 1
-        elif j < len(lista) and texto in lista[j][0]:
-            # O parser juntou dois `{}` seguidos do mesmo lance num texto so;
-            # os dois estao na MESMA posicao, e o ponteiro fica para o vizinho
-            # casar com o mesmo pedaco. Conferido ANTES da busca para a frente:
-            # um pedaco curto (":", "Instead") tambem existe sozinho mais
-            # adiante, e a busca o casaria la, pulando dezenas de comentarios.
-            fen = lista[j][1]
-        else:
-            for k in range(j + 1, min(len(lista), j + FORWARD_SEARCH_LIMIT)):
-                if lista[k][0] == texto:
-                    fen = lista[k][1]
-                    ponteiros[alvo] = k + 1
-                    break
+        fen, ponteiros[alvo] = _match_fen(listas[alvo], ponteiros[alvo], texto)
         fens.append(fen)
     return fens
 
@@ -264,57 +269,83 @@ def side_to_move(fen):
     return {"w": "Brancas jogam", "b": "Pretas jogam"}.get(partes[1], "")
 
 
+_PIECE_NAMES = {"k": "rei", "q": "dama", "r": "torre", "b": "bispo", "n": "cavalo", "p": "peão"}
+_COUNTER_FIELDS = (
+    (4, "Meios-lances desde captura ou movimento de peão", 0),
+    (5, "Número do lance", 1),
+)
+
+
+def _placement_rows(fen, placement):
+    """As fileiras da FEN, ou `None` se a disposicao tem caractere estranho."""
+    if any(c not in "12345678prnbqkPRNBQK/" for c in placement):
+        return None
+    return fen_board_rows(fen)
+
+
+def _pieces_by_color(rows):
+    """`{True: pecas brancas, False: pretas}`, cada uma como "rei em e1"."""
+    pieces = {True: [], False: []}
+    for rank, row in enumerate(rows):
+        for file, piece in enumerate(row):
+            if piece:
+                pieces[piece.isupper()].append(f"{_PIECE_NAMES[piece.lower()]} em {'abcdefgh'[file]}{8 - rank}")
+    return pieces
+
+
+def _side_text(fen, fields):
+    side = side_to_move(fen)
+    return side or ('não informado' if len(fields) < 2 else 'inválido')
+
+
+def _castling_text(fields):
+    if len(fields) < 3:
+        return "não informado"
+    if fields[2] == "-":
+        return "nenhum"
+    if any(c not in "KQkq" for c in fields[2]) or len(set(fields[2])) != len(fields[2]):
+        return "inválido"
+
+    def rights(short, long):
+        values = (["pequeno"] if short in fields[2] else []) + (["grande"] if long in fields[2] else [])
+        return " e ".join(values) or "nenhum"
+    return f"brancas: {rights('K', 'Q')}; pretas: {rights('k', 'q')}"
+
+
+def _en_passant_text(fields):
+    if len(fields) < 4:
+        return "não informado"
+    if fields[3] == "-":
+        return "nenhuma casa indicada"
+    if len(fields[3]) == 2 and fields[3][0] in "abcdefgh" and fields[3][1] in "36":
+        return fields[3] + " (a captura depende da posição)"
+    return "inválido"
+
+
+def _counter_text(fields, index, minimum):
+    if len(fields) <= index:
+        return "não informado"
+    if (not fields[index].isascii() or not fields[index].isdigit()
+            or (minimum == 1 and not fields[index].strip("0"))):
+        return "inválido"
+    return fields[index]
+
+
 def describe_fen(fen):
     """Descreve os campos da FEN sem presumir legalidade da posição."""
     if not isinstance(fen, str) or not fen.strip():
         return "Posição não disponível."
     fields = fen.split()
-    placement = fields[0]
-    if any(c not in "12345678prnbqkPRNBQK/" for c in placement):
-        return "Posição não disponível: disposição das peças inválida."
-    rows = fen_board_rows(fen)
+    rows = _placement_rows(fen, fields[0])
     if rows is None:
         return "Posição não disponível: disposição das peças inválida."
-    names = {"k": "rei", "q": "dama", "r": "torre", "b": "bispo", "n": "cavalo", "p": "peão"}
-    pieces = {True: [], False: []}
-    for rank, row in enumerate(rows):
-        for file, piece in enumerate(row):
-            if piece:
-                pieces[piece.isupper()].append(f"{names[piece.lower()]} em {'abcdefgh'[file]}{8 - rank}")
+    pieces = _pieces_by_color(rows)
     lines = ["Posição atual (descrição dos dados da FEN):"]
     for color, label in ((True, "Brancas"), (False, "Pretas")):
         lines.append(f"{label}: {', '.join(pieces[color]) or 'nenhuma peça'}.")
-    side = side_to_move(fen)
-    lines.append(f"Vez: {side or ('não informado' if len(fields) < 2 else 'inválido')}.")
-    if len(fields) < 3:
-        castles = "não informado"
-    elif fields[2] == "-":
-        castles = "nenhum"
-    elif any(c not in "KQkq" for c in fields[2]) or len(set(fields[2])) != len(fields[2]):
-        castles = "inválido"
-    else:
-        def rights(short, long):
-            values = (["pequeno"] if short in fields[2] else []) + (["grande"] if long in fields[2] else [])
-            return " e ".join(values) or "nenhum"
-        castles = f"brancas: {rights('K', 'Q')}; pretas: {rights('k', 'q')}"
-    lines.append(f"Direitos de roque: {castles}.")
-    if len(fields) < 4:
-        passant = "não informado"
-    elif fields[3] == "-":
-        passant = "nenhuma casa indicada"
-    elif len(fields[3]) == 2 and fields[3][0] in "abcdefgh" and fields[3][1] in "36":
-        passant = fields[3] + " (a captura depende da posição)"
-    else:
-        passant = "inválido"
-    lines.append(f"Casa en passant: {passant}.")
-    for index, label, minimum in ((4, "Meios-lances desde captura ou movimento de peão", 0),
-                                  (5, "Número do lance", 1)):
-        if len(fields) <= index:
-            value = "não informado"
-        elif (not fields[index].isascii() or not fields[index].isdigit()
-              or (minimum == 1 and not fields[index].strip("0"))):
-            value = "inválido"
-        else:
-            value = fields[index]
-        lines.append(f"{label}: {value}.")
+    lines.append(f"Vez: {_side_text(fen, fields)}.")
+    lines.append(f"Direitos de roque: {_castling_text(fields)}.")
+    lines.append(f"Casa en passant: {_en_passant_text(fields)}.")
+    for index, label, minimum in _COUNTER_FIELDS:
+        lines.append(f"{label}: {_counter_text(fields, index, minimum)}.")
     return "\n".join(lines)

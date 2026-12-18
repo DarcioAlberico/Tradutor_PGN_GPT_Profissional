@@ -11,6 +11,7 @@ import unittest.mock
 from pathlib import Path
 
 from tradutor_pgn import (
+    chess_terms,
     prose_spellcheck,
 )
 from helpers import setup_module_sandbox, teardown_module_sandbox
@@ -285,6 +286,109 @@ class ProseSpellcheckTests(unittest.TestCase):
         self.assertEqual(
             self.marcas("Uma posiçao ruim."), ["posiçao"]
         )
+
+
+class _FakeDictionary:
+    """Conhece so `known` (em minusculas) e anota cada consulta."""
+
+    def __init__(self, known=(), broken=False):
+        self.known = set(known)
+        self.broken = broken
+        self.lookups = []
+
+    def lookup(self, word):
+        self.lookups.append(word)
+        if self.broken:
+            raise RuntimeError("motor quebrado")
+        return word in self.known
+
+
+class SpellingCandidatesTests(unittest.TestCase):
+    """O filtro compartilhado: o que vira marca e o que o dicionario consulta."""
+
+    def test_unknown_words_are_marked_with_their_offsets(self):
+        dicionario = _FakeDictionary(known={"uma", "casa", "boa"})
+        texto = "Uma Casa boa e casz, casz."
+        self.assertEqual(
+            prose_spellcheck.spelling_candidates(texto, dicionario),
+            [(13, 14, "e"), (15, 19, "casz"), (21, 25, "casz")],
+        )
+        # cada palavra distinta e consultada uma vez; a maiuscula tenta a minuscula
+        self.assertEqual(dicionario.lookups.count("casz"), 2)
+        self.assertEqual(dicionario.lookups.count("Uma"), 1)
+        self.assertEqual(dicionario.lookups.count("uma"), 1)
+        self.assertEqual(dicionario.lookups.count("boa"), 1)
+
+    def test_known_words_and_notation_are_never_marked(self):
+        dicionario = _FakeDictionary()
+        texto = "Contra-jogo depois de Cd4 e 13.exd5 ou 0-0"
+        marcas = prose_spellcheck.spelling_candidates(
+            texto, dicionario, known_words={"contra-jogo", "depois", "de", "e", "ou"}
+        )
+        self.assertEqual(marcas, [])
+        self.assertEqual(dicionario.lookups, [])
+
+    def test_given_tokens_replace_the_scan(self):
+        dicionario = _FakeDictionary(known={"ok"})
+        marcas = prose_spellcheck.spelling_candidates(
+            "ignorado", dicionario, tokens=[(0, 2, "ok"), (3, 6, "xyz")]
+        )
+        self.assertEqual(marcas, [(3, 6, "xyz")])
+
+    def test_no_dictionary_or_no_text_marks_nothing(self):
+        self.assertEqual(prose_spellcheck.spelling_candidates("casz", None), [])
+        self.assertEqual(prose_spellcheck.spelling_candidates("", _FakeDictionary()), [])
+
+    def test_engine_errors_propagate_unless_tolerated(self):
+        with self.assertRaisesRegex(RuntimeError, "motor quebrado"):
+            prose_spellcheck.spelling_candidates("casz", _FakeDictionary(broken=True))
+        quebrado = _FakeDictionary(broken=True)
+        self.assertEqual(
+            prose_spellcheck.spelling_candidates("casz casz", quebrado, tolerate_errors=True), []
+        )
+        self.assertEqual(quebrado.lookups, ["casz"])
+
+
+class SuspectTermsParsingTests(unittest.TestCase):
+    """O `Termos-suspeitos.txt`: entradas boas passam, as malformadas caem."""
+
+    def test_well_formed_entries_are_kept_and_trimmed(self):
+        texto = (
+            "a, b = 1, 2\n"
+            "termos = [\n"
+            "    ('tempo', 'ritmo', 'en>pt'),\n"
+            "    ['file', 'arquivo', None],\n"
+            "    (' pin ', ' cravo ', ' pt '),\n"
+            "    (1, 2, 3),\n"
+            "    ('so dois', 'campos'),\n"
+            "    ('', 'sem termo', 'pt'),\n"
+            "    ('sem suspeito', None, 'pt'),\n"
+            "    'nao e tupla',\n"
+            "]\n"
+            "termos = [('segunda', 'lista', '')]\n"
+        )
+        self.assertEqual(
+            chess_terms._parse_terms(texto),
+            [
+                ("tempo", "ritmo", "en>pt"),
+                ("file", "arquivo", ""),
+                ("pin", "cravo", "pt"),
+                ("1", "2", "3"),
+            ],
+        )
+
+    def test_an_empty_list_value_gives_no_entries(self):
+        self.assertEqual(chess_terms._parse_terms("termos = None\n"), [])
+
+    def test_a_file_without_the_list_is_rejected(self):
+        for texto in ("outra = [('a', 'b', '')]\n", "termos, x = [], 1\n", ""):
+            with self.subTest(texto=texto):
+                with self.assertRaisesRegex(ValueError, "sem a lista `termos`"):
+                    chess_terms._parse_terms(texto)
+
+    def test_a_list_that_is_not_a_literal_is_rejected(self):
+        with self.assertRaises(ValueError):
+            chess_terms._parse_terms("termos = carregar()\n")
 
 
 if __name__ == "__main__":

@@ -72,6 +72,7 @@ class TrailingPrepositionTests(unittest.TestCase):
             ("after the game", "depois da partida"),
             ("", "depois"),
             ("after", ""),
+            ("?!", "depois"),
         ):
             with self.subTest(original=original, translation=translation):
                 self.assertEqual(self.fix(original, translation), (translation, 0))

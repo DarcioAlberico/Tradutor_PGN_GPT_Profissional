@@ -44,25 +44,33 @@ def _parse_terms(text):
     Uma entrada malformada e descartada em silencio; o arquivo inteiro
     malformado levanta, e quem chama reporta.
     """
-    modulo = ast.parse(text)
+    bruto = _terms_literal(ast.parse(text))
+    entradas = []
+    for item in bruto or []:
+        entrada = _term_entry(item)
+        if entrada is not None:
+            entradas.append(entrada)
+    return entradas
+
+
+def _terms_literal(modulo):
+    """O valor da primeira atribuicao a `termos` no arquivo, ja avaliado."""
     for node in ast.walk(modulo):
         if isinstance(node, ast.Assign):
             nomes = [t.id for t in node.targets if isinstance(t, ast.Name)]
             if "termos" in nomes:
-                bruto = ast.literal_eval(node.value)
-                break
-    else:
-        raise ValueError("arquivo de termos suspeitos sem a lista `termos`")
+                return ast.literal_eval(node.value)
+    raise ValueError("arquivo de termos suspeitos sem a lista `termos`")
 
-    entradas = []
-    for item in bruto or []:
-        if not isinstance(item, (list, tuple)) or len(item) != 3:
-            continue
-        termo, suspeito, escopo = (str(campo or "").strip() for campo in item)
-        if not termo or not suspeito:
-            continue
-        entradas.append((termo, suspeito, escopo))
-    return entradas
+
+def _term_entry(item):
+    """`(termo, suspeito, escopo)` limpos, ou `None` se a entrada e malformada."""
+    if not isinstance(item, (list, tuple)) or len(item) != 3:
+        return None
+    termo, suspeito, escopo = (str(campo or "").strip() for campo in item)
+    if not termo or not suspeito:
+        return None
+    return termo, suspeito, escopo
 
 
 @lru_cache(maxsize=4)

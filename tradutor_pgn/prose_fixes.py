@@ -60,6 +60,15 @@ def _table_for(source_language, target_language):
     return [e for e in entries if not source_language or e[0] == source_language]
 
 
+def _original_ending(original):
+    """A penultima e a ultima palavra do original (`""` quando so ha uma), ou
+    `None` quando nao ha palavra nenhuma."""
+    words, _stripped, _trailing = _last_words(original)
+    if not words:
+        return None
+    return (words[-2] if len(words) > 1 else ""), words[-1]
+
+
 def fix_trailing_preposition(original, translation, source_language, target_language):
     """Repoe a preposicao que a maquina perdeu no fim de um fragmento.
 
@@ -74,11 +83,10 @@ def fix_trailing_preposition(original, translation, source_language, target_lang
     if not original or not translation:
         return translation, 0
 
-    orig_words, _stripped, _trailing = _last_words(original)
-    if not orig_words:
+    ending = _original_ending(original)
+    if ending is None:
         return translation, 0
-    orig_last = orig_words[-1]
-    orig_prev = orig_words[-2] if len(orig_words) > 1 else ""
+    orig_prev, orig_last = ending
 
     for _source, orig_ending, trans_ending, complement in _table_for(
         source_language, target_language
@@ -138,6 +146,24 @@ def _move_anchor(body):
     return corpo.rstrip("+#")
 
 
+def _spaced_moves(original):
+    """Os lances que o original escreve com espaco, nas quatro formas que
+    `fix_move_spacing` sabe repor: `10... d5`, `... d5`, ` ... d5` e `12 h5`."""
+    com_numero = {
+        (numero, _move_anchor(lance))
+        for numero, lance in _ORIG_NUM_ELLIPSIS.findall(original)
+    }
+    sem_numero = {_move_anchor(lance) for lance in _ORIG_ELLIPSIS.findall(original)}
+    espaco_antes = {
+        _move_anchor(lance) for lance in _ORIG_ELLIPSIS_SPACED.findall(original)
+    }
+    numero_espaco = {
+        (numero, _move_anchor(lance))
+        for numero, lance in _ORIG_NUM_SPACE.findall(original)
+    }
+    return com_numero, sem_numero, espaco_antes, numero_espaco
+
+
 def fix_move_spacing(original, translation):
     """Repoe o espaco entre a reticencia (ou o numero) e o lance.
 
@@ -153,18 +179,7 @@ def fix_move_spacing(original, translation):
     if not original or not translation:
         return translation, 0
 
-    com_numero = {
-        (numero, _move_anchor(lance))
-        for numero, lance in _ORIG_NUM_ELLIPSIS.findall(original)
-    }
-    sem_numero = {_move_anchor(lance) for lance in _ORIG_ELLIPSIS.findall(original)}
-    espaco_antes = {
-        _move_anchor(lance) for lance in _ORIG_ELLIPSIS_SPACED.findall(original)
-    }
-    numero_espaco = {
-        (numero, _move_anchor(lance))
-        for numero, lance in _ORIG_NUM_SPACE.findall(original)
-    }
+    com_numero, sem_numero, espaco_antes, numero_espaco = _spaced_moves(original)
     if not (com_numero or sem_numero or numero_espaco):
         return translation, 0
 

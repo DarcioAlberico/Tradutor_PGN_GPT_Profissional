@@ -97,6 +97,69 @@ def _looks_like_bomless_utf16(raw: bytes) -> str:
     return ''
 
 
+# Os nomes que o `chardet` da e que o Python conhece por outro.
+_CHARDET_ALIASES = {
+    'windows-1252': 'cp1252',
+    'iso-8859-1': 'latin-1',
+    'latin-1': 'latin-1',
+}
+
+
+def _bom_encoding(raw: bytes) -> str:
+    """A codificacao que a BOM declara, ou '' sem BOM ou com BOM desmentida."""
+    for bom, encoding in _BOMS:
+        if raw.startswith(bom):
+            # A BOM e uma declaracao explicita de quem gravou o arquivo. So
+            # nao vale se o resto do arquivo a desmentir.
+            return encoding if _decodes_completely(raw, encoding) else ''
+    return ''
+
+
+def _chardet_guess(raw: bytes) -> str:
+    """O palpite do `chardet` quando ele e confiante e da conta do arquivo, ou ''."""
+    if chardet is None:
+        return ''
+    result = chardet.detect(raw)
+    enc = (result.get('encoding') or '').lower()
+    confidence = result.get('confidence') or 0
+    if not (confidence >= 0.60 and enc):
+        return ''
+    enc = _CHARDET_ALIASES.get(enc, enc)
+    # 'ascii' aqui seria contraditorio: ja sabemos que ha bytes altos.
+    if enc not in ('ascii', 'utf-8') and _decodes_completely(raw, enc):
+        return enc
+    return ''
+
+
+def _detect_encoding_unguarded(raw: bytes) -> str:
+    """O criterio de `detect_encoding_from_bytes`, sem a rede de excecoes."""
+    bom = _bom_encoding(raw)
+    if bom:
+        return bom
+
+    # UTF-16 sem BOM: precisa vir ANTES do teste de ASCII puro, que ele
+    # passaria por causa dos NUL (ver `_looks_like_bomless_utf16`).
+    utf16 = _looks_like_bomless_utf16(raw)
+    if utf16 and _decodes_completely(raw, utf16):
+        return utf16
+
+    # Conteudo integralmente ASCII: qualquer superset serve, e UTF-8 e o
+    # mais seguro para o que for gravado depois. Nunca devolver 'ascii'.
+    # Com bytes altos, UTF-8 valido nao acontece por acaso: se decodifica,
+    # e UTF-8.
+    if _decodes_completely(raw, 'ascii') or _decodes_completely(raw, 'utf-8'):
+        return 'utf-8'
+
+    guess = _chardet_guess(raw)
+    if guess:
+        return guess
+
+    for enc in ('cp1252', 'latin-1'):
+        if _decodes_completely(raw, enc):
+            return enc
+    return 'utf-8'
+
+
 def detect_encoding_from_bytes(raw: bytes) -> str:
     """A codificacao dos bytes de um PGN, sem tocar no disco.
 
@@ -109,58 +172,9 @@ def detect_encoding_from_bytes(raw: bytes) -> str:
     `detect_encoding`.
     """
     try:
-        for bom, encoding in _BOMS:
-            if raw.startswith(bom):
-                # A BOM e uma declaracao explicita de quem gravou o arquivo. So
-                # nao vale se o resto do arquivo a desmentir.
-                if _decodes_completely(raw, encoding):
-                    return encoding
-                break
-
-        # UTF-16 sem BOM: precisa vir ANTES do teste de ASCII puro, que ele
-        # passaria por causa dos NUL (ver `_looks_like_bomless_utf16`).
-        utf16 = _looks_like_bomless_utf16(raw)
-        if utf16 and _decodes_completely(raw, utf16):
-            return utf16
-
-        # Conteudo integralmente ASCII: qualquer superset serve, e UTF-8 e o
-        # mais seguro para o que for gravado depois. Nunca devolver 'ascii'.
-        try:
-            raw.decode('ascii')
-            return 'utf-8'
-        except UnicodeDecodeError:
-            pass
-
-        # Ha bytes altos. UTF-8 valido nao acontece por acaso: se decodifica,
-        # e UTF-8.
-        try:
-            raw.decode('utf-8')
-            return 'utf-8'
-        except UnicodeDecodeError:
-            pass
-
-        if chardet is not None:
-            result = chardet.detect(raw)
-            enc = (result.get('encoding') or '').lower()
-            confidence = result.get('confidence') or 0
-
-            if confidence >= 0.60 and enc:
-                if enc == 'windows-1252':
-                    enc = 'cp1252'
-                elif enc in ('iso-8859-1', 'latin-1'):
-                    enc = 'latin-1'
-                # 'ascii' aqui seria contraditorio: ja sabemos que ha bytes altos.
-                if enc not in ('ascii', 'utf-8') and _decodes_completely(raw, enc):
-                    return enc
-
-        for enc in ('cp1252', 'latin-1'):
-            if _decodes_completely(raw, enc):
-                return enc
-
+        return _detect_encoding_unguarded(raw)
     except Exception:
-        pass
-
-    return 'utf-8'
+        return 'utf-8'
 
 
 def detect_encoding(file_path: str) -> str:
@@ -289,6 +303,13 @@ def available_output_path(output_file: str) -> str:
         index += 1
 
 
+def _folder_entries(source_path: str, process_subdirs: bool) -> list:
+    """Os caminhos dos arquivos da pasta; das subpastas tambem, se pedido."""
+    if process_subdirs:
+        return [os.path.join(root, f) for root, _, files in os.walk(source_path) for f in files]
+    return [os.path.join(source_path, f) for f in os.listdir(source_path)]
+
+
 def collect_pgn_files(source_path: str, process_subdirs: bool, *, skip=is_generated_pgn):
     """Os `.pgn` de uma pasta (ou o arquivo escolhido) e quantos `skip` pulou.
 
@@ -299,10 +320,7 @@ def collect_pgn_files(source_path: str, process_subdirs: bool, *, skip=is_genera
     """
     if os.path.isfile(source_path):
         return ([source_path] if source_path.lower().endswith(".pgn") else []), 0
-    if process_subdirs:
-        paths = [os.path.join(root, f) for root, _, files in os.walk(source_path) for f in files]
-    else:
-        paths = [os.path.join(source_path, f) for f in os.listdir(source_path)]
+    paths = _folder_entries(source_path, process_subdirs)
     pgn_paths = [path for path in paths if path.lower().endswith(".pgn")]
     kept = sorted(path for path in pgn_paths if not skip(path))
     return kept, len(pgn_paths) - len(kept)
@@ -910,6 +928,20 @@ class PgnWriteCanceled(Exception):
     """A gravação foi cancelada antes da publicação do arquivo."""
 
 
+def _raise_if_canceled(cancel_flag) -> None:
+    if cancel_flag is not None and cancel_flag.is_set():
+        raise PgnWriteCanceled()
+
+
+def _write_pieces(path: str, encoding: str, pieces_factory, cancel_flag) -> None:
+    """Grava os pedacos em `path`, olhando o cancelamento antes de cada um."""
+    with open(path, 'w', encoding=encoding, newline='') as f:
+        for pedaco in pieces_factory():
+            if cancel_flag is not None and cancel_flag.is_set():
+                raise PgnWriteCanceled()
+            f.write(pedaco)
+
+
 def write_pgn_pieces(
     output_file: str,
     pieces_factory,
@@ -947,22 +979,13 @@ def write_pgn_pieces(
                 f"para {enc}, para o acento sobreviver a leitura: {output_file}"
             )
         try:
-            with open(temporary, 'w', encoding=enc, newline='') as f:
-                for pedaco in pieces_factory():
-                    if cancel_flag is not None and cancel_flag.is_set():
-                        raise PgnWriteCanceled()
-                    f.write(pedaco)
+            _write_pieces(temporary, enc, pieces_factory, cancel_flag)
         except UnicodeEncodeError:
             enc = _output_encoding('utf-8', use_bom)
-            with open(temporary, 'w', encoding=enc, newline='') as f:
-                for pedaco in pieces_factory():
-                    if cancel_flag is not None and cancel_flag.is_set():
-                        raise PgnWriteCanceled()
-                    f.write(pedaco)
+            _write_pieces(temporary, enc, pieces_factory, cancel_flag)
             if log_message:
                 log_message(f"  - Codificacao de saida alterada para UTF-8: {output_file}")
-        if cancel_flag is not None and cancel_flag.is_set():
-            raise PgnWriteCanceled()
+        _raise_if_canceled(cancel_flag)
         os.replace(temporary, output_path)
         return enc
     finally:
@@ -1016,6 +1039,112 @@ def _comment_line_room(content, start, width):
 _CANCEL_CHECK_EVERY = 512
 
 
+def _generation_canceled(cancel_flag, indice: int, log_message) -> bool:
+    """O cancelamento, olhado de `_CANCEL_CHECK_EVERY` em `_CANCEL_CHECK_EVERY`
+    comentarios; avisa no log quando ele chegou."""
+    if cancel_flag is None or indice % _CANCEL_CHECK_EVERY != 0 or not cancel_flag.is_set():
+        return False
+    if log_message:
+        log_message("  - Geracao do PGN traduzido cancelada.")
+    return True
+
+
+def _emptied_comment_span(content: str, start: int, end: int, fim_anterior: int):
+    """O span de um comentario esvaziado, com o espaco vizinho que sai junto.
+
+    Comentario esvaziado pelas regras de limpeza: o span sai
+    inteiro, com um espaco vizinho junto, em vez de deixar um
+    `{}` pontilhando o arquivo (garantia X2). So espaco ou tab —
+    nunca a quebra de linha, que estrutura o resto do arquivo, e
+    nunca outro span: `{a}{b}` colados nao tem espaco entre si.
+
+    Uma traducao que FALHOU nunca chega aqui: ela nao entra no
+    `translated_map`, e o comentario original fica como esta
+    (garantia T3). O unico "" do mapa e o da limpeza.
+    """
+    if end < len(content) and content[end] in " \t":
+        return start, end + 1
+    if start > fim_anterior and content[start - 1] in " \t":
+        return start - 1, end
+    return start, end
+
+
+def _translated_comment(content: str, start: int, translated: str, wrap_columns, eol: str) -> str:
+    """O `{...}` que entra no lugar do comentario original."""
+    texto = sanitize_pgn_comment(translated)
+    if wrap_columns:
+        texto = wrap_pgn_comment(
+            texto,
+            wrap_columns,
+            _comment_line_room(content, start, wrap_columns),
+        )
+        # A quebra tem de ser a DO ARQUIVO. O conteudo foi lido com
+        # `newline=''` justamente para o `\r\n` do original sobreviver
+        # (ROADMAP 13.6); inserir `\n` puro no meio de um arquivo CRLF
+        # produziria um PGN de fim de linha misturado — e a requebra,
+        # que existe para agradar editora, entregaria um arquivo pior
+        # do que o sem requebra.
+        if eol != "\n":
+            texto = texto.replace("\n", eol)
+    return "{" + texto + "}"
+
+
+def _translated_replacements(content, translated_map, positions, wrap_columns, log_message, cancel_flag):
+    """Os `(inicio, fim, texto)` a aplicar, em ordem e sem sobreposicao, ou
+    `None` se a geracao foi cancelada."""
+    # O fim de linha do arquivo, para a requebra usar o mesmo. `\r\n` presente
+    # em qualquer lugar decide: um PGN meio-a-meio nao existe na pratica, e na
+    # duvida entre os dois o do Windows e o que ChessBase e editora esperam.
+    eol = "\r\n" if "\r\n" in content else "\n"
+
+    replacements = []
+    # O fim do span anterior JA AJUSTADO. Ele existe por causa do espaco
+    # vizinho que um comentario esvaziado leva junto: sem esse limite,
+    # `{a} {b}` com os dois esvaziados fazia o segundo span reclamar para tras
+    # um caractere que o primeiro ja havia levado, e dois spans sobrepostos,
+    # com a substituicao da direita para a esquerda, apagavam o RESTO DO
+    # ARQUIVO.
+    #
+    # Hoje ele e a segunda tranca, e nao a unica: na passada unica abaixo, uma
+    # sobreposicao de um caractere daria uma fatia vazia e nao estrago. Fica
+    # porque e o que mantem `replacements` sem sobreposicao, que e o
+    # invariante de que a montagem depende — confiar na fatia vazia seria
+    # correcao por acidente. A rodada de mutacao registra isso (ROADMAP 20.8).
+    fim_anterior = 0
+    # Em ordem crescente, que e como a extracao entrega e o que permite montar
+    # o arquivo numa passada. O `sorted` esta aqui porque `positions` e
+    # parametro: um chamador pode passar outra ordem, e ai a passada unica
+    # produziria um arquivo embaralhado em silencio.
+    for indice, (start, end, norm) in enumerate(
+        sorted(positions, key=lambda posicao: posicao[0])
+    ):
+        if _generation_canceled(cancel_flag, indice, log_message):
+            return None
+        if norm not in translated_map:
+            continue
+        if start < fim_anterior:
+            # Spans sobrepostos. Nao acontece com o que a extracao produz —
+            # os `{...}` sao disjuntos, e o ajuste do espaco vizinho abaixo
+            # respeita o span anterior —, mas aplicar o segundo por cima do
+            # primeiro corromperia o arquivo em silencio, e e isso que o aviso
+            # evita.
+            if log_message:
+                log_message(
+                    f"[AVISO] Comentario em posicao sobreposta ignorado na "
+                    f"gravacao: offset {start}."
+                )
+            continue
+        translated = translated_map[norm]
+        if translated == "":
+            start, end = _emptied_comment_span(content, start, end, fim_anterior)
+            repl = ""
+        else:
+            repl = _translated_comment(content, start, translated, wrap_columns, eol)
+        replacements.append((start, end, repl))
+        fim_anterior = end
+    return replacements
+
+
 def generate_translated_pgn(
     input_file,
     output_file,
@@ -1048,87 +1177,11 @@ def generate_translated_pgn(
         else:
             enc = encoding or detect_encoding(input_file)
 
-        # O fim de linha do arquivo, para a requebra usar o mesmo. `\r\n` presente
-        # em qualquer lugar decide: um PGN meio-a-meio nao existe na pratica, e na
-        # duvida entre os dois o do Windows e o que ChessBase e editora esperam.
-        eol = "\r\n" if "\r\n" in content else "\n"
-
-        replacements = []
-        # O fim do span anterior JA AJUSTADO. Ele existe por causa do espaco
-        # vizinho que um comentario esvaziado leva junto: sem esse limite,
-        # `{a} {b}` com os dois esvaziados fazia o segundo span reclamar para tras
-        # um caractere que o primeiro ja havia levado, e dois spans sobrepostos,
-        # com a substituicao da direita para a esquerda, apagavam o RESTO DO
-        # ARQUIVO.
-        #
-        # Hoje ele e a segunda tranca, e nao a unica: na passada unica abaixo, uma
-        # sobreposicao de um caractere daria uma fatia vazia e nao estrago. Fica
-        # porque e o que mantem `replacements` sem sobreposicao, que e o
-        # invariante de que a montagem depende — confiar na fatia vazia seria
-        # correcao por acidente. A rodada de mutacao registra isso (ROADMAP 20.8).
-        fim_anterior = 0
-        # Em ordem crescente, que e como a extracao entrega e o que permite montar
-        # o arquivo numa passada. O `sorted` esta aqui porque `positions` e
-        # parametro: um chamador pode passar outra ordem, e ai a passada unica
-        # produziria um arquivo embaralhado em silencio.
-        for indice, (start, end, norm) in enumerate(
-            sorted(positions, key=lambda posicao: posicao[0])
-        ):
-            if cancel_flag is not None and indice % _CANCEL_CHECK_EVERY == 0:
-                if cancel_flag.is_set():
-                    if log_message:
-                        log_message("  - Geracao do PGN traduzido cancelada.")
-                    return False
-            if norm not in translated_map:
-                continue
-            if start < fim_anterior:
-                # Spans sobrepostos. Nao acontece com o que a extracao produz —
-                # os `{...}` sao disjuntos, e o ajuste do espaco vizinho abaixo
-                # respeita o span anterior —, mas aplicar o segundo por cima do
-                # primeiro corromperia o arquivo em silencio, e e isso que o aviso
-                # evita.
-                if log_message:
-                    log_message(
-                        f"[AVISO] Comentario em posicao sobreposta ignorado na "
-                        f"gravacao: offset {start}."
-                    )
-                continue
-            translated = translated_map[norm]
-            if translated == "":
-                # Comentario esvaziado pelas regras de limpeza: o span sai
-                # inteiro, com um espaco vizinho junto, em vez de deixar um
-                # `{}` pontilhando o arquivo (garantia X2). So espaco ou tab —
-                # nunca a quebra de linha, que estrutura o resto do arquivo, e
-                # nunca outro span: `{a}{b}` colados nao tem espaco entre si.
-                #
-                # Uma traducao que FALHOU nunca chega aqui: ela nao entra no
-                # `translated_map`, e o comentario original fica como esta
-                # (garantia T3). O unico "" do mapa e o da limpeza.
-                if end < len(content) and content[end] in " \t":
-                    end += 1
-                elif start > fim_anterior and content[start - 1] in " \t":
-                    start -= 1
-                replacements.append((start, end, ""))
-                fim_anterior = end
-            else:
-                texto = sanitize_pgn_comment(translated)
-                if wrap_columns:
-                    texto = wrap_pgn_comment(
-                        texto,
-                        wrap_columns,
-                        _comment_line_room(content, start, wrap_columns),
-                    )
-                    # A quebra tem de ser a DO ARQUIVO. O conteudo foi lido com
-                    # `newline=''` justamente para o `\r\n` do original sobreviver
-                    # (ROADMAP 13.6); inserir `\n` puro no meio de um arquivo CRLF
-                    # produziria um PGN de fim de linha misturado — e a requebra,
-                    # que existe para agradar editora, entregaria um arquivo pior
-                    # do que o sem requebra.
-                    if eol != "\n":
-                        texto = texto.replace("\n", eol)
-                repl = "{" + texto + "}"
-                replacements.append((start, end, repl))
-                fim_anterior = end
+        replacements = _translated_replacements(
+            content, translated_map, positions, wrap_columns, log_message, cancel_flag
+        )
+        if replacements is None:
+            return False
 
         # Uma passada, gravando pedaco por pedaco (ROADMAP 20.1). O laco anterior
         # refazia o arquivo INTEIRO a cada comentario (`content[:start] + rep +

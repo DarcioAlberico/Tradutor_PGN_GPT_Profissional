@@ -50,3 +50,25 @@ def test_session_snapshot_round_trips_and_remains_independent():
 def test_invalid_session_snapshots_are_rejected(snapshot):
     with pytest.raises(ValueError):
         ReviewSession.from_snapshot(snapshot)
+
+
+@pytest.mark.parametrize("snapshot, message", [
+    ([], "incompatível"),
+    ({"version": True, "goal": 2, "verified_ids": []}, "incompatível"),
+    ({"version": 1, "verified_ids": []}, "incompatível"),
+    ({"version": 1, "goal": 2, "verified_ids": (1,)}, "Itens"),
+    ({"version": 1, "goal": 2, "verified_ids": [0]}, "Itens"),
+    ({"version": 1, "goal": 2, "verified_ids": [2, 1, 2]}, "Itens"),
+    ({"version": 1, "goal": None, "verified_ids": [3]}, "Itens"),
+    ({"version": 1, "goal": 0, "verified_ids": []}, "meta"),
+])
+def test_invalid_session_snapshots_say_what_is_wrong(snapshot, message):
+    with pytest.raises(ValueError, match=message):
+        ReviewSession.from_snapshot(snapshot)
+
+
+def test_snapshot_without_goal_restores_an_empty_session():
+    restored = ReviewSession.from_snapshot({"version": 1, "goal": None, "verified_ids": []})
+    assert restored.goal is None and restored.count == 0 and restored.remaining is None
+    restored = ReviewSession.from_snapshot({"version": 1, "goal": 3, "verified_ids": [7, 2]})
+    assert restored.snapshot() == {"version": 1, "goal": 3, "verified_ids": [2, 7]}
