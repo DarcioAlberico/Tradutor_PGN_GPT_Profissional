@@ -51,6 +51,24 @@ def test_unknown_quoted_prefix_keeps_previous_word_matching():
     assert filter_candidates(items, 'foo:"bar baz"') == items
 
 
+def test_known_prefix_with_loose_quote_is_a_literal_not_a_negation():
+    items = [{"old": '-antes:"bispo', "new": "x"}]
+    assert filter_candidates(items, '-antes:"bispo') == items
+    assert filter_candidates(items, '-antes:""') == []
+
+
+def test_missing_comment_count_excludes_the_item_even_when_negated():
+    items = [{"old": "a", "new": "b", "count": 2}, {"old": "c", "new": "d", "count": 2, "lines": 1}]
+    assert filter_candidates(items, "comentarios:>=0") == [items[1]]
+    assert filter_candidates(items, "-comentarios:>=5") == [items[1]]
+    assert filter_candidates(items, "-frequencia:=2") == []
+
+
+def test_quoted_choice_value_is_validated_after_unquoting():
+    assert filter_candidates(ITEMS, 'situacao:"adiada"', show_deferred=True) == [ITEMS[2]]
+    assert filter_candidates(ITEMS, 'cobertura:"talvez"', show_ignored=True, show_deferred=True) == []
+
+
 def test_sort_by_replacement_is_accent_insensitive_and_deterministic():
     from tradutor_pgn.repeated_edits_window import sort_candidates
     entries = [{"old": "z", "new": "Árvore"}, {"old": "a", "new": "arvore"},

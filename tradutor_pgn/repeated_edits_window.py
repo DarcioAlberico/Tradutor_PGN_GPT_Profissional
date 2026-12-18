@@ -202,6 +202,18 @@ def already_automatic(item):
     )
 
 
+def _decision_visible(decided, show, only):
+    """Uma decisao (ignorada ou adiada) some da lista, salvo quando o filtro pede para ve-la."""
+    if only and not decided:
+        return False
+    return not decided or show or only
+
+
+def _decisions_visible(item, show_ignored, only_ignored, show_deferred, only_deferred):
+    return (_decision_visible(item.get("ignored"), show_ignored, only_ignored)
+            and _decision_visible(item.get("deferred"), show_deferred, only_deferred))
+
+
 def filter_candidates(items, query="", *, uncovered_only=False, show_ignored=False, only_ignored=False,
                       show_deferred=False, only_deferred=False, minimum_count=0):
     terms = parse_curation_query(query)
@@ -209,13 +221,7 @@ def filter_candidates(items, query="", *, uncovered_only=False, show_ignored=Fal
     for item in items:
         if minimum_count and item.get("count", 0) < minimum_count:
             continue
-        if only_ignored and not item.get("ignored"):
-            continue
-        if item.get("ignored") and not (show_ignored or only_ignored):
-            continue
-        if only_deferred and not item.get("deferred"):
-            continue
-        if item.get("deferred") and not (show_deferred or only_deferred):
+        if not _decisions_visible(item, show_ignored, only_ignored, show_deferred, only_deferred):
             continue
         if uncovered_only and item.get("rule_produces") == item["new"]:
             continue
@@ -241,6 +247,76 @@ def sort_candidates(items, order):
         return sorted(items, key=lambda item: (normalize_search_text(item["new"]),
                                                normalize_search_text(item["old"])))
     raise ValueError("Ordenação de candidatos inválida")
+
+
+def _pair_position(items, pair):
+    """A posicao da troca `(old, new)` na lista, ou None."""
+    if pair is None:
+        return None
+    for position, item in enumerate(items):
+        if (item["old"], item["new"]) == pair:
+            return position
+    return None
+
+
+def _item_examples(item):
+    return item.get("examples") or ({"comment_id": item["example_id"], "before": None, "after": None},)
+
+
+def _example_labels(examples):
+    return [f"{index}/{len(examples)} · ID {example['comment_id']}" for index, example in enumerate(examples, 1)]
+
+
+def _detail_text(item, example_count):
+    return (
+        f"Antes: {item['old']!r}\n"
+        f"Depois: {item['new']!r}\n"
+        f"{item['count']} ocorrência(s) no histórico em {item['lines']} comentário(s) distinto(s); "
+        f"{example_count} exemplo(s) disponível(is) de até 5 comentários distintos\n"
+        f"Regra no glossário: {item['rule_label']}"
+    )
+
+
+def _rule_actions(item, *, catalog_loaded, source_language, target_language):
+    """Os estados dos botoes de criar automatica e sugestao, e a dica que explica o porque."""
+    if item.get("ignored") or item.get("deferred"):
+        return "disabled", "disabled", ("Troca adiada; retome-a para criar uma regra." if item.get("deferred")
+                                        else "Troca ignorada; restaure-a para criar uma regra.")
+    if not catalog_loaded:
+        return "disabled", "disabled", "Recarregue o catálogo antes de criar uma regra."
+    if not target_language:
+        return "disabled", "disabled", "Selecione um idioma de destino para criar regras."
+    if already_automatic(item):
+        return "disabled", "normal", "Já há regra automática para esta troca."
+    escopo = rule_scope_for_pair(source_language, target_language)
+    return "normal", "normal", f"A regra nova vale para o escopo {escopo!r}."
+
+
+def _add_candidate_rule(window, pair, rule_type, scope, revision, *, conflict, duplicate, failure):
+    """Grava a regra com a troca travada contra decisoes de outra janela.
+
+    Devolve o resultado do catalogo, ou None quando nada foi gravado — e entao
+    o usuario ja foi avisado do motivo.
+    """
+    try:
+        key = candidate_key(window.source_file, window.source_language, window.target_language, *pair)
+        with available_candidate(key):
+            return window.catalog.add(GlossaryEntryDraft(pair[0], pair[1], rule_type, scope), revision)
+    except CandidateIgnored:
+        window.refresh(keep=pair)
+        messagebox.showwarning("Trocas repetidas", "Esta troca foi ignorada. Restaure-a antes de criar uma regra.", parent=window.win)
+    except CandidateDeferred:
+        window.refresh(keep=pair)
+        messagebox.showwarning("Trocas repetidas", "Esta troca foi adiada. Retome-a antes de criar uma regra.", parent=window.win)
+    except GlossaryConflictError:
+        window.refresh(keep=pair)
+        messagebox.showwarning("Conflito de revisão", conflict, parent=window.win)
+    except GlossaryDuplicateError:
+        window.refresh(keep=pair)
+        messagebox.showinfo("Trocas repetidas", duplicate, parent=window.win)
+    except Exception as exc:
+        messagebox.showerror("Trocas repetidas", f"{failure}:\n{exc}", parent=window.win)
+    return None
 
 
 class RepeatedEditsWindow:
@@ -559,34 +635,15 @@ class RepeatedEditsWindow:
 
     def apply_candidate_filter(self, keep=None, *, retain_selection=True):
         if keep is None and retain_selection:
-            selected = self.current_item()
-            if selected is not None:
-                keep = (selected["old"], selected["new"])
-        filtered = filter_candidates(self.all_items, self.search_var.get(),
-                                     uncovered_only=bool(self.uncovered_var.get()),
-                                     show_ignored=bool(self.show_ignored_var.get()),
-                                     show_deferred=bool(self.show_deferred_var.get()),
-                                     only_ignored=bool(self.only_ignored_var.get()),
-                                     only_deferred=bool(self.only_deferred_var.get()),
-                                     minimum_count=FREQUENCY_FILTERS[self.frequency_var.get()])
-        filtered = sort_candidates(filtered, self.sort_var.get())
-        if keep is not None:
-            for position, item in enumerate(filtered):
-                if (item["old"], item["new"]) == keep:
-                    self.page_index = position // CANDIDATE_PAGE_SIZE
-                    break
+            keep = self._selected_pair()
+        filtered = self.filtered_candidates()
+        position = _pair_position(filtered, keep)
+        if position is not None:
+            self.page_index = position // CANDIDATE_PAGE_SIZE
         self.items, self.page_index, self.page_count = candidate_page(filtered, self.page_index)
-        self.page_label.configure(text=f"Página {self.page_index + 1 if self.page_count else 0} de {self.page_count}")
-        self.btn_previous.configure(state="normal" if self.page_index else "disabled")
-        self.btn_next.configure(state="normal" if self.page_index + 1 < self.page_count else "disabled")
-        restorable = filter_candidates(self.all_items, self.search_var.get(),
-                                       uncovered_only=bool(self.uncovered_var.get()), only_ignored=True,
-                                       minimum_count=FREQUENCY_FILTERS[self.frequency_var.get()])
-        self.btn_restore_ignored.configure(state="normal" if self.ignored_available and self.target_language and restorable else "disabled")
-        deferred = filter_candidates(self.all_items, self.search_var.get(),
-                                     uncovered_only=bool(self.uncovered_var.get()), only_deferred=True,
-                                     minimum_count=FREQUENCY_FILTERS[self.frequency_var.get()])
-        self.btn_restore_deferred.configure(state="normal" if self.ignored_available and self.target_language and deferred else "disabled")
+        self._update_pager()
+        self.btn_restore_ignored.configure(state=self._restore_state(only_ignored=True))
+        self.btn_restore_deferred.configure(state=self._restore_state(only_deferred=True))
         self.buttons = render_row_buttons(
             self.rows_frame,
             self.items,
@@ -594,22 +651,36 @@ class RepeatedEditsWindow:
             ("Nenhuma troca corresponde aos filtros." if self.all_items else "Nenhuma troca repetida."),
         )
         summary = describe_summary(self.events, self.all_items)
-        if (self.search_var.get().strip() or self.uncovered_var.get() or self.only_ignored_var.get() or self.only_deferred_var.get()
-                or FREQUENCY_FILTERS[self.frequency_var.get()]
-                or any(i.get("ignored") or i.get("deferred") for i in self.all_items)):
+        if self._narrowed():
             summary += f" Correspondentes: {len(filtered)}."
         self.summary_label.configure(text=summary)
         self.selected = None
         if not self.items:
             self.clear_detail()
             return
-        indice = 0
-        if keep is not None:
-            for posicao, item in enumerate(self.items):
-                if (item["old"], item["new"]) == keep:
-                    indice = posicao
-                    break
-        self.select(indice)
+        self.select(_pair_position(self.items, keep) or 0)
+
+    def _selected_pair(self):
+        selected = self.current_item()
+        return None if selected is None else (selected["old"], selected["new"])
+
+    def _update_pager(self):
+        self.page_label.configure(text=f"Página {self.page_index + 1 if self.page_count else 0} de {self.page_count}")
+        self.btn_previous.configure(state="normal" if self.page_index else "disabled")
+        self.btn_next.configure(state="normal" if self.page_index + 1 < self.page_count else "disabled")
+
+    def _restore_state(self, **decision):
+        """"normal" quando ha decisoes (ignoradas ou adiadas) da busca atual para desfazer em lote."""
+        candidates = filter_candidates(self.all_items, self.search_var.get(),
+                                       uncovered_only=bool(self.uncovered_var.get()),
+                                       minimum_count=FREQUENCY_FILTERS[self.frequency_var.get()], **decision)
+        return "normal" if self.ignored_available and self.target_language and candidates else "disabled"
+
+    def _narrowed(self):
+        """A lista mostra um recorte? Entao o resumo diz quantas trocas correspondem."""
+        return (self.search_var.get().strip() or self.uncovered_var.get() or self.only_ignored_var.get()
+                or self.only_deferred_var.get() or FREQUENCY_FILTERS[self.frequency_var.get()]
+                or any(i.get("ignored") or i.get("deferred") for i in self.all_items))
 
     # ------------------------------------------------------------------ lista
 
@@ -656,50 +727,21 @@ class RepeatedEditsWindow:
             canvas.yview_moveto(max(0, (bottom - height) / bounds[3]))
 
     def show_detail(self, item):
-        examples = item.get("examples") or ({"comment_id": item["example_id"], "before": None, "after": None},)
-        labels = [f"{index}/{len(examples)} · ID {example['comment_id']}" for index, example in enumerate(examples, 1)]
+        examples = _item_examples(item)
+        labels = _example_labels(examples)
         self.example_menu.configure(values=labels, state="normal" if len(labels) > 1 else "disabled")
         self.example_choice.set(labels[0])
         self.btn_example_history.configure(state="normal" if examples[0].get("before") is not None else "disabled")
-        self.detail_label.configure(
-            text=(
-                f"Antes: {item['old']!r}\n"
-                f"Depois: {item['new']!r}\n"
-                f"{item['count']} ocorrência(s) no histórico em {item['lines']} comentário(s) distinto(s); "
-                f"{len(examples)} exemplo(s) disponível(is) de até 5 comentários distintos\n"
-                f"Regra no glossário: {item['rule_label']}"
-            )
-        )
-        self.btn_ignore.configure(
-            text="Restaurar" if item.get("ignored") else "Ignorar",
-            state="normal" if self.ignored_available and self.target_language else "disabled",
-        )
-        self.btn_defer.configure(
-            text="Retomar" if item.get("deferred") else "Adiar",
-            state="normal" if self.ignored_available and self.target_language else "disabled",
-        )
-        if item.get("ignored") or item.get("deferred"):
-            self.btn_create.configure(state="disabled")
-            self.btn_suggest.configure(state="disabled")
-            self.hint_label.configure(text=("Troca adiada; retome-a para criar uma regra." if item.get("deferred")
-                                            else "Troca ignorada; restaure-a para criar uma regra."))
-        elif self.snapshot is None:
-            self.btn_create.configure(state="disabled")
-            self.btn_suggest.configure(state="disabled")
-            self.hint_label.configure(text="Recarregue o catálogo antes de criar uma regra.")
-        elif not self.target_language:
-            self.btn_create.configure(state="disabled")
-            self.btn_suggest.configure(state="disabled")
-            self.hint_label.configure(text="Selecione um idioma de destino para criar regras.")
-        elif already_automatic(item):
-            self.btn_create.configure(state="disabled")
-            self.btn_suggest.configure(state="normal" if self.target_language else "disabled")
-            self.hint_label.configure(text="Já há regra automática para esta troca.")
-        else:
-            self.btn_create.configure(state="normal")
-            self.btn_suggest.configure(state="normal" if self.target_language else "disabled")
-            escopo = rule_scope_for_pair(self.source_language, self.target_language)
-            self.hint_label.configure(text=f"A regra nova vale para o escopo {escopo!r}.")
+        self.detail_label.configure(text=_detail_text(item, len(examples)))
+        decisions = "normal" if self.ignored_available and self.target_language else "disabled"
+        self.btn_ignore.configure(text="Restaurar" if item.get("ignored") else "Ignorar", state=decisions)
+        self.btn_defer.configure(text="Retomar" if item.get("deferred") else "Adiar", state=decisions)
+        create, suggest, hint = _rule_actions(item, catalog_loaded=self.snapshot is not None,
+                                              source_language=self.source_language,
+                                              target_language=self.target_language)
+        self.btn_create.configure(state=create)
+        self.btn_suggest.configure(state=suggest)
+        self.hint_label.configure(text=hint)
         self.btn_example.configure(state="normal")
         self.btn_copy.configure(state="normal")
 
@@ -725,10 +767,10 @@ class RepeatedEditsWindow:
         item = self.current_item()
         if item is None:
             return None
-        examples = item.get("examples") or ({"comment_id": item["example_id"], "before": None, "after": None},)
+        examples = _item_examples(item)
         chosen = self.example_choice.get()
-        for index, example in enumerate(examples, 1):
-            if chosen == f"{index}/{len(examples)} · ID {example['comment_id']}":
+        for label, example in zip(_example_labels(examples), examples):
+            if chosen == label:
                 return example
         return examples[0]
 
@@ -920,31 +962,13 @@ class RepeatedEditsWindow:
             return
         scope = rule_scope_for_pair(self.source_language, self.target_language)
         pair = (item["old"], item["new"])
-        try:
-            key = candidate_key(self.source_file, self.source_language, self.target_language, *pair)
-            with available_candidate(key):
-                result = self.catalog.add(
-                    GlossaryEntryDraft(item["old"], item["new"], GLOSSARY_RULE_SUGGESTION, scope),
-                    self.snapshot.catalog_revision,
-                )
-        except CandidateIgnored:
-            self.refresh(keep=pair)
-            messagebox.showwarning("Trocas repetidas", "Esta troca foi ignorada. Restaure-a antes de criar uma regra.", parent=self.win)
-            return
-        except CandidateDeferred:
-            self.refresh(keep=pair)
-            messagebox.showwarning("Trocas repetidas", "Esta troca foi adiada. Retome-a antes de criar uma regra.", parent=self.win)
-            return
-        except GlossaryConflictError:
-            self.refresh(keep=pair)
-            messagebox.showwarning("Conflito de revisão", "O catálogo mudou. Nenhuma sugestão foi adicionada; revise a lista atualizada.", parent=self.win)
-            return
-        except GlossaryDuplicateError:
-            self.refresh(keep=pair)
-            messagebox.showinfo("Trocas repetidas", "Esta sugestão já existe neste escopo.", parent=self.win)
-            return
-        except Exception as exc:
-            messagebox.showerror("Trocas repetidas", f"Não foi possível criar a sugestão:\n{exc}", parent=self.win)
+        result = _add_candidate_rule(
+            self, pair, GLOSSARY_RULE_SUGGESTION, scope, self.snapshot.catalog_revision,
+            conflict="O catálogo mudou. Nenhuma sugestão foi adicionada; revise a lista atualizada.",
+            duplicate="Esta sugestão já existe neste escopo.",
+            failure="Não foi possível criar a sugestão",
+        )
+        if result is None:
             return
         self.notify_glossary_change()
         self.refresh(keep=pair)
@@ -985,35 +1009,13 @@ class RepeatedEditsWindow:
                 return
             if not self.candidate_available(item):
                 return
-            try:
-                key = candidate_key(self.source_file, self.source_language, self.target_language, *par)
-                with available_candidate(key):
-                    resultado = self.catalog.add(
-                        GlossaryEntryDraft(item["old"], item["new"], GLOSSARY_RULE_AUTOMATIC, escopo),
-                        expected_catalog_revision,
-                    )
-            except CandidateIgnored:
-                self.refresh(keep=par)
-                messagebox.showwarning("Trocas repetidas", "Esta troca foi ignorada. Restaure-a antes de criar uma regra.", parent=self.win)
-                return
-            except CandidateDeferred:
-                self.refresh(keep=par)
-                messagebox.showwarning("Trocas repetidas", "Esta troca foi adiada. Retome-a antes de criar uma regra.", parent=self.win)
-                return
-            except GlossaryConflictError:
-                self.refresh(keep=par)
-                messagebox.showwarning("Conflito de revisão", "O catálogo mudou. Nada foi adicionado ou aplicado. Revise a lista recarregada.", parent=self.win)
-                return
-            except GlossaryDuplicateError:
-                self.refresh(keep=par)
-                messagebox.showinfo("Trocas repetidas", "Esta regra já existe neste tipo e escopo.", parent=self.win)
-                return
-            except Exception as exc:
-                messagebox.showerror(
-                    "Trocas repetidas",
-                    f"Erro ao gravar a regra no glossário:\n{exc}",
-                    parent=self.win,
-                )
+            resultado = _add_candidate_rule(
+                self, par, GLOSSARY_RULE_AUTOMATIC, escopo, expected_catalog_revision,
+                conflict="O catálogo mudou. Nada foi adicionado ou aplicado. Revise a lista recarregada.",
+                duplicate="Esta regra já existe neste tipo e escopo.",
+                failure="Erro ao gravar a regra no glossário",
+            )
+            if resultado is None:
                 return
             self.notify_glossary_change()
             if resultado.warning:

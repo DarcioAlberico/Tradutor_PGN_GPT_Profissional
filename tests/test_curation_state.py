@@ -114,3 +114,65 @@ def test_candidate_guard_releases_lock_when_rule_creation_fails(tmp_path):
             raise RuntimeError("falha de catálogo")
     curation_state.set_ignored(key, True, path=path)
     assert key in curation_state.ignored_keys(path)
+
+
+def _key(old="a"):
+    return curation_state.candidate_key("a.pgn", "en", "pt", old, "b")
+
+
+@pytest.mark.parametrize(("call", "message"), [
+    (lambda path: curation_state.set_ignored("nao-e-hash", True, path=path), "Decisão"),
+    (lambda path: curation_state.set_ignored(_key(), 1, path=path), "Decisão"),
+    (lambda path: curation_state.restore_ignored([_key(), None], path=path), "Decisão"),
+    (lambda path: curation_state.set_deferred(_key(), True, path=path, expected=(False,)), "esperado"),
+    (lambda path: curation_state.set_deferred(_key(), True, path=path, expected=[False, False]), "esperado"),
+    (lambda path: curation_state.set_deferred(_key(), True, path=path, expected=(0, 0)), "esperado"),
+    (lambda path: curation_state._change_decisions(
+        [_key("a"), _key("c")], True, curation_state._SECTION, curation_state._DEFERRED_SECTION,
+        path=path, expected=(False, False)), "esperado"),
+])
+def test_malformed_decision_requests_are_refused_before_touching_the_file(tmp_path, call, message):
+    path = tmp_path / "settings.json"
+    path.write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError, match=message):
+        call(str(path))
+    assert path.read_text(encoding="utf8") == "{}"
+
+
+@pytest.mark.parametrize("revision", [-1, "3", 1.0, True, 2**63 - 1])
+def test_invalid_stored_revision_blocks_writes_without_losing_data(tmp_path, revision):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"curation_revision_v1": revision}), encoding="utf8")
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="Revisão"):
+        curation_state.set_ignored(_key(), True, path=str(path))
+    with pytest.raises(ValueError, match="Revisão"):
+        curation_state.decision_snapshot(str(path))
+    assert path.read_bytes() == before
+
+
+def test_each_decision_advances_the_revision_and_accepts_a_current_snapshot(tmp_path):
+    path = str(tmp_path / "settings.json")
+    key = _key()
+    assert curation_state.decision_snapshot(path)[2] == 0
+    curation_state.set_deferred(key, True, path=path, expected=(False, False))
+    assert curation_state.decision_snapshot(path) == (set(), {key}, 1)
+    with pytest.raises(curation_state.DecisionChanged):
+        curation_state.restore_deferred([key], path=path, expected_revision=True)
+    curation_state.set_ignored(key, True, path=path, expected=(False, True))
+    assert curation_state.decision_snapshot(path) == ({key}, set(), 2)
+    curation_state.restore_ignored([key], path=path, expected_revision=2)
+    assert curation_state.decision_snapshot(path) == (set(), set(), 3)
+    with pytest.raises(curation_state.DecisionChanged):
+        curation_state.restore_ignored([key], path=path, expected_revision=3.0)
+    assert curation_state.decision_snapshot(path)[2] == 3
+
+
+def test_turning_a_decision_off_does_not_write_the_other_section(tmp_path):
+    path = tmp_path / "settings.json"
+    curation_state.set_ignored(_key(), False, path=str(path))
+    assert json.loads(path.read_text(encoding="utf8")) == {
+        "curation_ignored_v1": [], "curation_revision_v1": 1}
+    curation_state.set_deferred(_key(), True, path=str(path))
+    assert json.loads(path.read_text(encoding="utf8")) == {
+        "curation_ignored_v1": [], "curation_deferred_v1": [_key()], "curation_revision_v1": 2}

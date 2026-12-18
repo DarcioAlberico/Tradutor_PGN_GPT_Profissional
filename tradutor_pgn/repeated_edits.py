@@ -73,6 +73,17 @@ def token_replacements(previous, new):
     return pares
 
 
+def _note_comment(linhas, exemplos, par, comment_id, previous, new):
+    """Conta o comentario uma vez por troca e guarda a primeira edicao dele como exemplo."""
+    comment_ids = linhas.setdefault(par, set())
+    if comment_id in comment_ids:
+        return
+    comment_ids.add(comment_id)
+    samples = exemplos.setdefault(par, [])
+    if len(samples) < MAX_HISTORICAL_EXAMPLES:
+        samples.append({"comment_id": comment_id, "before": previous or "", "after": new or ""})
+
+
 def count_repeated_edits(events, min_count=DEFAULT_MIN_COUNT, limit=DEFAULT_LIMIT):
     """Os pares mais frequentes de uma lista de `(comment_id, antes, depois)`.
 
@@ -96,12 +107,7 @@ def count_repeated_edits(events, min_count=DEFAULT_MIN_COUNT, limit=DEFAULT_LIMI
             ocorrencias[par] += 1
             if par not in vistos:
                 vistos.add(par)
-                comment_ids = linhas.setdefault(par, set())
-                if comment_id not in comment_ids:
-                    comment_ids.add(comment_id)
-                    samples = exemplos.setdefault(par, [])
-                    if len(samples) < MAX_HISTORICAL_EXAMPLES:
-                        samples.append({"comment_id": comment_id, "before": previous or "", "after": new or ""})
+                _note_comment(linhas, exemplos, par, comment_id, previous, new)
 
     itens = [
         {

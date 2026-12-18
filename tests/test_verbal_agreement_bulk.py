@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 import os
 
 import pytest
@@ -107,6 +108,41 @@ def test_disabled_grammar_cannot_authorize_batch(tmp_path):
     request = WritingRequest('Os bispos domina.', 0, 'pt', grammar_enabled=False)
     with pytest.raises(ValueError):
         filter_verbal_preview(preview, make_issue(request.text), request, ContextualAssistant())
+    conn.close()
+
+
+@pytest.mark.parametrize('change', [
+    lambda p, i, r: (p, replace(i, category='GRAMMAR'), r),
+    lambda p, i, r: (p, replace(i, state='suppressed_by_glossary'), r),
+    lambda p, i, r: (p, i, replace(r, disabled_rule_ids={i.rule_id})),
+    lambda p, i, r: (replace(p, original='bispos'), i, r),
+    lambda p, i, r: (replace(p, replacement='dominaram'), i, r),
+    lambda p, i, r: (replace(p, target_language='es'), i, r),
+], ids=['category', 'state', 'disabled-rule', 'original', 'replacement', 'language'])
+def test_each_context_mismatch_refuses_the_batch(tmp_path, change):
+    conn, preview = setup_preview(tmp_path, ['Os bispos domina.'])
+    request = WritingRequest('Os bispos domina.', 0, 'pt', grammar_enabled=True)
+    issue = make_issue(request.text)
+    assert filter_verbal_preview(preview, issue, request, ContextualAssistant()).count == 1
+    preview, issue, request = change(preview, issue, request)
+    with pytest.raises(ValueError, match='concordância'):
+        filter_verbal_preview(preview, issue, request, ContextualAssistant())
+    conn.close()
+
+
+def test_cancellation_after_the_last_row_still_discards_the_preview(tmp_path):
+    conn, preview = setup_preview(tmp_path, ['Os bispos domina.'])
+    request = WritingRequest('Os bispos domina.', 0, 'pt', grammar_enabled=True)
+    calls = []
+
+    def cancelled():
+        calls.append(None)
+        return len(calls) > 1
+
+    with pytest.raises(VerbalPreviewCancelled):
+        filter_verbal_preview(preview, make_issue(request.text), request, ContextualAssistant(),
+                              cancelled=cancelled)
+    assert len(calls) == 2
     conn.close()
 
 

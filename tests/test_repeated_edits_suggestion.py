@@ -3,7 +3,8 @@ from unittest.mock import Mock, patch
 import pytest
 from contextlib import nullcontext
 
-from tradutor_pgn.glossary_catalog import GlossaryConflictError
+from tradutor_pgn.curation_state import CandidateDeferred, CandidateIgnored
+from tradutor_pgn.glossary_catalog import GlossaryConflictError, GlossaryDuplicateError
 from tradutor_pgn.repeated_edits_window import RepeatedEditsWindow
 from tradutor_pgn import repeated_edits_window
 
@@ -270,3 +271,317 @@ def test_candidates_can_show_rare_changes_first():
              {"old": "peão", "new": "z", "count": 5, "lines": 3}]
     assert [i["old"] for i in repeated_edits_window.sort_candidates(items, "Menor frequência")] == ["peão", "bispo", "torre"]
     assert [i["old"] for i in repeated_edits_window.sort_candidates(items, "Menos comentários")] == ["torre", "peão", "bispo"]
+
+
+def message_boxes():
+    boxes = SimpleNamespace(showinfo=Mock(), showwarning=Mock(), showerror=Mock())
+    return boxes, patch.multiple("tradutor_pgn.repeated_edits_window.messagebox",
+                                 showinfo=boxes.showinfo, showwarning=boxes.showwarning, showerror=boxes.showerror)
+
+
+def assert_only_box(boxes, name, *args, **kwargs):
+    for other in ("showinfo", "showwarning", "showerror"):
+        if other != name:
+            getattr(boxes, other).assert_not_called()
+    getattr(boxes, name).assert_called_once_with(*args, **kwargs)
+
+
+@pytest.mark.parametrize(("error", "box", "title", "message", "refreshed"), [
+    (CandidateIgnored(), "showwarning", "Trocas repetidas",
+     "Esta troca foi ignorada. Restaure-a antes de criar uma regra.", True),
+    (CandidateDeferred(), "showwarning", "Trocas repetidas",
+     "Esta troca foi adiada. Retome-a antes de criar uma regra.", True),
+    (GlossaryConflictError(None, 7, 8), "showwarning", "Conflito de revisão",
+     "O catálogo mudou. Nenhuma sugestão foi adicionada; revise a lista atualizada.", True),
+    (GlossaryDuplicateError(), "showinfo", "Trocas repetidas", "Esta sugestão já existe neste escopo.", True),
+    (RuntimeError("disco cheio"), "showerror", "Trocas repetidas",
+     "Não foi possível criar a sugestão:\ndisco cheio", False),
+], ids=["ignored", "deferred", "conflict", "duplicate", "failure"])
+def test_a_suggestion_that_cannot_be_written_says_why_and_notifies_nobody(error, box, title, message, refreshed):
+    editor = window()
+    editor.catalog.add.side_effect = error
+    boxes, patched = message_boxes()
+    with patched:
+        RepeatedEditsWindow.create_suggestion_rule(editor)
+    assert_only_box(boxes, box, title, message, parent=editor.win)
+    editor.notify_glossary_change.assert_not_called()
+    assert editor.refresh.call_args_list == ([((), {"keep": ("rook", "torre")})] if refreshed else [])
+
+
+@pytest.mark.parametrize(("warning", "box", "message"), [
+    (None, "showinfo", "Sugestão adicionada ao glossário; nenhuma tradução foi alterada."),
+    ("Regra parecida no escopo.", "showwarning", "Regra parecida no escopo."),
+])
+def test_a_written_suggestion_reports_the_catalog_warning_or_the_success(warning, box, message):
+    editor = window()
+    editor.catalog.add.return_value = SimpleNamespace(warning=warning)
+    order = Mock()
+    editor.notify_glossary_change = order.notify
+    editor.refresh = order.refresh
+    boxes, patched = message_boxes()
+    with patched:
+        getattr(boxes, box).side_effect = lambda *args, **kwargs: order.box(*args, **kwargs)
+        RepeatedEditsWindow.create_suggestion_rule(editor)
+    assert_only_box(boxes, box, "Trocas repetidas", message, parent=editor.win)
+    assert [call[0] for call in order.mock_calls] == ["notify", "refresh", "box"]
+
+
+def automatic_window():
+    editor = window()
+    editor.win = SimpleNamespace(winfo_exists=lambda: True)
+    editor.app = object()
+    return editor
+
+
+def run_automatic(editor, decision=True):
+    boxes, patched = message_boxes()
+
+    def preview(_app, _entry, *, parent, on_decision):
+        on_decision(decision)
+
+    with patched, patch("tradutor_pgn.repeated_edits_window.preview_automatic_rule_impact", side_effect=preview), \
+         patch("tradutor_pgn.repeated_edits_window.apply_automatic_rules_to_database") as apply:
+        RepeatedEditsWindow.create_automatic_rule(editor)
+    return boxes, apply
+
+
+@pytest.mark.parametrize(("error", "box", "title", "message", "refreshed"), [
+    (CandidateIgnored(), "showwarning", "Trocas repetidas",
+     "Esta troca foi ignorada. Restaure-a antes de criar uma regra.", True),
+    (CandidateDeferred(), "showwarning", "Trocas repetidas",
+     "Esta troca foi adiada. Retome-a antes de criar uma regra.", True),
+    (GlossaryConflictError(None, 7, 8), "showwarning", "Conflito de revisão",
+     "O catálogo mudou. Nada foi adicionado ou aplicado. Revise a lista recarregada.", True),
+    (GlossaryDuplicateError(), "showinfo", "Trocas repetidas", "Esta regra já existe neste tipo e escopo.", True),
+    (RuntimeError("disco cheio"), "showerror", "Trocas repetidas",
+     "Erro ao gravar a regra no glossário:\ndisco cheio", False),
+], ids=["ignored", "deferred", "conflict", "duplicate", "failure"])
+def test_an_automatic_rule_that_cannot_be_written_is_not_applied(error, box, title, message, refreshed):
+    editor = automatic_window()
+    editor.catalog.add.side_effect = error
+    boxes, apply = run_automatic(editor)
+    assert_only_box(boxes, box, title, message, parent=editor.win)
+    apply.assert_not_called()
+    editor.notify_glossary_change.assert_not_called()
+    assert editor.refresh.call_args_list == ([((), {"keep": ("rook", "torre")})] if refreshed else [])
+
+
+@pytest.mark.parametrize("warning", [None, "Regra parecida no escopo."])
+def test_a_written_automatic_rule_is_applied_only_to_this_work(warning):
+    editor = automatic_window()
+    editor.catalog.add.return_value = SimpleNamespace(warning=warning)
+    boxes, apply = run_automatic(editor)
+    draft, revision = editor.catalog.add.call_args.args
+    assert (draft.original_text, draft.replacement_text, draft.rule_type, draft.scope, revision) == (
+        "rook", "torre", "automatic", "en>pt", 7)
+    editor.notify_glossary_change.assert_called_once()
+    editor.refresh.assert_called_once_with(keep=("rook", "torre"))
+    if warning:
+        assert_only_box(boxes, "showwarning", "Trocas repetidas", warning, parent=editor.win)
+    else:
+        boxes.showwarning.assert_not_called()
+    assert apply.call_args.args == (editor.app,)
+    kwargs = dict(apply.call_args.kwargs)
+    assert callable(kwargs.pop("on_finish"))
+    assert kwargs == {"target_language": "pt", "parent": editor.win, "source_language": "en",
+                      "source_file": "work.pgn",
+                      "automatic_rules": [("rook", "torre")]}
+
+
+@pytest.mark.parametrize("still_open", [True, False])
+def test_declined_or_closed_automatic_preview_writes_nothing(still_open):
+    editor = automatic_window()
+    editor.win = SimpleNamespace(winfo_exists=lambda: still_open)
+    boxes, apply = run_automatic(editor, decision=not still_open)
+    editor.catalog.add.assert_not_called()
+    apply.assert_not_called()
+    for name in ("showinfo", "showwarning", "showerror"):
+        getattr(boxes, name).assert_not_called()
+
+
+class Recorder:
+    """Widget falso que anota cada configure, na ordem."""
+
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def configure(self, **options):
+        self.log.append((self.name, options))
+
+
+def bare_window(log, **attributes):
+    janela = object.__new__(RepeatedEditsWindow)
+    for name in ("page_label", "btn_previous", "btn_next", "btn_restore_ignored", "btn_restore_deferred",
+                 "summary_label", "example_menu", "btn_example_history", "detail_label", "btn_ignore",
+                 "btn_defer", "btn_create", "btn_suggest", "hint_label", "btn_example", "btn_copy"):
+        setattr(janela, name, Recorder(log, name))
+    janela.example_choice = SimpleNamespace(set=lambda value: log.append(("example_choice", value)))
+    values = {"search_var": "", "uncovered_var": False, "show_ignored_var": False, "show_deferred_var": False,
+              "only_ignored_var": False, "only_deferred_var": False, "frequency_var": "Todas as frequências",
+              "sort_var": "Frequência"}
+    for name, value in values.items():
+        setattr(janela, name, SimpleNamespace(get=lambda value=value: value))
+    janela.source_language, janela.target_language = "en", "pt"
+    janela.snapshot, janela.ignored_available = object(), True
+    janela.events, janela.all_items, janela.items = [], [], []
+    janela.selected, janela.page_index, janela.page_count, janela.rows_frame = None, 0, 0, object()
+    for name, value in attributes.items():
+        if name in values:
+            value = SimpleNamespace(get=lambda value=value: value)
+        setattr(janela, name, value)
+    return janela
+
+
+DETAIL_ITEM = {"old": "rook", "new": "torre", "count": 3, "lines": 2, "rule_label": "sem regra", "example_id": 9}
+
+
+def test_detail_shows_the_pair_examples_and_enables_creation_in_order():
+    log = []
+    item = dict(DETAIL_ITEM, examples=({"comment_id": 4, "before": "a", "after": "b"},
+                                       {"comment_id": 6, "before": "c", "after": "d"}))
+    bare_window(log).show_detail(item)
+    assert log == [
+        ("example_menu", {"values": ["1/2 · ID 4", "2/2 · ID 6"], "state": "normal"}),
+        ("example_choice", "1/2 · ID 4"),
+        ("btn_example_history", {"state": "normal"}),
+        ("detail_label", {"text": "Antes: 'rook'\nDepois: 'torre'\n3 ocorrência(s) no histórico em 2 comentário(s) "
+                                  "distinto(s); 2 exemplo(s) disponível(is) de até 5 comentários distintos\n"
+                                  "Regra no glossário: sem regra"}),
+        ("btn_ignore", {"text": "Ignorar", "state": "normal"}),
+        ("btn_defer", {"text": "Adiar", "state": "normal"}),
+        ("btn_create", {"state": "normal"}),
+        ("btn_suggest", {"state": "normal"}),
+        ("hint_label", {"text": "A regra nova vale para o escopo 'en>pt'."}),
+        ("btn_example", {"state": "normal"}),
+        ("btn_copy", {"state": "normal"}),
+    ]
+
+
+@pytest.mark.parametrize(("item", "window_state", "expected"), [
+    ({"ignored": True}, {}, ("disabled", "disabled", "Troca ignorada; restaure-a para criar uma regra.")),
+    ({"deferred": True}, {}, ("disabled", "disabled", "Troca adiada; retome-a para criar uma regra.")),
+    ({}, {"snapshot": None}, ("disabled", "disabled", "Recarregue o catálogo antes de criar uma regra.")),
+    ({}, {"target_language": None}, ("disabled", "disabled", "Selecione um idioma de destino para criar regras.")),
+    ({"rule_type": "automatic", "rule_produces": "torre"}, {},
+     ("disabled", "normal", "Já há regra automática para esta troca.")),
+    ({"rule_type": "automatic", "rule_produces": "castelo"}, {"source_language": None},
+     ("normal", "normal", "A regra nova vale para o escopo 'pt'.")),
+], ids=["ignored", "deferred", "no-catalog", "no-target", "already-automatic", "target-only-scope"])
+def test_detail_says_why_a_rule_cannot_be_created(item, window_state, expected):
+    log = []
+    bare_window(log, **window_state).show_detail(dict(DETAIL_ITEM, **item))
+    states = dict(log)
+    assert (states["btn_create"]["state"], states["btn_suggest"]["state"], states["hint_label"]["text"]) == expected
+    assert states["example_menu"] == {"values": ["1/1 · ID 9"], "state": "disabled"}
+    assert states["btn_example_history"] == {"state": "disabled"}
+
+
+@pytest.mark.parametrize(("item", "window_state", "ignore", "defer"), [
+    ({"ignored": True}, {}, ("Restaurar", "normal"), ("Adiar", "normal")),
+    ({"deferred": True}, {}, ("Ignorar", "normal"), ("Retomar", "normal")),
+    ({}, {"target_language": None}, ("Ignorar", "disabled"), ("Adiar", "disabled")),
+    ({}, {"ignored_available": False}, ("Ignorar", "disabled"), ("Adiar", "disabled")),
+])
+def test_detail_decision_buttons_follow_the_pair_and_the_curation_file(item, window_state, ignore, defer):
+    log = []
+    bare_window(log, **window_state).show_detail(dict(DETAIL_ITEM, **item))
+    states = dict(log)
+    assert (states["btn_ignore"]["text"], states["btn_ignore"]["state"]) == ignore
+    assert (states["btn_defer"]["text"], states["btn_defer"]["state"]) == defer
+
+
+def candidates(count, flags=None):
+    return [{"old": f"t{i:02}", "new": "x", "count": 100 - i, "lines": 1, "rule_produces": None,
+             "rule_label": "sem regra", "example_id": i, **(flags or {}).get(i, {})} for i in range(count)]
+
+
+def run_filter(janela, log, *args, **kwargs):
+    janela.select = Mock(side_effect=lambda index: log.append(("select", index)))
+    janela.clear_detail = Mock(side_effect=lambda: log.append(("clear_detail",)))
+
+    def render(frame, rows, build, empty):
+        log.append(("rows", [row["old"] for row in rows], empty))
+        return ["botao"] * len(rows)
+
+    with patch("tradutor_pgn.repeated_edits_window.render_row_buttons", side_effect=render):
+        janela.apply_candidate_filter(*args, **kwargs)
+
+
+def test_filter_jumps_to_the_page_of_the_kept_pair_and_updates_every_control():
+    log = []
+    items = candidates(45, {3: {"ignored": True}, 7: {"deferred": True}})
+    janela = bare_window(log, all_items=items, events=[1])
+    run_filter(janela, log, ("t44", "x"))
+    expected_rows = ["t42", "t43", "t44"]
+    assert log == [
+        ("page_label", {"text": "Página 2 de 2"}),
+        ("btn_previous", {"state": "normal"}),
+        ("btn_next", {"state": "disabled"}),
+        ("btn_restore_ignored", {"state": "normal"}),
+        ("btn_restore_deferred", {"state": "normal"}),
+        ("rows", expected_rows, "Nenhuma troca corresponde aos filtros."),
+        ("summary_label", {"text": "1 edição(ões) humana(s) nesta obra; 45 troca(s) repetida(s) listada(s). "
+                                   "Correspondentes: 43."}),
+        ("select", 2),
+    ]
+    assert (janela.page_index, janela.page_count, janela.selected) == (1, 2, None)
+    assert [item["old"] for item in janela.items] == expected_rows
+
+
+def test_filter_keeps_the_selected_pair_unless_told_otherwise():
+    log = []
+    items = candidates(5)
+    janela = bare_window(log, all_items=items, events=[1], items=items, selected=3)
+    run_filter(janela, log)
+    assert log[-2:] == [
+        ("summary_label", {"text": "1 edição(ões) humana(s) nesta obra; 5 troca(s) repetida(s) listada(s)."}),
+        ("select", 3),
+    ]
+    assert log[:5] == [("page_label", {"text": "Página 1 de 1"}), ("btn_previous", {"state": "disabled"}),
+                       ("btn_next", {"state": "disabled"}), ("btn_restore_ignored", {"state": "disabled"}),
+                       ("btn_restore_deferred", {"state": "disabled"})]
+    log.clear()
+    janela.selected = 3
+    run_filter(janela, log, retain_selection=False)
+    assert log[-1] == ("select", 0)
+
+
+@pytest.mark.parametrize("narrowing", [
+    {"search_var": "t0"}, {"uncovered_var": True}, {"only_ignored_var": True}, {"only_deferred_var": True},
+    {"frequency_var": "Ao menos 5 ocorrências"},
+])
+def test_any_narrowing_filter_adds_the_match_count(narrowing):
+    log = []
+    janela = bare_window(log, all_items=candidates(12), events=[1], **narrowing)
+    run_filter(janela, log)
+    summary = dict(entry for entry in log if len(entry) == 2)["summary_label"]["text"]
+    assert summary.startswith("1 edição(ões) humana(s) nesta obra; 12 troca(s) repetida(s) listada(s). Correspondentes: ")
+
+
+def test_filter_without_matches_clears_the_detail_and_keeps_restore_buttons_honest():
+    log = []
+    items = candidates(3, {1: {"ignored": True}})
+    janela = bare_window(log, all_items=items, events=[1], search_var="nada", target_language=None, page_index=4)
+    run_filter(janela, log)
+    assert log == [
+        ("page_label", {"text": "Página 0 de 0"}),
+        ("btn_previous", {"state": "disabled"}),
+        ("btn_next", {"state": "disabled"}),
+        ("btn_restore_ignored", {"state": "disabled"}),
+        ("btn_restore_deferred", {"state": "disabled"}),
+        ("rows", [], "Nenhuma troca corresponde aos filtros."),
+        ("summary_label", {"text": "1 edição(ões) humana(s) nesta obra; 3 troca(s) repetida(s) listada(s). "
+                                   "Correspondentes: 0."}),
+        ("clear_detail",),
+    ]
+
+
+@pytest.mark.parametrize(("window_state", "expected"), [
+    ({}, "normal"), ({"target_language": None}, "disabled"), ({"ignored_available": False}, "disabled"),
+])
+def test_bulk_restore_buttons_need_a_target_and_readable_decisions(window_state, expected):
+    log = []
+    items = candidates(4, {1: {"ignored": True}, 2: {"deferred": True}})
+    run_filter(bare_window(log, all_items=items, events=[1], **window_state), log)
+    states = dict(entry for entry in log if len(entry) == 2)
+    assert (states["btn_restore_ignored"], states["btn_restore_deferred"]) == ({"state": expected},) * 2

@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+
+import pytest
 from unittest.mock import Mock
 from unittest.mock import patch
 from tradutor_pgn.glossary_editor import GlossaryEditor, glossary_filter_indices, sort_glossary_indices
@@ -83,3 +85,24 @@ def test_changing_languages_refreshes_an_active_pair_filter():
                              restart_at_first_page=Mock())
     GlossaryEditor.refresh_pair_filter(editor)
     editor.restart_at_first_page.assert_called_once()
+
+
+@pytest.mark.parametrize(("options", "message"), [
+    ({"priority_filter": "alta"}, "prioridade"),
+    ({"scope_filter": "regional"}, "escopo"),
+    ({"scope_filter": "compatible", "source_language": "en"}, "destino"),
+])
+def test_unknown_filter_options_are_refused(options, message):
+    with pytest.raises(ValueError, match=message):
+        glossary_filter_indices([("a", "b", "automatic")], **options)
+
+
+def test_diagnostic_filters_keep_only_entries_with_that_warning():
+    entries = [("a", "x", "automatic"), ("b", "y", "automatic"), ("c", "z", "automatic"), ("d", "w", "automatic")]
+    diagnostics = [[], ["Entrada duplicada."], ["Mesmo original com substituição diferente."], ["Original vazio."]]
+    assert glossary_filter_indices(entries, "", "Duplicadas", diagnostics) == [1]
+    assert glossary_filter_indices(entries, "", "Conflitos", diagnostics) == [2]
+    assert glossary_filter_indices(entries, "", "Inválidas", diagnostics) == [1, 2, 3]
+    with patch("tradutor_pgn.glossary_editor.glossary_entry_warnings", side_effect=AssertionError("diagnóstico desnecessário")):
+        assert glossary_filter_indices(entries, "", "Todas", diagnostics) == [0, 1, 2, 3]
+        assert glossary_filter_indices(entries, "", "Outro", diagnostics) == [0, 1, 2, 3]

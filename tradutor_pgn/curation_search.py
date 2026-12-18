@@ -12,52 +12,88 @@ _NUMBER = re.compile(r"(<=|>=|=|<|>)?(\d{1,18})\Z")
 _KNOWN = frozenset((*_FIELDS, "situacao", "frequencia", "comentarios", "cobertura"))
 
 
+_INVALID = ("invalid", None, False)
+_CHOICES = {"situacao": ("ativa", "ignorada", "adiada"), "cobertura": ("sim", "nao")}
+
+
+def _literal_terms(token):
+    return [(None, literal, False) for literal in token.split()]
+
+
+def _unquoted(value):
+    """O valor sem as aspas que o cercam; None quando sobra aspa solta."""
+    if value.startswith('"') and value.endswith('"') and len(value) > 2:
+        return value[1:-1]
+    return None if '"' in value else value
+
+
+def _field_value(name, value):
+    """O valor pronto para comparar, ou None quando o campo nao o aceita."""
+    if name in ("frequencia", "comentarios"):
+        match = _NUMBER.fullmatch(value)
+        return (_OPERATORS[match[1] or ""], int(match[2])) if match else None
+    if name in _CHOICES and value not in _CHOICES[name]:
+        return None
+    return value
+
+
+def _token_terms(token):
+    negative = token.startswith("-")
+    name, separator, value = token[1 if negative else 0:].partition(":")
+    if not separator or name not in _KNOWN or not value:
+        return _literal_terms(token)
+    value = _unquoted(value)
+    if value is None:
+        return _literal_terms(token)
+    parsed = _field_value(name, value)
+    if parsed is None:
+        return [_INVALID]
+    return [(name, parsed, negative)]
+
+
 def parse_curation_query(query):
     terms = []
     for token in _TOKEN.findall(normalize_search_text(query or "")):
-        negative = token.startswith("-")
-        name, separator, value = token[1 if negative else 0:].partition(":")
-        if not separator or name not in _KNOWN or not value:
-            terms.extend((None, literal, False) for literal in token.split())
-            continue
-        if value.startswith('"') and value.endswith('"') and len(value) > 2:
-            value = value[1:-1]
-        elif '"' in value:
-            terms.extend((None, literal, False) for literal in token.split())
-            continue
-        if name in ("frequencia", "comentarios"):
-            match = _NUMBER.fullmatch(value)
-            if not match:
-                terms.append(("invalid", None, False))
-                continue
-            value = (_OPERATORS[match[1] or ""], int(match[2]))
-        elif (name == "situacao" and value not in ("ativa", "ignorada", "adiada")) or (
-                name == "cobertura" and value not in ("sim", "nao")):
-            terms.append(("invalid", None, False))
-            continue
-        terms.append((name, value, negative))
+        terms.extend(_token_terms(token))
     return terms
+
+
+def _situation_matches(item, value):
+    ignored, deferred = bool(item.get("ignored")), bool(item.get("deferred"))
+    return {"ativa": not ignored and not deferred, "ignorada": ignored, "adiada": deferred}[value]
+
+
+def _literal_matches(item, value):
+    fields = (item.get("old") or "", item.get("new") or "", item.get("rule_label") or "")
+    return any(value in normalize_search_text(field) for field in fields)
+
+
+def _number_matches(item, name, value):
+    number = item.get("count" if name == "frequencia" else "lines")
+    if type(number) is not int or number < 0:
+        return None
+    operation, limit = value
+    return operation(number, limit)
+
+
+def _term_matches(item, name, value):
+    """Se o item atende o termo; None quando falta ao item o numero pedido."""
+    if name is None:
+        return _literal_matches(item, value)
+    if name in _FIELDS:
+        return value in normalize_search_text(item.get(_FIELDS[name]) or "")
+    if name == "situacao":
+        return _situation_matches(item, value)
+    if name == "cobertura":
+        return (item.get("rule_produces") == item["new"]) == (value == "sim")
+    return _number_matches(item, name, value)
 
 
 def curation_query_matches(item, terms):
     for name, value, negative in terms:
         if name == "invalid":
             return False
-        if name is None:
-            fields = (item.get("old") or "", item.get("new") or "", item.get("rule_label") or "")
-            matches = any(value in normalize_search_text(field) for field in fields)
-        elif name in _FIELDS:
-            matches = value in normalize_search_text(item.get(_FIELDS[name]) or "")
-        elif name == "situacao":
-            ignored, deferred = bool(item.get("ignored")), bool(item.get("deferred"))
-            matches = {"ativa": not ignored and not deferred, "ignorada": ignored, "adiada": deferred}[value]
-        elif name == "cobertura":
-            matches = (item.get("rule_produces") == item["new"]) == (value == "sim")
-        else:
-            number = item.get("count" if name == "frequencia" else "lines")
-            if type(number) is not int or number < 0:
-                return False
-            matches = value[0](number, value[1])
-        if matches == negative:
+        matches = _term_matches(item, name, value)
+        if matches is None or matches == negative:
             return False
     return True

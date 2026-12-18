@@ -63,10 +63,14 @@ def decision_snapshot(path=None):
     ignored, deferred = _read_keys(data), _read_keys(data, _DEFERRED_SECTION)
     if ignored & deferred:
         raise ValueError("Uma troca está simultaneamente ignorada e adiada")
-    revision = data.get(_REVISION, 0)
+    return ignored, deferred, _stored_revision(data)
+
+
+def _stored_revision(settings):
+    revision = settings.get(_REVISION, 0)
     if type(revision) is not int or not 0 <= revision < 2**63 - 1:
         raise ValueError("Revisão de curadoria inválida")
-    return ignored, deferred, revision
+    return revision
 
 
 @contextmanager
@@ -101,13 +105,39 @@ def restore_deferred(keys, *, path=None, expected_revision=None):
     _change_decisions(keys, False, _DEFERRED_SECTION, _SECTION, path=path, expected_revision=expected_revision)
 
 
+def _valid_keys(keys):
+    return all(isinstance(k, str) and _HASH.fullmatch(k) for k in keys)
+
+
+def _valid_expected(keys, expected):
+    """`expected` e o par (ignorada, adiada) que a janela viu, e so vale para uma troca."""
+    return (len(keys) == 1 and isinstance(expected, tuple) and len(expected) == 2
+            and all(type(value) is bool for value in expected))
+
+
+def _check_request(keys, enabled, expected):
+    if not isinstance(enabled, bool) or not _valid_keys(keys):
+        raise ValueError("Decisão de curadoria inválida")
+    if expected is not None and not _valid_expected(keys, expected):
+        raise ValueError("Estado esperado inválido")
+
+
+def _check_revision(revision, expected_revision):
+    if expected_revision is not None and (type(expected_revision) is not int or revision != expected_revision):
+        raise DecisionChanged()
+
+
+def _check_expected_state(key, stored, other, section, expected):
+    """A janela decidiu sobre (ignorada, adiada) = expected; outra janela pode ter mudado isso."""
+    ignored = stored if section == _SECTION else other
+    deferred = stored if section == _DEFERRED_SECTION else other
+    if (key in ignored, key in deferred) != expected:
+        raise DecisionChanged()
+
+
 def _change_decisions(keys, enabled, section, other_section, *, path=None, expected=None, expected_revision=None):
     keys = list(keys)
-    if not isinstance(enabled, bool) or any(not isinstance(k, str) or not _HASH.fullmatch(k) for k in keys):
-        raise ValueError("Decisão de curadoria inválida")
-    if expected is not None and (len(keys) != 1 or not isinstance(expected, tuple) or len(expected) != 2
-                                 or any(type(value) is not bool for value in expected)):
-        raise ValueError("Estado esperado inválido")
+    _check_request(keys, enabled, expected)
 
     path = path or settings_store.default_settings_path()
     with settings_store._UPDATE_LOCK, settings_store._settings_process_lock(path):
@@ -116,16 +146,10 @@ def _change_decisions(keys, enabled, section, other_section, *, path=None, expec
         other = _read_keys(settings, other_section)
         if stored & other:
             raise ValueError("Uma troca está simultaneamente ignorada e adiada")
-        revision = settings.get(_REVISION, 0)
-        if type(revision) is not int or not 0 <= revision < 2**63 - 1:
-            raise ValueError("Revisão de curadoria inválida")
-        if expected_revision is not None and (type(expected_revision) is not int or revision != expected_revision):
-            raise DecisionChanged()
+        revision = _stored_revision(settings)
+        _check_revision(revision, expected_revision)
         if expected is not None:
-            ignored = stored if section == _SECTION else other
-            deferred = stored if section == _DEFERRED_SECTION else other
-            if (keys[0] in ignored, keys[0] in deferred) != expected:
-                raise DecisionChanged()
+            _check_expected_state(keys[0], stored, other, section, expected)
         if enabled:
             stored.update(keys)
             other.difference_update(keys)

@@ -111,6 +111,41 @@ RULE_TYPE_LABELS = {
 }
 
 
+def _button_state(enabled):
+    return "normal" if enabled else "disabled"
+
+
+def _preview_diff_drawable(sample, value):
+    """Realcar so quando ha diferenca, o diff e barato e os indices do Tk batem (sem plano astral)."""
+    return (sample != value and max(len(sample), len(value)) <= 2000
+            and all(ord(c) <= 0xFFFF for c in sample + value))
+
+
+def _describe_rules(entries, positions):
+    """"#3  Limpeza  ->  roque", uma linha por regra, para a pergunta de exclusao."""
+    return "\n".join(
+        f"#{position + 1}  {rule_type_label(glossary_entry_type(entries[position]))}"
+        f"  ->  {preview(glossary_entry_pair(entries[position])[1], 48)}"
+        for position in positions
+    )
+
+
+def _row_after(filtered_indices, index):
+    """A linha exibida que toma o lugar da excluida: a seguinte, ou a ultima."""
+    following = [i for i in filtered_indices if i >= index]
+    return following[0] if following else filtered_indices[-1]
+
+
+def _reload_after_restore(editor):
+    """Fecha as previas abertas e rele o catalogo restaurado, descartando o rascunho."""
+    if editor.import_preview_window is not None:
+        editor.import_preview_window.close()
+    if editor.restore_preview_window is not None:
+        editor.restore_preview_window.close()
+    editor.set_dirty(False)
+    editor.reload_all()
+
+
 def summarize_bulk_change(snapshot, marked_ids, visible_ids, field, value):
     """Describe the selected snapshot after validating the proposed value."""
     selected = [entry for entry in snapshot.entries if entry.stable_id in marked_ids]
@@ -121,6 +156,26 @@ def summarize_bulk_change(snapshot, marked_ids, visible_ids, field, value):
         draft = validate_entry_draft(GlossaryEntryDraft(entry.original_text, entry.replacement_text, **values))
         changed += getattr(entry, field) != getattr(draft, field)
     return {"selected": len(selected), "hidden": len(marked_ids - visible_ids), "changed": changed}
+
+
+def _bulk_delete_plan(snapshot, marked_ids, filtered_indices):
+    """(ids marcados que ainda existem, pergunta de confirmacao) para a exclusao em lote."""
+    entries = {entry.stable_id: entry for entry in snapshot.entries}
+    ids = [stable_id for stable_id in marked_ids if stable_id in entries]
+    visible_ids = {snapshot.entries[i].stable_id for i in filtered_indices if i < len(snapshot.entries)}
+    hidden = len(set(ids) - visible_ids)
+    automatic = sum(entries[stable_id].rule_type == GLOSSARY_RULE_AUTOMATIC for stable_id in ids)
+    question = f"Excluir {len(ids)} regra(s) marcada(s) do glossário? {hidden} fora do filtro."
+    if automatic:
+        question += f"\n\n{automatic} automática(s): a exclusão muda as traduções futuras."
+    return ids, question
+
+
+_BULK_PROMPTS = {
+    "priority": ("Prioridade", "Informe a prioridade inteira:"),
+    "scope": ("Escopo", "Informe o escopo (ex.: en>pt; * para global):"),
+    "rule_type": ("Tipo", "Informe sugestão ou limpeza:"),
+}
 RULE_TYPE_BY_LABEL = {label: value for value, label in RULE_TYPE_LABELS.items()}
 SCOPE_FILTERS = {"Todos os escopos": None, "Somente globais": "global",
                  "Somente específicos": "specific", "Compatíveis com o par atual": "compatible"}
@@ -192,54 +247,86 @@ def glossary_entry_warnings(entries, index, diagnostics=None):
     )
 
 
-def glossary_filter_indices(entries, search_text="", filter_name="Todas", diagnostics=None, *, rule_type=None,
-                            scope_filter=None, source_language=None, target_language=None, priority_filter=None):
+_PRIORITY_FILTER_TESTS = {
+    None: lambda priority: True,
+    "positive": lambda priority: priority > 0,
+    "zero": lambda priority: priority == 0,
+    "negative": lambda priority: priority < 0,
+}
+# Os filtros que so se decidem pelos avisos da entrada — e por isso so eles pagam
+# o calculo dos avisos.
+_WARNING_FILTERS = {
+    "Duplicadas": lambda warnings: "Entrada duplicada." in warnings,
+    "Conflitos": lambda warnings: "Mesmo original com substituição diferente." in warnings,
+    "Inválidas": bool,
+}
+
+
+def _check_filter_options(priority_filter, scope_filter, target_language):
     if priority_filter not in (None, "positive", "zero", "negative"):
         raise ValueError("Filtro de prioridade inválido")
     if scope_filter not in (None, "global", "specific", "compatible"):
         raise ValueError("Filtro de escopo inválido")
     if scope_filter == "compatible" and not target_language:
         raise ValueError("O idioma de destino é necessário")
-    terms = parse_glossary_query(search_text)
-    diagnostic_terms = [term for term in terms if term[0] == "diagnostico"]
-    ordinary_terms = [term for term in terms if term[0] != "diagnostico"]
-    result = []
 
+
+def _scope_passes(scope, scope_filter, source_language, target_language):
+    if scope_filter == "global":
+        return not scope
+    if scope_filter == "specific":
+        return bool(scope)
+    if scope_filter == "compatible":
+        return scope_matches(scope, source_language, target_language)
+    return True
+
+
+def _facets_pass(entry, priority, rule_type, scope_filter, priority_filter, languages):
+    """Os filtros de tipo, escopo e prioridade, que nao dependem da busca."""
+    if not _PRIORITY_FILTER_TESTS[priority_filter](priority):
+        return False
+    if rule_type is not None and glossary_entry_type(entry) != rule_type:
+        return False
+    return _scope_passes(glossary_entry_scope(entry), scope_filter, *languages)
+
+
+def _search_fields(entry):
+    orig, new = glossary_entry_pair(entry)
+    label = rule_type_label(glossary_entry_type(entry))
+    return tuple(normalize_search_text(value) for value in (orig, new, label, glossary_entry_scope(entry)))
+
+
+def _split_diagnostic_terms(search_text):
+    """(termos de `diagnostico:`, demais termos): os primeiros precisam dos avisos da entrada."""
+    terms = parse_glossary_query(search_text)
+    return ([term for term in terms if term[0] == "diagnostico"],
+            [term for term in terms if term[0] != "diagnostico"])
+
+
+def _search_and_warnings_pass(entries, index, priority, diagnostics, terms, filter_name):
+    diagnostic_terms, ordinary_terms = terms
+    fields = _search_fields(entries[index]) if ordinary_terms else ()
+    if ordinary_terms and not glossary_query_matches(ordinary_terms, fields, priority):
+        return False
+    warning_filter = _WARNING_FILTERS.get(filter_name)
+    warnings = (glossary_entry_warnings(entries, index, diagnostics)
+                if diagnostic_terms or warning_filter else ())
+    if diagnostic_terms and not glossary_query_matches(diagnostic_terms, fields, priority, warnings):
+        return False
+    return warning_filter is None or warning_filter(warnings)
+
+
+def glossary_filter_indices(entries, search_text="", filter_name="Todas", diagnostics=None, *, rule_type=None,
+                            scope_filter=None, source_language=None, target_language=None, priority_filter=None):
+    _check_filter_options(priority_filter, scope_filter, target_language)
+    terms = _split_diagnostic_terms(search_text)
+    languages = (source_language, target_language)
+    result = []
     for index, entry in enumerate(entries):
         priority = glossary_entry_priority(entry)
-        if ((priority_filter == "positive" and priority <= 0) or
-                (priority_filter == "zero" and priority != 0) or
-                (priority_filter == "negative" and priority >= 0)):
-            continue
-        if rule_type is not None and glossary_entry_type(entry) != rule_type:
-            continue
-        scope = glossary_entry_scope(entry)
-        if scope_filter == "global" and scope:
-            continue
-        if scope_filter == "specific" and not scope:
-            continue
-        if scope_filter == "compatible" and not scope_matches(scope, source_language, target_language):
-            continue
-        orig, new = glossary_entry_pair(entry)
-        label = rule_type_label(glossary_entry_type(entry))
-        fields = (tuple(normalize_search_text(value) for value in
-                        (orig, new, label, scope)) if ordinary_terms else ())
-        if ordinary_terms and not glossary_query_matches(ordinary_terms, fields, priority):
-            continue
-
-        warnings = (glossary_entry_warnings(entries, index, diagnostics)
-                    if diagnostic_terms or filter_name in ("Duplicadas", "Conflitos", "Inválidas") else ())
-        if diagnostic_terms and not glossary_query_matches(diagnostic_terms, fields, priority, warnings):
-            continue
-        if filter_name == "Duplicadas" and "Entrada duplicada." not in warnings:
-            continue
-        if filter_name == "Conflitos" and "Mesmo original com substituição diferente." not in warnings:
-            continue
-        if filter_name == "Inválidas" and not warnings:
-            continue
-
-        result.append(index)
-
+        if (_facets_pass(entry, priority, rule_type, scope_filter, priority_filter, languages)
+                and _search_and_warnings_pass(entries, index, priority, diagnostics, terms, filter_name)):
+            result.append(index)
     return result
 
 
@@ -1857,15 +1944,18 @@ class GlossaryEditor:
         self.preview_text.delete("1.0", tk.END)
         self.preview_text.insert("1.0", value)
         sample = self.test_text_var.get()
-        if sample != value and max(len(sample), len(value)) <= 2000 and all(ord(c) <= 0xFFFF for c in sample + value):
-            _before, after = diff_spans(sample, value)
-            dark = ctk.get_appearance_mode() == "Dark"
-            self.preview_text.tag_config("preview_change", background="#14532d" if dark else "#bbf7d0",
-                                         foreground="#ffffff" if dark else "#111827")
-            for start, end in after:
-                self.preview_text.tag_add("preview_change", f"1.0+{start}c", f"1.0+{end}c")
+        if _preview_diff_drawable(sample, value):
+            self._highlight_preview_changes(sample, value)
         self.preview_text.configure(state="disabled")
         self.preview_status_label.configure(text=status or ("Texto alterado" if sample != value else "Sem alteração"))
+
+    def _highlight_preview_changes(self, sample, value):
+        _before, after = diff_spans(sample, value)
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.preview_text.tag_config("preview_change", background="#14532d" if dark else "#bbf7d0",
+                                     foreground="#ffffff" if dark else "#111827")
+        for start, end in after:
+            self.preview_text.tag_add("preview_change", f"1.0+{start}c", f"1.0+{end}c")
 
     def clear_preview(self):
         self.test_text_var.set("")
@@ -1918,14 +2008,7 @@ class GlossaryEditor:
         gravados, e o texto sendo digitado ainda nao e nenhum dos dois.
         """
         index = self.state.selected_index
-        complete = (index is not None and self.form_baseline.get("stable_id") == self.state.selected_id
-                    and self.form_baseline.get("revision") == self.state.selected_revision)
-        self.buttons["Excluir"].configure(state="normal" if complete else "disabled")
-        self.buttons["Salvar"].configure(state="normal" if complete or (self.state.selected_id is None and self.state.catalog_revision > 0) else "disabled")
-        for label in ("Salvar como nova", "Deduplicar", "Importar CSV", "Restaurar backup", "Backup"):
-            self.buttons[label].configure(state="normal" if self.state.catalog_revision > 0 else "disabled")
-        self.btn_promote_conflict.configure(state="normal" if complete else "disabled")
-        self.btn_keep_conflict.configure(state="normal" if complete else "disabled")
+        self._update_record_buttons(self._form_matches_selection(index))
         message = ""
         if index is not None and 0 <= index < len(self.state.entries):
             message = describe_glossary_conflict(self.state.entries, index, self.state.conflicts)
@@ -1936,6 +2019,21 @@ class GlossaryEditor:
         else:
             self.conflict_label.configure(text="")
             self.conflict_bar.grid_remove()
+
+    def _form_matches_selection(self, index):
+        """O formulario mostra o registro inteiro selecionado, na revisao lida?"""
+        return (index is not None and self.form_baseline.get("stable_id") == self.state.selected_id
+                and self.form_baseline.get("revision") == self.state.selected_revision)
+
+    def _update_record_buttons(self, complete):
+        editable = self.state.catalog_revision > 0
+        new_draft = self.state.selected_id is None and editable
+        self.buttons["Excluir"].configure(state=_button_state(complete))
+        self.buttons["Salvar"].configure(state=_button_state(complete or new_draft))
+        for label in ("Salvar como nova", "Deduplicar", "Importar CSV", "Restaurar backup", "Backup"):
+            self.buttons[label].configure(state=_button_state(editable))
+        self.btn_promote_conflict.configure(state=_button_state(complete))
+        self.btn_keep_conflict.configure(state=_button_state(complete))
 
     def keep_this_rule(self):
         """Resolve o conflito apagando as concorrentes, numa transacao so.
@@ -1957,11 +2055,7 @@ class GlossaryEditor:
             self.show_message("A regra que vence é mais curta e vale para outros textos; "
                               "use Priorizar esta", WARNING_COLOR)
             return None
-        detalhes = "\n".join(
-            f"#{position + 1}  {rule_type_label(glossary_entry_type(self.state.entries[position]))}"
-            f"  ->  {preview(glossary_entry_pair(self.state.entries[position])[1], 48)}"
-            for position in descartadas
-        )
+        detalhes = _describe_rules(self.state.entries, descartadas)
         ids = [self.state.snapshot.entries[position].stable_id for position in descartadas]
         return self.delete_ids_after_backup(
             ids, "Manter esta regra",
@@ -2301,34 +2395,14 @@ class GlossaryEditor:
         self.update_marked_rows()
 
     def bulk_change_metadata(self, field):
-        if not self.state.marked_ids:
-            self.show_message("Marque regras antes de alterar em lote.", WARNING_COLOR)
+        if not self._ready_for_bulk("Marque regras antes de alterar em lote."):
             return
-        if self.state.dirty and not self.confirm_discard_changes():
-            return
-        prompts = {
-            "priority": ("Prioridade", "Informe a prioridade inteira:"),
-            "scope": ("Escopo", "Informe o escopo (ex.: en>pt; * para global):"),
-            "rule_type": ("Tipo", "Informe sugestão ou limpeza:"),
-        }
-        title, prompt = prompts[field]
-        value = simpledialog.askstring(title, prompt, parent=self.win)
+        title, prompt = _BULK_PROMPTS[field]
+        value = self._ask_bulk_value(field, title, prompt)
         if value is None:
             return
-        if not value.strip():
-            self.show_message("Informe um valor; use * para escopo global.", WARNING_COLOR)
-            return
-        if field == "priority":
-            try:
-                value = int(value)
-            except ValueError:
-                self.show_message("Prioridade precisa ser um número inteiro.", WARNING_COLOR)
-                return
-        visible_ids = {self.state.snapshot.entries[i].stable_id for i in self.state.filtered_indices}
-        try:
-            preview = summarize_bulk_change(self.state.snapshot, self.state.marked_ids, visible_ids, field, value)
-        except ValueError as exc:
-            self.show_message(str(exc), WARNING_COLOR)
+        preview = self._summarize_bulk(field, value)
+        if preview is None:
             return
         count = preview["selected"]
         if not preview["changed"]:
@@ -2341,37 +2415,61 @@ class GlossaryEditor:
             parent=self.win,
         ):
             return
-        try:
-            result = self.catalog.update_many(
-                tuple(self.state.marked_ids), self.state.catalog_revision,
-                GlossaryEntryChanges(**{field: value}),
-            )
-        except (ValueError, GlossaryDuplicateError, GlossaryConflictError) as exc:
-            messagebox.showerror("Alteração não aplicada", str(exc), parent=self.win)
-            return
-        except Exception as exc:
-            messagebox.showerror("Erro", f"Não foi possível alterar o glossário:\n{exc}", parent=self.win)
+        result = self._update_marked(field, value)
+        if result is None:
             return
         selected = self.state.selected_id
         self.finish_mutation(result, selected)
         if not result.warning:
             self.show_message(f"{count} regra(s) processada(s).")
 
-    def bulk_delete(self):
+    def _ready_for_bulk(self, nothing_marked):
+        """Ha regras marcadas e o rascunho aberto pode ser descartado?"""
         if not self.state.marked_ids:
-            self.show_message("Marque regras antes de excluir em lote.", WARNING_COLOR)
+            self.show_message(nothing_marked, WARNING_COLOR)
+            return False
+        return not (self.state.dirty and not self.confirm_discard_changes())
+
+    def _ask_bulk_value(self, field, title, prompt):
+        """O valor digitado, ja convertido; None quando cancelado ou invalido (e o usuario foi avisado)."""
+        value = simpledialog.askstring(title, prompt, parent=self.win)
+        if value is None:
             return None
-        if self.state.dirty and not self.confirm_discard_changes():
+        if not value.strip():
+            self.show_message("Informe um valor; use * para escopo global.", WARNING_COLOR)
             return None
-        entries = {entry.stable_id: entry for entry in self.state.snapshot.entries}
-        ids = [stable_id for stable_id in self.state.marked_ids if stable_id in entries]
-        visible_ids = {self.state.snapshot.entries[i].stable_id for i in self.state.filtered_indices
-                       if i < len(self.state.snapshot.entries)}
-        hidden = len(set(ids) - visible_ids)
-        automatic = sum(entries[stable_id].rule_type == GLOSSARY_RULE_AUTOMATIC for stable_id in ids)
-        question = f"Excluir {len(ids)} regra(s) marcada(s) do glossário? {hidden} fora do filtro."
-        if automatic:
-            question += f"\n\n{automatic} automática(s): a exclusão muda as traduções futuras."
+        if field != "priority":
+            return value
+        try:
+            return int(value)
+        except ValueError:
+            self.show_message("Prioridade precisa ser um número inteiro.", WARNING_COLOR)
+            return None
+
+    def _summarize_bulk(self, field, value):
+        visible_ids = {self.state.snapshot.entries[i].stable_id for i in self.state.filtered_indices}
+        try:
+            return summarize_bulk_change(self.state.snapshot, self.state.marked_ids, visible_ids, field, value)
+        except ValueError as exc:
+            self.show_message(str(exc), WARNING_COLOR)
+            return None
+
+    def _update_marked(self, field, value):
+        try:
+            return self.catalog.update_many(
+                tuple(self.state.marked_ids), self.state.catalog_revision,
+                GlossaryEntryChanges(**{field: value}),
+            )
+        except (ValueError, GlossaryDuplicateError, GlossaryConflictError) as exc:
+            messagebox.showerror("Alteração não aplicada", str(exc), parent=self.win)
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Não foi possível alterar o glossário:\n{exc}", parent=self.win)
+        return None
+
+    def bulk_delete(self):
+        if not self._ready_for_bulk("Marque regras antes de excluir em lote."):
+            return None
+        ids, question = _bulk_delete_plan(self.state.snapshot, self.state.marked_ids, self.state.filtered_indices)
         selected = self.state.selected_id
         return self.delete_ids_after_backup(
             ids or tuple(self.state.marked_ids), "Excluir regras marcadas", question,
@@ -2802,23 +2900,26 @@ class GlossaryEditor:
         ):
             return
 
-        try:
-            result = self.catalog.delete(*identity)
-        except GlossaryConflictError as exc:
-            self.report_revision_conflict(exc)
-            return
-        except Exception as exc:
-            messagebox.showerror("Erro", f"Erro ao excluir entrada:\n{exc}", parent=self.win)
+        result = self._delete_record(identity)
+        if result is None:
             return
 
         self.show_message("Entrada excluída")
         self.finish_mutation(result)
         if self.state.filtered_indices:
             # The previous index chooses a neighbour only after deletion by ID.
-            seguintes = [i for i in self.state.filtered_indices if i >= index]
-            self.select_entry(seguintes[0] if seguintes else self.state.filtered_indices[-1])
+            self.select_entry(_row_after(self.state.filtered_indices, index))
         else:
             self.clear_form()
+
+    def _delete_record(self, identity):
+        try:
+            return self.catalog.delete(*identity)
+        except GlossaryConflictError as exc:
+            self.report_revision_conflict(exc)
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Erro ao excluir entrada:\n{exc}", parent=self.win)
+        return None
 
     def deduplicate_entries(self):
         identities = [canonical_identity(entry) for entry in self.state.snapshot.entries]
@@ -2944,16 +3045,10 @@ class GlossaryEditor:
             current_draft = (self.current_pair(), self.current_rule_type(), self.current_priority(), self.current_scope())
             if self.state.dirty and current_draft != shown_draft and not self.confirm_discard_changes():
                 return
-            try:
-                operation_id = str(uuid.uuid4())
-                create_glossary_backup()
-                result = self.catalog.import_entries(entries, "append", preview.catalog_revision)
-            except GlossaryConflictError as exc:
-                self.report_revision_conflict(exc)
+            imported = self._import_after_backup(entries, preview.catalog_revision)
+            if imported is None:
                 return
-            except Exception as exc:
-                messagebox.showerror("Erro", f"Erro ao importar glossário:\n{exc}", parent=self.win)
-                return
+            result, operation_id = imported
             self.last_import_result = (result, operation_id)
             self.finish_mutation(result)
             if mirror_hash and messagebox.askyesno(
@@ -2963,20 +3058,9 @@ class GlossaryEditor:
                 "antes da atualização, inclusive entradas conflitantes ou inválidas.",
                 parent=self.win,
             ):
-                try:
-                    resolution = self.catalog.accept_external_mirror(
-                        mirror_hash, result.snapshot.catalog_revision
-                    )
-                except (OSError, ValueError, GlossaryConflictError) as exc:
-                    messagebox.showwarning("Revisão do glossário", str(exc), parent=self.win)
-                    return
-                self.show_message(
-                    resolution.warning or f"Arquivo sincronizado; cópia: {resolution.backup_path}",
-                    WARNING_COLOR if resolution.warning else OK_COLOR,
-                )
+                self._accept_reviewed_mirror(mirror_hash, result)
                 return
-            self.show_message(result.warning or f"Importadas {result.inserted_count} entrada(s) nova(s).",
-                              WARNING_COLOR if result.warning else OK_COLOR)
+            self._report_outcome(result.warning, f"Importadas {result.inserted_count} entrada(s) nova(s).")
 
         def closed():
             self.import_preview_window = None
@@ -2984,6 +3068,33 @@ class GlossaryEditor:
         self.import_preview_window = ImportPreviewDialog(
             self.win, preview, confirmed, closed, allow_empty=is_mirror
         )
+
+    def _import_after_backup(self, entries, expected_revision):
+        """(resultado, id da operacao) da importacao; None quando falhou (e o usuario foi avisado)."""
+        try:
+            operation_id = str(uuid.uuid4())
+            create_glossary_backup()
+            return self.catalog.import_entries(entries, "append", expected_revision), operation_id
+        except GlossaryConflictError as exc:
+            self.report_revision_conflict(exc)
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Erro ao importar glossário:\n{exc}", parent=self.win)
+        return None
+
+    def _accept_reviewed_mirror(self, mirror_hash, result):
+        """Atualiza o arquivo legado revisado com o catalogo recem-importado."""
+        try:
+            resolution = self.catalog.accept_external_mirror(
+                mirror_hash, result.snapshot.catalog_revision
+            )
+        except (OSError, ValueError, GlossaryConflictError) as exc:
+            messagebox.showwarning("Revisão do glossário", str(exc), parent=self.win)
+            return
+        self._report_outcome(resolution.warning, f"Arquivo sincronizado; cópia: {resolution.backup_path}")
+
+    def _report_outcome(self, warning, success):
+        """O aviso do catalogo, quando houver, toma o lugar da mensagem de sucesso."""
+        self.show_message(warning or success, WARNING_COLOR if warning else OK_COLOR)
 
     def restore_backup(self):
         if self.restore_preview_pending:
@@ -3049,26 +3160,24 @@ class GlossaryEditor:
             "rascunhos abertos serão descartados.", parent=self.win,
         ):
             return
-        try:
-            create_glossary_backup(protect=(path,), prune=False)
-            result = self.catalog.restore(path, expected, expected_backup_fingerprint=preview.backup_fingerprint)
-        except GlossaryConflictError as exc:
-            self.report_revision_conflict(exc)
-            return
-        except Exception as exc:
-            messagebox.showerror("Erro", f"Erro ao restaurar catálogo:\n{exc}", parent=self.win)
+        result = self._restore_after_backup(path, expected, preview)
+        if result is None:
             return
         for editor in list(self._instances):
             if editor.catalog._access_key == self.catalog._access_key and editor.win.winfo_exists():
-                if editor.import_preview_window is not None:
-                    editor.import_preview_window.close()
-                if editor.restore_preview_window is not None:
-                    editor.restore_preview_window.close()
-                editor.set_dirty(False)
-                editor.reload_all()
+                _reload_after_restore(editor)
         self.update_app_glossary()
-        self.show_message(result.warning or "Catálogo restaurado; janelas recarregadas.",
-                          WARNING_COLOR if result.warning else OK_COLOR)
+        self._report_outcome(result.warning, "Catálogo restaurado; janelas recarregadas.")
+
+    def _restore_after_backup(self, path, expected, preview):
+        try:
+            create_glossary_backup(protect=(path,), prune=False)
+            return self.catalog.restore(path, expected, expected_backup_fingerprint=preview.backup_fingerprint)
+        except GlossaryConflictError as exc:
+            self.report_revision_conflict(exc)
+        except Exception as exc:
+            messagebox.showerror("Erro", f"Erro ao restaurar catálogo:\n{exc}", parent=self.win)
+        return None
 
     def apply_search(self):
         self.state.page_index = 0
