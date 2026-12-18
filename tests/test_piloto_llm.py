@@ -8,6 +8,7 @@ pos-processamento e a folha cega com o seu gabarito.
 
 import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -563,6 +564,22 @@ class AvaliarTests(PastaTemporaria):
                                 "prosa_mudaria": True},
                                {"id": 2, "final": "", "falhou": True}],
             }), encoding="utf-8")
+
+    def test_the_report_prints_on_a_cp1252_console(self):
+        """O console do Windows e cp1252, e "⟦n⟧" nao existe nele: o `print`
+        do relatorio levantava `UnicodeEncodeError` depois de grava-lo."""
+        import io
+        console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict", newline="\n")
+        original = sys.stdout
+        sys.stdout = console
+        try:
+            piloto.main(["avaliar"])
+            console.flush()
+            impresso = console.buffer.getvalue().decode("cp1252")
+        finally:
+            sys.stdout = original
+        self.assertIn("- sentinela ?n?: 1 falha(s)", impresso)
+        self.assertTrue(impresso.endswith("gravado em piloto/relatorio.md\n"))
 
     def test_the_report_is_written_and_printed(self):
         saida = self.capturar(piloto.avaliar, None)

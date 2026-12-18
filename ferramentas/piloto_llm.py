@@ -796,6 +796,11 @@ def main(argv=None):
     a.add_argument("--modelo", default="claude-opus-5")
     a.set_defaults(func=apurar)
     args = parser.parse_args(argv)
+    # O console do Windows e cp1252 e o relatorio tem "⟦n⟧": sem isto o
+    # `print` levantava depois de o arquivo ja estar gravado. O arquivo
+    # continua em UTF-8; so a copia da tela troca o que nao cabe por "?".
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     args.func(args)
 
 
