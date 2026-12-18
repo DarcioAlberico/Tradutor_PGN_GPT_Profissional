@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -77,3 +78,40 @@ class ReviewPriorityWindowTests(EditorWindowTestCase):
             self.editor.go_to_frequent_warning()
         self.assertEqual(self.editor.current["id"], self.ids["alpha"])
         self.assertFalse(self.editor.frequent_warning_pending)
+
+    def search_with_messages(self, before_success=lambda: None, found=None):
+        messages = []
+        self.editor.show_message = messages.append
+        with self.inline(before_success):
+            if found is None:
+                self.editor.go_to_frequent_warning()
+            else:
+                with patch.object(edit_window, "find_frequent_pending_warning", return_value=found):
+                    self.editor.go_to_frequent_warning()
+        return messages
+
+    def test_reports_when_no_other_warning_is_pending(self):
+        with patch.object(edit_window, "find_frequent_pending_warning", return_value=None):
+            messages = self.search_with_messages()
+        self.assertEqual(messages, ["Nenhum outro aviso QA pendente nos filtros atuais"])
+        self.assertEqual(self.editor.current["id"], self.ids["alpha"])
+
+    def test_reports_the_frequency_or_that_it_is_unknown(self):
+        messages = self.search_with_messages()
+        self.assertEqual(messages[-1], "Aviso QA pendente: 2 ocorrência(s) registrada(s) na consulta")
+        messages = self.search_with_messages(found=(self.ids["gamma"], None))
+        self.assertEqual(messages[-1], "Aviso QA pendente: frequência desconhecida na consulta")
+        self.assertEqual(self.editor.current["id"], self.ids["gamma"])
+
+    def test_reports_a_database_error_while_checking_the_target(self):
+        broken = patch.object(edit_window, "open_database_readonly",
+                              side_effect=sqlite3.OperationalError("travado"))
+        self.addCleanup(broken.stop)
+        messages = self.search_with_messages(broken.start)
+        self.assertEqual(messages, ["Não foi possível conferir o aviso: travado"])
+        self.assertEqual(self.editor.current["id"], self.ids["alpha"])
+
+    def test_reports_a_target_that_left_the_filters(self):
+        self.editor.jump_to_id = lambda _row_id: False
+        messages = self.search_with_messages()
+        self.assertEqual(messages, ["O aviso não está mais nos filtros atuais"])

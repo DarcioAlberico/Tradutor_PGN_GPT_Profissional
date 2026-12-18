@@ -7,6 +7,7 @@ widget, entao tudo pode ser testado sem abrir uma janela.
 """
 from datetime import datetime
 
+import hashlib
 import re
 import unicodedata
 
@@ -14,20 +15,26 @@ from .writing_protection import protect_text
 from .writing_types import WritingIssue, WritingRequest
 
 
+def _is_word_char(char: str) -> bool:
+    return char.isalnum() or char in "_-’'" or unicodedata.category(char).startswith("M")
+
+
+def _glued_to_word(text: str, original: str, start: int, end: int) -> bool:
+    """A forma encostada numa letra vizinha e pedaco de outra palavra."""
+    glued_before = bool(start) and _is_word_char(original[0]) and _is_word_char(text[start - 1])
+    glued_after = end < len(text) and _is_word_char(original[-1]) and _is_word_char(text[end])
+    return glued_before or glued_after
+
+
 def identical_writing_spans(request: WritingRequest, original: str) -> tuple[tuple[int, int], ...]:
     """Exact, whole-form occurrences outside protected chess/domain text."""
     if not original:
         raise ValueError("empty writing replacement")
     protected = protect_text(request)
-
-    def word(char: str) -> bool:
-        return char.isalnum() or char in "_-’'" or unicodedata.category(char).startswith("M")
-
     spans = []
     for match in re.finditer(re.escape(original), request.text):
         start, end = match.span()
-        if ((start and word(original[0]) and word(request.text[start - 1]))
-                or (end < len(request.text) and word(original[-1]) and word(request.text[end]))):
+        if _glued_to_word(request.text, original, start, end):
             continue
         if not any(r.start < end and start < r.end for r in protected.ranges):
             spans.append((start, end))
@@ -306,3 +313,52 @@ def clamped_sash_position(value, minimum, maximum=None):
         return None
     largura = value if maximum is None else min(maximum, value)
     return max(minimum, largura)
+
+
+def _bookmark_header_valid(bookmark: dict, db: str) -> bool:
+    return (bookmark.get("db") == db and isinstance(bookmark.get("file"), str)
+            and isinstance(bookmark.get("identity"), str))
+
+
+def _bookmark_position_valid(view: dict) -> bool:
+    return (type(view.get("id")) is int and view["id"] > 0
+            and type(view.get("page")) is int and view["page"] >= 0
+            and isinstance(view.get("search"), str) and isinstance(view.get("file"), str))
+
+
+def _bookmark_selectors_valid(view: dict, choices: tuple, languages) -> bool:
+    modes, statuses, sources = choices
+    return (view.get("mode") in modes and view.get("status") in statuses
+            and view.get("source") in sources
+            and isinstance(view.get("target"), str) and view["target"] in languages)
+
+
+def review_bookmark_valid(bookmark: dict, db: str, choices: tuple, languages) -> bool:
+    """O ponto de revisao guardado serve a ESTE banco e cabe nos seletores da janela.
+
+    `choices` sao os valores aceitos pelos seletores de modo de busca, status e
+    origem, nessa ordem; `languages`, os codigos de destino conhecidos.
+    """
+    view = bookmark["view"]
+    return (_bookmark_header_valid(bookmark, db) and _bookmark_position_valid(view)
+            and _bookmark_selectors_valid(view, choices, languages))
+
+
+def _is_sha256_hex(item: object) -> bool:
+    return isinstance(item, str) and len(item) == 64 and all(char in "0123456789abcdef" for char in item)
+
+
+def review_bookmark_hashes(anchors: object, count: int) -> list | None:
+    """As identidades dos itens contados guardadas no ponto, ou `None` se nao servem."""
+    if not isinstance(anchors, dict) or type(anchors.get("version")) is not int or anchors["version"] != 1:
+        return None
+    hashes = anchors.get("hashes")
+    if not isinstance(hashes, list) or len(hashes) != count:
+        return None
+    return hashes if all(_is_sha256_hex(item) for item in hashes) else None
+
+
+def row_identity_hash(original: str | None, source_language: str | None, target_language: str | None) -> str:
+    """O que prende o ponto de revisao a uma traducao, e nao so ao id dela."""
+    identity = "\0".join((original or "", source_language or "", target_language or ""))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()

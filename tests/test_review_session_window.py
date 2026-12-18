@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import closing
 from unittest.mock import patch
 
@@ -168,3 +169,100 @@ class ReviewSessionWindowTests(EditorWindowTestCase):
         update_settings(lambda data: data["review_bookmark"]["session_identities"].__setitem__("hashes", []))
         self.assertFalse(self.editor.restore_review_bookmark())
         self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))
+
+    def restore_with_messages(self):
+        with patch.object(self.editor, "show_message") as shown:
+            restored = self.editor.restore_review_bookmark()
+        return restored, [call.args[0] for call in shown.call_args_list]
+
+    def test_bookmark_with_any_field_out_of_place_is_refused(self):
+        from tradutor_pgn.settings import load_settings, update_settings
+        self.editor.select_index(1)
+        self.assertTrue(self.editor.save_review_bookmark())
+        saved = load_settings()["review_bookmark"]
+        self.editor.select_index(0)
+        before = self.editor.current["id"]
+        cases = {
+            "db": ("db", "outro.db"), "file": ("file", None), "identity": ("identity", 1),
+            "id zero": ("view.id", 0), "id bool": ("view.id", True), "id texto": ("view.id", "1"),
+            "page negativa": ("view.page", -1), "page texto": ("view.page", "0"),
+            "search": ("view.search", None), "view file": ("view.file", None),
+            "mode": ("view.mode", "outro"), "status": ("view.status", "outro"),
+            "source": ("view.source", "outro"), "target": ("view.target", "zz"),
+        }
+        for label, (field, value) in cases.items():
+            with self.subTest(label):
+                bookmark = dict(saved, view=dict(saved["view"]))
+                target = bookmark["view"] if field.startswith("view.") else bookmark
+                target[field.removeprefix("view.")] = value
+                update_settings(lambda data: data.__setitem__("review_bookmark", bookmark))
+                self.assertEqual(self.restore_with_messages(),
+                                 (False, ["Ponto de revisão incompatível com este banco"]))
+                self.assertEqual(self.editor.current["id"], before)
+        update_settings(lambda data: data.__setitem__("review_bookmark", saved))
+        self.assertEqual(self.restore_with_messages(), (True, ["Ponto de revisão retomado"]))
+        self.assertEqual(self.editor.current["id"], saved["view"]["id"])
+
+    def test_counted_items_identities_must_be_well_formed(self):
+        from tradutor_pgn.settings import load_settings, update_settings
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        self.editor.save_changes(False, mark_verified=True)
+        self.assertTrue(self.editor.save_review_bookmark())
+        saved = load_settings()["review_bookmark"]
+        good = saved["session_identities"]["hashes"][0]
+        cases = {
+            "nao e dict": "x", "versao bool": {"version": True, "hashes": [good]},
+            "versao 2": {"version": 2, "hashes": [good]}, "hashes texto": {"version": 1, "hashes": good},
+            "hash curto": {"version": 1, "hashes": [good[:-1]]},
+            "hash maiusculo": {"version": 1, "hashes": [good.upper()]},
+            "hash nao texto": {"version": 1, "hashes": [7]},
+        }
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=7):
+            self.editor.set_review_session_goal()
+        for label, anchors in cases.items():
+            with self.subTest(label):
+                bookmark = dict(saved, session_identities=anchors)
+                update_settings(lambda data: data.__setitem__("review_bookmark", bookmark))
+                self.assertEqual(self.restore_with_messages(),
+                                 (False, ["Identidades da sessão inválidas; ponto não retomado"]))
+                self.assertEqual(self.editor.review_session.goal, 7)
+        update_settings(lambda data: data.__setitem__("review_bookmark", saved))
+        with patch.object(edit_window.messagebox, "askyesno", return_value=True):
+            self.assertEqual(self.restore_with_messages(), (True, ["Ponto de revisão retomado"]))
+        self.assertEqual((self.editor.review_session.goal, self.editor.review_session.count), (4, 1))
+
+    def test_changed_counted_item_is_reported_as_changed(self):
+        with patch.object(edit_window.simpledialog, "askinteger", return_value=4):
+            self.editor.set_review_session_goal()
+        counted_id = self.editor.current["id"]
+        self.editor.save_changes(False, mark_verified=True)
+        self.editor.select_index(1)
+        self.assertTrue(self.editor.save_review_bookmark())
+        with closing(initialize_database(self.db_path)) as conn:
+            conn.execute("UPDATE comments SET original_comment = ? WHERE id = ?", ("novo conteúdo", counted_id))
+            conn.commit()
+        self.assertEqual(self.restore_with_messages(),
+                         (False, ["Itens contados mudaram no banco; ponto não retomado"]))
+
+    def test_unreadable_database_keeps_the_open_row(self):
+        self.assertTrue(self.editor.save_review_bookmark())
+        before = self.editor.current["id"]
+        with patch.object(edit_window, "open_database_readonly", side_effect=sqlite3.OperationalError("travado")):
+            self.assertEqual(self.restore_with_messages(),
+                             (False, ["Não foi possível conferir os itens contados; ponto não retomado"]))
+        self.assertEqual(self.editor.current["id"], before)
+
+    def test_bookmark_whose_book_left_the_list_puts_the_previous_view_back(self):
+        from tradutor_pgn.settings import update_settings
+        self.editor.select_index(1)
+        self.assertTrue(self.editor.save_review_bookmark())
+        self.editor.select_index(0)
+        self.editor.search_text.set("primeiro")
+        self.editor.apply_search()
+        before = (self.editor.current["id"], self.editor.state.active_search)
+        update_settings(lambda data: data["review_bookmark"].__setitem__("file", "C:/sem-livro.pgn"))
+        restored, messages = self.restore_with_messages()
+        self.assertFalse(restored)
+        self.assertEqual(messages[-1], "O ponto guardado não está mais no filtro")
+        self.assertEqual((self.editor.current["id"], self.editor.state.active_search), before)

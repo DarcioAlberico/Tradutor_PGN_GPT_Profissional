@@ -46,6 +46,7 @@ from tradutor_pgn.editor_common import (
     row_index_for_id,
 )
 from tradutor_pgn.editor_text import find_text_ranges, replace_all_text, replace_text_range
+from tradutor_pgn.writing_types import WritingRequest
 from tradutor_pgn import edit_window
 from tradutor_pgn.edit_window import safe_geometry
 from tradutor_pgn.glossary_editor import safe_geometry as glossary_safe_geometry
@@ -661,6 +662,30 @@ class EditorCommonTests(unittest.TestCase):
             glossary_safe_geometry(janela, "300x200+10+10"),
             clamp_geometry("300x200+10+10", 1920, 1080, 1040, 640),
         )
+
+
+class IdenticalWritingSpansTests(unittest.TestCase):
+    """A troca em massa so pega a forma inteira e fora do texto protegido."""
+
+    def spans(self, text, original, **extra):
+        request = WritingRequest(text=text, text_version=1, target_language="pt", **extra)
+        return editor_common.identical_writing_spans(request, original)
+
+    def test_whole_forms_only(self):
+        self.assertEqual(self.spans("errao errao", "errao"), ((0, 5), (6, 11)))
+        self.assertEqual(self.spans("erraoss errao xerrao", "errao"), ((8, 13),))
+        self.assertEqual(self.spans("errao-x erraó l'errao errao", "errao"), ((23, 28),))
+
+    def test_edge_that_is_not_a_letter_needs_no_boundary(self):
+        self.assertEqual(self.spans("a, b,c", ", "), ((1, 3),))
+
+    def test_protected_text_is_left_alone(self):
+        self.assertEqual(self.spans("errao torre errao", "errao", glossary_terms={"torre errao"}), ((0, 5),))
+        self.assertEqual(self.spans("Nf3 e Nf3", "Nf3"), ())
+
+    def test_empty_form_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.spans("errao", "")
 
 
 class GlossaryErrorChannelTests(unittest.TestCase):

@@ -55,42 +55,61 @@ class TextUndoHistory:
         command = args[0]
         if command == "cget" and args[1] == "-autoseparators":
             return int(self.automatic)
-        if command in {"configure", "config"} and "-autoseparators" in args[1:]:
-            index = args.index("-autoseparators")
-            if index + 1 < len(args):
-                self.automatic = self.tk.getboolean(args[index + 1])
-                args = (*args[:index + 1], False, *args[index + 2:])
+        if command in {"configure", "config"}:
+            args = self._track_autoseparators(args)
         if command == "edit":
-            action = args[1]
-            if action in {"undo", "redo"}:
-                token = self.undo_token if action == "undo" else self.redo_token
-                if self.allow_action is not None and not self.allow_action(action, token):
-                    return ""
-                self.replaying = True
-                try:
-                    result = self.tk.call(self.original, *args)
-                finally:
-                    self.replaying = False
-                source, target = (self.undo, self.redo) if action == "undo" else (self.redo, self.undo)
-                if source:
-                    target.append(source.pop())
-                self.boundary, self.mode = True, None
-                return result
-            if action in {"separator", "reset"}:
-                self.boundary, self.mode = True, None
-                if action == "reset":
-                    self.undo.clear()
-                    self.redo.clear()
+            if args[1] in {"undo", "redo"}:
+                return self._replay(args)
+            self._mark_edit_boundary(args[1])
+        if not self._records_edit(command, args):
+            return self.tk.call(self.original, *args)
+        return self._record(command, args)
+
+    def _track_autoseparators(self, args):
+        # The native widget keeps -autoseparators off; the request is honored here.
+        if "-autoseparators" not in args[1:]:
+            return args
+        index = args.index("-autoseparators")
+        if index + 1 < len(args):
+            self.automatic = self.tk.getboolean(args[index + 1])
+            args = (*args[:index + 1], False, *args[index + 2:])
+        return args
+
+    def _replay(self, args):
+        action = args[1]
+        token = self.undo_token if action == "undo" else self.redo_token
+        if self.allow_action is not None and not self.allow_action(action, token):
+            return ""
+        self.replaying = True
+        try:
+            result = self.tk.call(self.original, *args)
+        finally:
+            self.replaying = False
+        source, target = (self.undo, self.redo) if action == "undo" else (self.redo, self.undo)
+        if source:
+            target.append(source.pop())
+        self.boundary, self.mode = True, None
+        return result
+
+    def _mark_edit_boundary(self, action):
+        if action in {"separator", "reset"}:
+            self.boundary, self.mode = True, None
+            if action == "reset":
+                self.undo.clear()
+                self.redo.clear()
+
+    def _records_edit(self, command, args):
         if command not in {"insert", "delete", "replace"}:
-            return self.tk.call(self.original, *args)
+            return False
         if self.tk.call(self.original, "cget", "-state") == "disabled":
-            return self.tk.call(self.original, *args)
-        if command == "insert" and not any(args[index] for index in range(2, len(args), 2)):
-            return self.tk.call(self.original, *args)
-        if command == "delete" and not self._has_deletion(args[1:]):
-            return self.tk.call(self.original, *args)
-        if command == "replace" and not args[3] and not self._has_deletion(args[1:3]):
-            return self.tk.call(self.original, *args)
+            return False
+        if command == "insert":
+            return any(args[index] for index in range(2, len(args), 2))
+        if command == "delete":
+            return self._has_deletion(args[1:])
+        return bool(args[3]) or self._has_deletion(args[1:3])
+
+    def _record(self, command, args):
         boundary = self.boundary or (self.automatic and self.mode != command) or command == "replace"
         if boundary:
             self.tk.call(self.original, "edit", "separator")

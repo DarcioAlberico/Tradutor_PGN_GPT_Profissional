@@ -103,6 +103,9 @@ from .editor_common import (
     page_offset,
     page_of_offset,
     preview,
+    review_bookmark_hashes,
+    review_bookmark_valid,
+    row_identity_hash,
     row_index_for_id,
     window_safe_geometry,
 )
@@ -609,6 +612,48 @@ def row_text_color(row):
     return ROW_TEXT_COLOR
 
 
+def _row_verified(row):
+    return row[3] if len(row) > 3 else 0
+
+
+def _pending_quality_warning(row, verified):
+    return row_has_quality_warning(row) and verified != 1
+
+
+def _verified_message(propagated):
+    if propagated:
+        return f"Verificada; {propagated} outro(s) original(is) também verificado(s)"
+    return "Marcada como verificada"
+
+
+def _list_tools_label(collapsed, filtros, marcadas):
+    """O rotulo do botao que abre e fecha o quadro de filtros e acoes."""
+    partes = ["Filtros e ações"]
+    if filtros:
+        partes.append(f"{filtros} filtro" + ("s" if filtros > 1 else ""))
+    if marcadas:
+        partes.append(f"{marcadas} marcada" + ("s" if marcadas > 1 else ""))
+    seta = "▸" if collapsed else "▾"
+    return f"{seta}  " + " · ".join(partes)
+
+
+def _writing_scope_applies(scope, source, target, whole_book):
+    """O termo de glossario vale para o texto conferido: a linha aberta, ou o livro inteiro."""
+    if whole_book:
+        return scope_languages(scope)[1] in {"", target}
+    return scope_matches(scope, source, target)
+
+
+def _writing_idle_status(enabled):
+    if enabled:
+        return AssistantStatus("starting", "spelling_only", "Carregando dicionário / analisando texto")
+    return AssistantStatus("stopped", "unavailable", "Revisão linguística desativada")
+
+
+def _overlaps_protected(issue, protected):
+    return any(r.start < issue.end and issue.start < r.end for r in protected.ranges)
+
+
 class EditorState:
     """Estado mutavel da janela de edicao, em atributos.
 
@@ -729,23 +774,27 @@ class TranslationEditor:
         onde estao todas para reaplica-las (garantia F18, ROADMAP 22.8).
         """
         escuro = ctk.get_appearance_mode() == "Dark"
-        self.pane_bg = "#2b2b2b" if escuro else "#d1d5db"
-        self.text_bg = "#111827" if escuro else "#f9fafb"
-        self.text_fg = "#e5e7eb" if escuro else "#111827"
-        self.text_border = "#374151" if escuro else "#d1d5db"
+
+        def cor(no_escuro, no_claro):
+            return no_escuro if escuro else no_claro
+
+        self.pane_bg = cor("#2b2b2b", "#d1d5db")
+        self.text_bg = cor("#111827", "#f9fafb")
+        self.text_fg = cor("#e5e7eb", "#111827")
+        self.text_border = cor("#374151", "#d1d5db")
         # A borda de quem tem o foco do teclado. Ela e a unica cor daqui que nao
         # existia: sem ela, o anel do container tinha a MESMA cor com e sem foco.
-        self.focus_border = "#60a5fa" if escuro else "#1d4ed8"
-        self.highlight_bg = "#7c5800" if escuro else "#fff3bf"
-        self.highlight_fg = "#fef3c7" if escuro else "#111827"
-        self.find_bg = "#334155" if escuro else "#fde68a"
-        self.find_fg = "#f8fafc" if escuro else "#111827"
-        self.current_find_bg = "#ea580c" if escuro else "#fb923c"
+        self.focus_border = cor("#60a5fa", "#1d4ed8")
+        self.highlight_bg = cor("#7c5800", "#fff3bf")
+        self.highlight_fg = cor("#fef3c7", "#111827")
+        self.find_bg = cor("#334155", "#fde68a")
+        self.find_fg = cor("#f8fafc", "#111827")
+        self.current_find_bg = cor("#ea580c", "#fb923c")
         # Onde a sugestao SELECIONADA vai bater (ROADMAP 28.9, item 2): o azul
         # do botao selecionado no painel, para o trecho no texto e o item na
         # lista serem visivelmente a mesma coisa. Branco sobre ele da 5,2:1 no
         # claro e 6,7:1 no escuro — os mesmos pares da linha selecionada.
-        self.selected_hit_bg = "#1d4ed8" if escuro else "#2563eb"
+        self.selected_hit_bg = cor("#1d4ed8", "#2563eb")
         self.selected_hit_fg = "#ffffff"
         # Texto ESCURO sobre o laranja, nos dois temas (ROADMAP 22.9). Era branco,
         # e branco sobre laranja da 2,3:1 no claro e 3,6:1 no escuro — as duas
@@ -756,15 +805,15 @@ class TranslationEditor:
         # As duas cores do diff da previa (ROADMAP 19, item 5). Vermelho e verde
         # apagados, e nao os saturados: o que se le ali e texto, e um fundo forte
         # atras de uma frase inteira e ilegivel.
-        self.diff_removed_bg = "#7f1d1d" if escuro else "#fecaca"
-        self.diff_added_bg = "#14532d" if escuro else "#bbf7d0"
+        self.diff_removed_bg = cor("#7f1d1d", "#fecaca")
+        self.diff_added_bg = cor("#14532d", "#bbf7d0")
         # O sublinhado do corretor de prosa (ROADMAP 26). Sublinhado e nao fundo:
         # a marca cai sobre uma palavra ISOLADA no meio da revisao, e pintar o
         # fundo dela competiria com o realce do glossario e o da busca, que sao
         # dois fundos ja disputando a mesma caixa. A cor tem contraste sobre o
         # fundo do texto nos dois temas (5,0:1 no escuro, 5,9:1 no claro).
-        self.spell_error_fg = "#fca5a5" if escuro else "#b91c1c"
-        self.grammar_error_fg = "#93c5fd" if escuro else "#1d4ed8"
+        self.spell_error_fg = cor("#fca5a5", "#b91c1c")
+        self.grammar_error_fg = cor("#93c5fd", "#1d4ed8")
 
     def apply_theme_colors(self, _mode=None):
         """Reaplica as cores do Tk puro. Chamada pelo rastreador de tema do CTk.
@@ -1113,15 +1162,9 @@ class TranslationEditor:
 
     def update_list_tools(self):
         """Abre ou fecha o quadro e reescreve o rotulo do botao."""
-        partes = ["Filtros e ações"]
-        filtros = self.active_list_filter_count()
-        if filtros:
-            partes.append(f"{filtros} filtro" + ("s" if filtros > 1 else ""))
-        marcadas = len(self.state.selected_ids)
-        if marcadas:
-            partes.append(f"{marcadas} marcada" + ("s" if marcadas > 1 else ""))
-        seta = "▸" if self.list_tools_collapsed else "▾"
-        texto = f"{seta}  " + " · ".join(partes)
+        texto = _list_tools_label(
+            self.list_tools_collapsed, self.active_list_filter_count(), len(self.state.selected_ids)
+        )
         # So mexe no widget quando algo mudou. Esta funcao roda a cada recarga e
         # a cada marcacao, e o `configure(text=)` de um CTkButton redesenha o
         # botao e refaz a geometria do painel mesmo com o texto igual — nos
@@ -3238,31 +3281,36 @@ class TranslationEditor:
         if self._writing_busy:
             return False
         if action == "undo":
-            bulk = self._current_writing_bulk()
-            if (bulk and token is not None and token is bulk["native_token"]
-                    and bulk["window"] is self._writing_window_token):
-                self.undo_writing_bulk()
-                return False
-        elif token in self._writing_undone_tokens:
+            return self._allow_native_undo(token)
+        if token in self._writing_undone_tokens:
             self.show_message("Para reaplicar o lote, crie uma nova prévia no livro.")
+            return False
+        return True
+
+    def _allow_native_undo(self, token):
+        """Ctrl+Z sobre o lote do assistente desfaz o lote inteiro, e nao so este texto."""
+        bulk = self._current_writing_bulk()
+        if (bulk and token is not None and token is bulk["native_token"]
+                and bulk["window"] is self._writing_window_token):
+            self.undo_writing_bulk()
             return False
         return True
 
     def writing_glossary_terms(self, *, whole_book=False):
         terms = {str(term) for entry in (*self.glossary, *self.automatic_glossary)
                  for term in entry[:2] if term}
-        snapshot = getattr(self, "suggestion_catalog_snapshot", None)
+        entries = self._writing_scoped_terms()
         source, target = self.current_row_languages()
-        if snapshot is not None:
-            entries = ((e.original_text, e.replacement_text, e.scope) for e in snapshot.entries)
-        else:
-            entries = ((entry[0], entry[1], entry[4]) for entry in getattr(self, "_writing_legacy_terms", ()))
         for original, replacement, scope in entries:
-            applicable = (scope_languages(scope)[1] in {"", target}
-                          if whole_book else scope_matches(scope, source, target))
-            if applicable:
+            if _writing_scope_applies(scope, source, target, whole_book):
                 terms.update(term for term in (original, replacement) if term)
         return frozenset(terms)
+
+    def _writing_scoped_terms(self):
+        snapshot = getattr(self, "suggestion_catalog_snapshot", None)
+        if snapshot is not None:
+            return ((e.original_text, e.replacement_text, e.scope) for e in snapshot.entries)
+        return ((entry[0], entry[1], entry[4]) for entry in getattr(self, "_writing_legacy_terms", ()))
 
     def writing_request(self):
         return WritingRequest(
@@ -3293,15 +3341,15 @@ class TranslationEditor:
         if self._writing_debounce is not None:
             self.win.after_cancel(self._writing_debounce)
             self._writing_debounce = None
-        for tag in ("spell_error", "writing_spelling", "writing_grammar"):
-            self.trans_text.tag_remove(tag, "1.0", tk.END)
+        self._clear_writing_tags()
         enabled = self.writing_settings["spelling_enabled"] or self.writing_settings["grammar_enabled"]
-        self.writing_panel.set_snapshot((), AssistantStatus(
-            "starting" if enabled else "stopped", "spelling_only" if enabled else "unavailable",
-            "Carregando dicionário / analisando texto" if enabled else "Revisão linguística desativada",
-        ))
+        self.writing_panel.set_snapshot((), _writing_idle_status(enabled))
         if self.current["id"] and enabled:
             self._writing_debounce = self.win.after(280, self._submit_writing)
+
+    def _clear_writing_tags(self):
+        for tag in ("spell_error", "writing_spelling", "writing_grammar"):
+            self.trans_text.tag_remove(tag, "1.0", tk.END)
 
     def _submit_writing(self):
         self._writing_debounce = None
@@ -3335,84 +3383,109 @@ class TranslationEditor:
             return
         self._sync_writing_preferences()
         for event in self.writing_controller.poll():
-            request = self.writing_request()
-            if (event.context.record_id != str(self.current["id"])
-                    or event.context.target_language != request.target_language
-                    or event.text_version != self.writing_version
-                    or event.text_digest != hashlib.sha256(request.text.encode("utf-8")).hexdigest()
-                    or request != self._writing_request):
-                continue
-            if event.kind == "status":
-                self.writing_panel.set_snapshot(self.writing_panel.issues, event.status)
-            elif event.kind == "result":
-                self._writing_result = event.result
-                self._render_writing_result()
-            elif event.kind == "invalidated":
-                self._writing_result = None
-                self.writing_panel.set_snapshot((), AssistantStatus("starting", "spelling_only", event.diagnostic))
-                for tag in ("spell_error", "writing_spelling", "writing_grammar"):
-                    self.trans_text.tag_remove(tag, "1.0", tk.END)
-            else:
-                self.writing_panel.set_snapshot((), AssistantStatus("failed", "unavailable", event.diagnostic))
-        job = self._writing_job
+            if self._writing_event_current(event):
+                self._apply_writing_event(event)
         try:
-            if job and job[0].done():
-                self._writing_job = None
-                self._writing_delivering = True
-                next_job = None
-                try:
-                    # Idle callbacks must see busy until the committed result
-                    # has reconciled the widget, saved text and undo history.
-                    self._close_writing_dialog()
-                    try:
-                        result = job[0].result()
-                    except VerbalPreviewCancelled:
-                        if not self._writing_closed:
-                            self.show_message("Prévia cancelada; nenhuma alteração foi feita.")
-                    except Exception as error:
-                        message = str(error) if isinstance(error, (WritingConflictError, ValueError)) else "Não foi possível concluir a operação. Nada foi alterado."
-                        if not self._writing_closed:
-                            messagebox.showwarning("Revisão linguística", message, parent=self.win)
-                    else:
-                        next_job = job[1](result)
-                finally:
-                    self._writing_delivering = False
-                    self._writing_busy = False
-                if next_job is not None:
-                    self._run_writing_job(*next_job)
-                elif self._writing_deferred_refresh and not self._writing_closed:
-                    changed = self._writing_deferred_refresh
-                    self._writing_deferred_refresh = set()
-                    self._refresh_writing_rows_after_external_change(changed)
+            self._deliver_writing_job()
         finally:
             if not self._writing_closed and self._writing_poll is None:
                 self._writing_poll = self.win.after(60, self.poll_writing)
+
+    def _writing_event_current(self, event):
+        """O evento ainda e da linha, do idioma e do texto que estao no editor."""
+        request = self.writing_request()
+        return (event.context.record_id == str(self.current["id"])
+                and event.context.target_language == request.target_language
+                and event.text_version == self.writing_version
+                and event.text_digest == hashlib.sha256(request.text.encode("utf-8")).hexdigest()
+                and request == self._writing_request)
+
+    def _apply_writing_event(self, event):
+        if event.kind == "status":
+            self.writing_panel.set_snapshot(self.writing_panel.issues, event.status)
+        elif event.kind == "result":
+            self._writing_result = event.result
+            self._render_writing_result()
+        elif event.kind == "invalidated":
+            self._writing_result = None
+            self.writing_panel.set_snapshot((), AssistantStatus("starting", "spelling_only", event.diagnostic))
+            self._clear_writing_tags()
+        else:
+            self.writing_panel.set_snapshot((), AssistantStatus("failed", "unavailable", event.diagnostic))
+
+    def _deliver_writing_job(self):
+        job = self._writing_job
+        if not (job and job[0].done()):
+            return
+        self._writing_job = None
+        self._writing_delivering = True
+        next_job = None
+        try:
+            # Idle callbacks must see busy until the committed result
+            # has reconciled the widget, saved text and undo history.
+            self._close_writing_dialog()
+            next_job = self._writing_job_continuation(job)
+        finally:
+            self._writing_delivering = False
+            self._writing_busy = False
+        if next_job is not None:
+            self._run_writing_job(*next_job)
+        elif self._writing_deferred_refresh and not self._writing_closed:
+            changed = self._writing_deferred_refresh
+            self._writing_deferred_refresh = set()
+            self._refresh_writing_rows_after_external_change(changed)
+
+    def _writing_job_continuation(self, job):
+        """Entrega o resultado do trabalho ao seu callback; a falha vira aviso, e nao excecao."""
+        try:
+            result = job[0].result()
+        except VerbalPreviewCancelled:
+            if not self._writing_closed:
+                self.show_message("Prévia cancelada; nenhuma alteração foi feita.")
+        except Exception as error:
+            message = str(error) if isinstance(error, (WritingConflictError, ValueError)) else "Não foi possível concluir a operação. Nada foi alterado."
+            if not self._writing_closed:
+                messagebox.showwarning("Revisão linguística", message, parent=self.win)
+        else:
+            return job[1](result)
+        return None
 
     def _render_writing_result(self):
         if self._writing_result is None:
             return
         result = self._writing_result
         protected = protect_text(self.writing_request())
-        issues = tuple(issue for issue in result.issues
-                       if issue.state == "active" and issue.issue_id not in self._writing_ignored_once
-                       and not any(r.start < issue.end and issue.start < r.end for r in protected.ranges)
-                       and issue.category in self.writing_settings["visible_categories"]
-                       and (issue.category != "SPELLING" or self.writing_settings["spelling_enabled"])
-                       and issue.rule_id not in self.app.writing_session_rules
-                       and (issue.category != "SPELLING" or issue.original.casefold() not in
-                            {word.casefold() for word in self.app.writing_session_words}))
+        issues = tuple(issue for issue in result.issues if self._writing_issue_shown(issue, protected))
         self.writing_panel.set_snapshot(issues, AssistantStatus(
             "failed" if result.mode == "unavailable" else "ready", result.mode, result.diagnostic))
         selected = self.writing_panel.active_issue
         if selected is not None and selected.suggestions_state in {"pending", "partial"}:
             self.writing_controller.request_suggestions(selected)
-        for tag in ("spell_error", "writing_spelling", "writing_grammar"):
-            self.trans_text.tag_remove(tag, "1.0", tk.END)
+        self._clear_writing_tags()
+        self._tag_writing_issues(issues)
+
+    def _tag_writing_issues(self, issues):
         for issue in issues:
             tag = "writing_spelling" if issue.category == "SPELLING" else "writing_grammar"
             self.trans_text.tag_add(tag, self.writing_index(issue.start), self.writing_index(issue.end))
             if issue.category == "SPELLING":
                 self.trans_text.tag_add("spell_error", self.writing_index(issue.start), self.writing_index(issue.end))
+
+    def _writing_issue_shown(self, issue, protected):
+        """A marca passa pelo que a janela esconde: ignoradas, protegidas, categorias e sessao."""
+        if issue.state != "active" or issue.issue_id in self._writing_ignored_once:
+            return False
+        if _overlaps_protected(issue, protected):
+            return False
+        if issue.category not in self.writing_settings["visible_categories"]:
+            return False
+        if issue.rule_id in self.app.writing_session_rules:
+            return False
+        return issue.category != "SPELLING" or self._spelling_issue_shown(issue)
+
+    def _spelling_issue_shown(self, issue):
+        return bool(self.writing_settings["spelling_enabled"]) and (
+            issue.original.casefold() not in {word.casefold() for word in self.app.writing_session_words})
 
     def writing_index(self, offset):
         # Text's +Nc arithmetic counts code points even on Tcl builds whose
@@ -3604,25 +3677,19 @@ class TranslationEditor:
                 return filter_verbal_preview(preview, issue, request, self.writing_assistant,
                                              cancelled=cancel_event.is_set)
             return preview
+        def context_changed():
+            return (not self._valid_writing_issue(issue)
+                    or self.current["id"] != record_id or self.writing_request() != request
+                    or self.selected_source_file() != source_file
+                    or self.writing_glossary_terms(whole_book=True) != book_terms)
         def confirm(preview):
             if self._writing_closed:
                 return
-            if cancel_event and cancel_event.is_set():
-                self.show_message("Prévia cancelada; nenhuma alteração foi feita.")
-                return
-            if not preview.count:
-                self.show_message("Nenhuma ocorrência aplicável encontrada fora dos trechos protegidos.")
-                return
-            if not messagebox.askyesno("Aplicar todas iguais neste livro",
-                    f"Substituir {preview.count} ocorrência(s) em {len(preview.rows)} tradução(ões) de {os.path.basename(source_file)}?\n\n"
-                    "O rascunho da linha aberta será incluído. O lote poderá ser desfeito em uma única ação.", parent=self.win):
+            if not self._confirm_identical_preview(preview, source_file, cancel_event):
                 return
             if self._writing_closed:
                 return
-            if (not self._valid_writing_issue(issue)
-                    or self.current["id"] != record_id or self.writing_request() != request
-                    or self.selected_source_file() != source_file
-                    or self.writing_glossary_terms(whole_book=True) != book_terms):
+            if context_changed():
                 self.show_message("O contexto mudou; crie uma nova prévia.")
                 return
             ids = {row.comment_id for row in preview.rows}
@@ -3670,6 +3737,18 @@ class TranslationEditor:
             self._run_writing_job(work, confirm, cancel_event)
         else:
             self._run_writing_job(work, confirm)
+
+    def _confirm_identical_preview(self, preview, source_file, cancel_event):
+        """A previa do lote tem o que aplicar, e o usuario aceitou."""
+        if cancel_event and cancel_event.is_set():
+            self.show_message("Prévia cancelada; nenhuma alteração foi feita.")
+            return False
+        if not preview.count:
+            self.show_message("Nenhuma ocorrência aplicável encontrada fora dos trechos protegidos.")
+            return False
+        return messagebox.askyesno("Aplicar todas iguais neste livro",
+                f"Substituir {preview.count} ocorrência(s) em {len(preview.rows)} tradução(ões) de {os.path.basename(source_file)}?\n\n"
+                "O rascunho da linha aberta será incluído. O lote poderá ser desfeito em uma única ação.", parent=self.win)
 
     def _other_writing_drafts(self, ids):
         return any(editor is not self and not editor._writing_closed
@@ -3732,14 +3811,11 @@ class TranslationEditor:
             self.show_message("Nenhum lote deste livro para desfazer.")
             return
         same_row = self.current["id"] == entry["record_id"]
-        native = (same_row and entry["window"] is self._writing_window_token
-                  and entry["native_token"] is not None
-                  and entry["native_token"] in self._writing_history.undo + self._writing_history.redo)
+        native = self._bulk_in_native_history(entry, same_row)
         if native and self._writing_history.undo_token is not entry["native_token"]:
             self.show_message("Há edições posteriores abertas. Desfaça-as primeiro.")
             return
-        if self._other_writing_drafts(entry["ids"]) or (self.current["id"] in entry["ids"]
-                and self.state.dirty and (not same_row or self.draft_text() != entry["after"])):
+        if self._bulk_has_later_drafts(entry, same_row):
             self.show_message("Há edições posteriores abertas. Desfaça ou salve-as primeiro.")
             return
         db_path = self.app.output_db
@@ -3750,6 +3826,15 @@ class TranslationEditor:
             with closing(initialize_database(db_path)) as conn:
                 undo_identical_replacements(conn, entry["operation"])
                 return conn.execute("SELECT translated_comment, writing_revision FROM comments WHERE id = ?", (row_id,)).fetchone()
+        def restore_open_row(text, revision):
+            context_matches = self._writing_context_matches(request, key[1], db_path)
+            use_native = (native and context_matches
+                          and self._writing_history.undo_token is entry["native_token"])
+            if use_native:
+                use_native = self._undo_bulk_natively(entry["native_token"])
+            self._writing_committed(text, revision, preserve_widget=use_native or not context_matches)
+            if same_row and not use_native and context_matches and entry["before"] != text:
+                self.set_translation_text(entry["before"], mark_dirty=True)
         def undone(result):
             self.app.writing_bulk_undo[key].pop()
             if self._writing_closed:
@@ -3757,31 +3842,42 @@ class TranslationEditor:
             if entry["native_token"] is not None:
                 self._writing_undone_tokens.add(entry["native_token"])
             if result and row_id in entry["ids"] and self.current["id"] == row_id:
-                text, revision = result
-                context_matches = (self.writing_request() == request
-                                   and self.selected_source_file() == key[1]
-                                   and os.path.abspath(self.app.output_db) == os.path.abspath(db_path))
-                use_native = (native and context_matches
-                              and self._writing_history.undo_token is entry["native_token"])
-                if use_native:
-                    self.state.loading = True
-                    self._writing_internal_undo_token = entry["native_token"]
-                    try:
-                        self.trans_text.edit_undo()
-                        self.trans_text.edit_modified(False)
-                    except tk.TclError:
-                        use_native = False
-                    finally:
-                        self._writing_internal_undo_token = None
-                        self.state.loading = False
-                self._writing_committed(text, revision, preserve_widget=use_native or not context_matches)
-                if same_row and not use_native and context_matches and entry["before"] != text:
-                    self.set_translation_text(entry["before"], mark_dirty=True)
+                restore_open_row(*result)
             else:
                 self._reload_writing_rows()
             self._refresh_other_writing_rows(entry["ids"])
             self.show_message("Lote desfeito integralmente.")
         self._run_writing_job(work, undone)
+
+    def _bulk_in_native_history(self, entry, same_row):
+        """O lote ainda esta na pilha de desfazer do proprio widget desta janela."""
+        return (same_row and entry["window"] is self._writing_window_token
+                and entry["native_token"] is not None
+                and entry["native_token"] in self._writing_history.undo + self._writing_history.redo)
+
+    def _bulk_has_later_drafts(self, entry, same_row):
+        return self._other_writing_drafts(entry["ids"]) or (
+            self.current["id"] in entry["ids"] and self.state.dirty
+            and (not same_row or self.draft_text() != entry["after"]))
+
+    def _writing_context_matches(self, request, source_file, db_path):
+        return (self.writing_request() == request
+                and self.selected_source_file() == source_file
+                and os.path.abspath(self.app.output_db) == os.path.abspath(db_path))
+
+    def _undo_bulk_natively(self, token):
+        """Desfaz o lote pelo Ctrl+Z do widget; `False` se o Tk recusar."""
+        self.state.loading = True
+        self._writing_internal_undo_token = token
+        try:
+            self.trans_text.edit_undo()
+            self.trans_text.edit_modified(False)
+        except tk.TclError:
+            return False
+        finally:
+            self._writing_internal_undo_token = None
+            self.state.loading = False
+        return True
 
     def shutdown_writing(self):
         if self._writing_closed:
@@ -4108,41 +4204,46 @@ class TranslationEditor:
         if not isinstance(bookmark, dict) or not isinstance(bookmark.get("view"), dict):
             self.show_message("Não há ponto de revisão guardado")
             return False
-        view = bookmark["view"]
-        valid = (bookmark.get("db") == os.path.normcase(os.path.abspath(str(self.app.output_db))) and
-                 isinstance(bookmark.get("file"), str) and isinstance(bookmark.get("identity"), str) and
-                 type(view.get("id")) is int and view["id"] > 0 and
-                 type(view.get("page")) is int and view["page"] >= 0 and
-                 isinstance(view.get("search"), str) and isinstance(view.get("file"), str) and
-                 view.get("mode") in self.search_mode_segment.cget("values") and
-                 view.get("status") in self.status_segment.cget("values") and
-                 view.get("source") in self.source_menu.cget("values") and
-                 isinstance(view.get("target"), str) and view["target"] in LANGUAGE_NAMES)
-        if not valid:
+        choices = (self.search_mode_segment.cget("values"), self.status_segment.cget("values"),
+                   self.source_menu.cget("values"))
+        db = os.path.normcase(os.path.abspath(str(self.app.output_db)))
+        if not review_bookmark_valid(bookmark, db, choices, LANGUAGE_NAMES):
             self.show_message("Ponto de revisão incompatível com este banco")
             return False
-        restored_session = None
-        if "session" in bookmark:
-            try:
-                restored_session = ReviewSession.from_snapshot(bookmark["session"])
-            except ValueError:
-                self.show_message("A sessão guardada é inválida; ponto não retomado")
-                return False
-        anchors = bookmark.get("session_identities")
-        if restored_session is not None and "session_identities" in bookmark:
-            hashes = anchors.get("hashes") if isinstance(anchors, dict) else None
-            if (not isinstance(anchors, dict) or type(anchors.get("version")) is not int or
-                    anchors["version"] != 1 or not isinstance(hashes, list) or
-                    len(hashes) != restored_session.count or
-                    any(not isinstance(item, str) or len(item) != 64 or
-                        any(char not in "0123456789abcdef" for char in item) for item in hashes)):
-                self.show_message("Identidades da sessão inválidas; ponto não retomado")
-                return False
+        loaded = self._load_bookmark_session(bookmark)
+        if loaded is None:
+            return False
+        restored_session, hashes = loaded
+        if not self._bookmark_row_matches(bookmark, restored_session, hashes):
+            return False
+        if not self._confirm_bookmark_session(restored_session, "session_identities" in bookmark):
+            return False
+        return self._resume_bookmark(bookmark, restored_session)
+
+    def _load_bookmark_session(self, bookmark):
+        """A sessao do ponto e as identidades que a conferem; `None` (ja avisado) se nao servem."""
+        if "session" not in bookmark:
+            return None, None
+        try:
+            restored_session = ReviewSession.from_snapshot(bookmark["session"])
+        except ValueError:
+            self.show_message("A sessão guardada é inválida; ponto não retomado")
+            return None
+        if "session_identities" not in bookmark:
+            return restored_session, None
+        hashes = review_bookmark_hashes(bookmark["session_identities"], restored_session.count)
+        if hashes is None:
+            self.show_message("Identidades da sessão inválidas; ponto não retomado")
+            return None
+        return restored_session, hashes
+
+    def _bookmark_row_matches(self, bookmark, restored_session, hashes):
+        """A linha do ponto ainda e a mesma traducao, e os itens contados nao mudaram."""
         try:
             with closing(open_database_readonly(self.app.output_db)) as conn:
                 conn.execute("BEGIN")
-                row = fetch_translation_by_id(conn.cursor(), view["id"])
-                if restored_session is not None and "session_identities" in bookmark:
+                row = fetch_translation_by_id(conn.cursor(), bookmark["view"]["id"])
+                if hashes is not None:
                     actual = session_identity_hashes(conn.cursor(), restored_session.snapshot()["verified_ids"])
                     if actual != hashes:
                         self.show_message("Itens contados mudaram no banco; ponto não retomado")
@@ -4150,25 +4251,29 @@ class TranslationEditor:
         except (sqlite3.Error, ValueError):
             self.show_message("Não foi possível conferir os itens contados; ponto não retomado")
             return False
-        identity = "\0".join(((row[0] or ""), (row[5] or ""), (row[6] or ""))) if row else ""
-        if not row or hashlib.sha256(identity.encode("utf-8")).hexdigest() != bookmark["identity"]:
+        if not row or row_identity_hash(row[0], row[5], row[6]) != bookmark["identity"]:
             self.show_message("A tradução guardada não está mais disponível")
             return False
-        if (restored_session is not None and restored_session.count and
-                "session_identities" not in bookmark and
+        return True
+
+    def _confirm_bookmark_session(self, restored_session, has_identities):
+        if restored_session is None:
+            return True
+        if (restored_session.count and not has_identities and
                 not messagebox.askyesno("Ponto antigo",
                     "Este ponto não registra a identidade dos itens já contados. "
                     "Eles podem ter mudado ou sido reutilizados. Retomar mesmo assim?", parent=self.win)):
             return False
-        if (restored_session is not None and self.review_session.goal is not None and
-                restored_session.snapshot() != self.review_session.snapshot() and
-                not messagebox.askyesno("Retomar sessão de revisão",
+        return (self.review_session.goal is None or
+                restored_session.snapshot() == self.review_session.snapshot() or
+                messagebox.askyesno("Retomar sessão de revisão",
                     "Substituir a meta e o progresso desta janela pelos do ponto guardado?",
-                    parent=self.win)):
-            return False
+                    parent=self.win))
+
+    def _resume_bookmark(self, bookmark, restored_session):
         self.save_changes()
         previous = self.current_view()
-        if not self.restore_view(view, bookmark_file=bookmark["file"]):
+        if not self.restore_view(bookmark["view"], bookmark_file=bookmark["file"]):
             self.restore_view(previous)
             self.show_message("O ponto guardado não está mais no filtro")
             return False
@@ -4663,22 +4768,9 @@ class TranslationEditor:
             if index is None or not (0 <= index < len(self.state.rows)):
                 return
             comment_id = self.state.rows[index][0]
-        with closing(initialize_database(self.app.output_db)) as conn:
-            cur = conn.cursor()
-            row = fetch_translation_by_id(cur, comment_id)
-            revision_row = cur.execute("SELECT writing_revision FROM comments WHERE id = ?", (comment_id,)).fetchone()
-            # Na MESMA conexao da linha: sao duas consultas indexadas por id, e
-            # abrir o banco de novo custaria mais do que as duas juntas.
-            ocorrencias, total_ocorrencias = fetch_comment_occurrences(
-                cur,
-                comment_id,
-                limit=OCCURRENCE_PREVIEW_LIMIT,
-                preferred_file=self.selected_source_file(),
-            )
-            status_revisao, nota_revisao = fetch_review_status_by_id(cur, comment_id)
-            fen = fetch_occurrence_fen(
-                cur, comment_id, preferred_file=self.selected_source_file()
-            )
+        row, revision_row, ocorrencias, total_ocorrencias, status_revisao, nota_revisao, fen = (
+            self._fetch_item(comment_id)
+        )
 
         if row is None:
             return
@@ -4695,6 +4787,29 @@ class TranslationEditor:
             total_ocorrencias,
         )
 
+        self._set_current_row(comment_id, row, revision_row)
+        self.set_current_history(row)
+
+        self.orig_text.configure(state="normal")
+        self.orig_text.delete("1.0", tk.END)
+        self.orig_text.insert("1.0", self.current["orig"])
+        self.orig_text.configure(state="disabled")
+
+        self._show_loaded_translation(comment_id)
+
+        # DEPOIS de carregar, e nao antes. `select_index` pinta a selecao — o que
+        # ja atualiza o rotulo — e so entao chama este metodo; sem esta segunda
+        # chamada o rotulo anuncia o par da linha ANTERIOR, que e o pior tipo de
+        # informacao errada porque parece certa.
+        self.update_selection_label()
+        # Os botoes de status acordam AQUI, e nao no `update_review_status_label`
+        # de cima: la o `current["id"]` ainda e o da linha anterior (o rotulo e
+        # pintado antes de o id ser trocado), e a primeira linha carregada
+        # ficaria com os botoes dormindo.
+        self.update_review_status_buttons()
+        self.request_similar()
+
+    def _set_current_row(self, comment_id, row, revision_row):
         orig, trans = row[0], row[1]
         self.current["id"] = comment_id
         self.current["writing_revision"] = revision_row[0] if revision_row else 0
@@ -4710,13 +4825,28 @@ class TranslationEditor:
         # mantem a avaliacao de qualidade da tela igual a da coluna materializada
         # se algum dia a lista misturar destinos (garantia R6).
         self.current["target_language"] = row[6] if len(row) > 6 else self.lang
-        self.set_current_history(row)
 
-        self.orig_text.configure(state="normal")
-        self.orig_text.delete("1.0", tk.END)
-        self.orig_text.insert("1.0", self.current["orig"])
-        self.orig_text.configure(state="disabled")
+    def _fetch_item(self, comment_id):
+        with closing(initialize_database(self.app.output_db)) as conn:
+            cur = conn.cursor()
+            row = fetch_translation_by_id(cur, comment_id)
+            revision_row = cur.execute("SELECT writing_revision FROM comments WHERE id = ?", (comment_id,)).fetchone()
+            # Na MESMA conexao da linha: sao duas consultas indexadas por id, e
+            # abrir o banco de novo custaria mais do que as duas juntas.
+            ocorrencias, total_ocorrencias = fetch_comment_occurrences(
+                cur,
+                comment_id,
+                limit=OCCURRENCE_PREVIEW_LIMIT,
+                preferred_file=self.selected_source_file(),
+            )
+            status_revisao, nota_revisao = fetch_review_status_by_id(cur, comment_id)
+            fen = fetch_occurrence_fen(
+                cur, comment_id, preferred_file=self.selected_source_file()
+            )
+        return row, revision_row, ocorrencias, total_ocorrencias, status_revisao, nota_revisao, fen
 
+    def _show_loaded_translation(self, comment_id):
+        """Poe no editor o rascunho guardado, a sugestao das regras automaticas ou a traducao."""
         draft = get_editor_draft(
             self.settings,
             self.app.output_db,
@@ -4747,18 +4877,6 @@ class TranslationEditor:
                 text_color=MUTED_TEXT_COLOR,
             )
             self.show_message("Rascunho restaurado")
-
-        # DEPOIS de carregar, e nao antes. `select_index` pinta a selecao — o que
-        # ja atualiza o rotulo — e so entao chama este metodo; sem esta segunda
-        # chamada o rotulo anuncia o par da linha ANTERIOR, que e o pior tipo de
-        # informacao errada porque parece certa.
-        self.update_selection_label()
-        # Os botoes de status acordam AQUI, e nao no `update_review_status_label`
-        # de cima: la o `current["id"]` ainda e o da linha anterior (o rotulo e
-        # pintado antes de o id ser trocado), e a primeira linha carregada
-        # ficaria com os botoes dormindo.
-        self.update_review_status_buttons()
-        self.request_similar()
 
     def update_current_row_cache(self, verified=None):
         index = self.get_index()
@@ -4866,10 +4984,33 @@ class TranslationEditor:
         # item veio fechar (ROADMAP 22.11).
         if silent and not mark_verified and self.current["auto_only"] and not nota_mudou:
             return
+        return self._store_current(nova_nota, nota_mudou, silent, mark_verified)
 
+    def _store_current(self, nova_nota, nota_mudou, silent, mark_verified):
+        """Grava a linha aberta e acerta a lista; devolve quantas outras a verificacao propagou."""
         new_trans = self.trans_text.get("1.0", tk.END).rstrip("\n")
+        updated_row, propagation_candidates = self._write_current_row(
+            new_trans, nova_nota, nota_mudou, mark_verified
+        )
 
-        updated_row = None
+        if mark_verified and updated_row is not None:
+            self.review_session.record_verification(self.current["id"])
+
+        # A pergunta vem com a conexao JA fechada e a transacao comitada
+        # (garantia C3): um dialogo modal aberto sobre uma transacao de escrita
+        # seguraria o banco enquanto ninguem clica, e o "Salvar" do worker
+        # esperaria o `busy_timeout` inteiro. O que ficou gravado ate aqui e o que
+        # o usuario pediu — a propagacao e uma segunda decisao.
+        propagated_rows = self.confirm_and_propagate(new_trans, propagation_candidates)
+
+        self._mark_current_saved(new_trans, nova_nota, updated_row)
+        if mark_verified and propagated_rows:
+            self._reselect_after_propagation(propagated_rows, silent)
+            return propagated_rows
+        self._refresh_list_after_save(silent, mark_verified)
+        return None
+
+    def _write_current_row(self, new_trans, nova_nota, nota_mudou, mark_verified):
         propagation_candidates = []
         with closing(initialize_database(self.app.output_db)) as conn:
             cur = conn.cursor()
@@ -4898,17 +5039,9 @@ class TranslationEditor:
             updated_row = fetch_translation_by_id(cur, self.current["id"])
             self.current["writing_revision"] = cur.execute("SELECT writing_revision FROM comments WHERE id = ?", (self.current["id"],)).fetchone()[0]
             conn.commit()
+        return updated_row, propagation_candidates
 
-        if mark_verified and updated_row is not None:
-            self.review_session.record_verification(self.current["id"])
-
-        # A pergunta vem com a conexao JA fechada e a transacao comitada
-        # (garantia C3): um dialogo modal aberto sobre uma transacao de escrita
-        # seguraria o banco enquanto ninguem clica, e o "Salvar" do worker
-        # esperaria o `busy_timeout` inteiro. O que ficou gravado ate aqui e o que
-        # o usuario pediu — a propagacao e uma segunda decisao.
-        propagated_rows = self.confirm_and_propagate(new_trans, propagation_candidates)
-
+    def _mark_current_saved(self, new_trans, nova_nota, updated_row):
         self.current["trans"] = new_trans
         self.current["saved_trans"] = new_trans
         self.current["reviewer_note"] = nova_nota
@@ -4921,68 +5054,71 @@ class TranslationEditor:
         except tk.TclError:
             pass
         self.set_dirty(False)
-        if mark_verified and propagated_rows:
-            idx = self.get_index()
-            self.reload_rows()
-            if self.state.rows:
-                # Verificar propaga para as traducoes iguais, entao a lista
-                # inteira pode ter mudado de tamanho. A linha atual continua
-                # sendo a certa; a posicao dela, nao.
-                self.select_index(
-                    row_index_for_id(self.state.rows, self.current["id"], fallback=idx or 0)
-                )
-            else:
-                self.clear_current()
-            if not silent:
-                self.show_message(
-                    f"Tradução salva e verificada; {propagated_rows} outro(s) "
-                    f"original(is) também verificado(s)"
-                )
-            return propagated_rows
 
-        index = self.get_index()
-        old_warning = False
-        new_warning = False
-        if index is not None and 0 <= index < len(self.state.rows):
-            old_verified = self.state.rows[index][3] if len(self.state.rows[index]) > 3 else 0
-            # "qa" conta avisos PENDENTES (F28): verificar uma linha com aviso
-            # a tira da fila tanto quanto corrigir o aviso.
-            old_warning = row_has_quality_warning(self.state.rows[index]) and old_verified != 1
-            verified = 1 if mark_verified else old_verified
-            self.update_current_row_cache(verified)
-            new_warning = row_has_quality_warning(self.state.rows[index]) and verified != 1
-            if old_warning != new_warning:
-                if new_warning:
-                    self.state.status_counts["qa"] += 1
-                else:
-                    self.state.status_counts["qa"] = max(0, self.state.status_counts["qa"] - 1)
-                self.update_counts_label()
-            if mark_verified and old_verified != 1:
-                self.state.status_counts["pending"] = max(0, self.state.status_counts["pending"] - 1)
-                self.state.status_counts["verified"] += 1
-                self.update_counts_label()
+    def _reselect_after_propagation(self, propagated_rows, silent):
+        idx = self.get_index()
+        self.reload_rows()
+        if self.state.rows:
+            # Verificar propaga para as traducoes iguais, entao a lista
+            # inteira pode ter mudado de tamanho. A linha atual continua
+            # sendo a certa; a posicao dela, nao.
+            self.select_index(
+                row_index_for_id(self.state.rows, self.current["id"], fallback=idx or 0)
+            )
+        else:
+            self.clear_current()
+        if not silent:
+            self.show_message(
+                f"Tradução salva e verificada; {propagated_rows} outro(s) "
+                f"original(is) também verificado(s)"
+            )
+
+    def _refresh_list_after_save(self, silent, mark_verified):
+        old_warning, new_warning = self._recount_saved_row(mark_verified)
 
         if self.qa_filter_active() and old_warning and not new_warning:
-            idx = self.get_index()
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(0 if idx is None else min(idx, len(self.state.rows) - 1))
-            else:
-                self.clear_current()
+            self._reload_and_reselect(self.get_index())
 
         if mark_verified and self.selected_status_filter() == "pending":
-            idx = self.get_index()
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(0 if idx is None else min(idx, len(self.state.rows) - 1))
-            else:
-                self.clear_current()
+            self._reload_and_reselect(self.get_index())
 
         if not silent:
-            if mark_verified:
-                self.show_message("Tradução salva e verificada")
-            else:
-                self.show_message("Tradução salva")
+            self.show_message("Tradução salva e verificada" if mark_verified else "Tradução salva")
+
+    def _recount_saved_row(self, mark_verified):
+        """Atualiza a linha gravada na lista e os contadores; devolve o aviso antes e depois."""
+        index = self.get_index()
+        if index is None or not (0 <= index < len(self.state.rows)):
+            return False, False
+        old_verified = _row_verified(self.state.rows[index])
+        # "qa" conta avisos PENDENTES (F28): verificar uma linha com aviso
+        # a tira da fila tanto quanto corrigir o aviso.
+        old_warning = _pending_quality_warning(self.state.rows[index], old_verified)
+        verified = 1 if mark_verified else old_verified
+        self.update_current_row_cache(verified)
+        new_warning = _pending_quality_warning(self.state.rows[index], verified)
+        if old_warning != new_warning:
+            self._shift_qa_count(new_warning)
+        if mark_verified and old_verified != 1:
+            self.state.status_counts["pending"] = max(0, self.state.status_counts["pending"] - 1)
+            self.state.status_counts["verified"] += 1
+            self.update_counts_label()
+        return old_warning, new_warning
+
+    def _shift_qa_count(self, new_warning):
+        if new_warning:
+            self.state.status_counts["qa"] += 1
+        else:
+            self.state.status_counts["qa"] = max(0, self.state.status_counts["qa"] - 1)
+        self.update_counts_label()
+
+    def _reload_and_reselect(self, index):
+        """Recarrega a lista e fica na mesma posicao, limitada ao tamanho novo."""
+        self.reload_rows()
+        if self.state.rows:
+            self.select_index(0 if index is None else min(index, len(self.state.rows) - 1))
+        else:
+            self.clear_current()
 
     def index_after_save(self, comment_id, previous_index, delta=1):
         """Para onde ir depois de uma gravacao que pode ter encolhido a lista.
@@ -5027,24 +5163,26 @@ class TranslationEditor:
             index = 0
 
         new_index = self.index_after_save(current_id, index, delta)
-        if new_index is None:
+        if new_index is None or not self._open_list_position(new_index):
             self.show_message("Fim da lista")
-            return
 
+    def _open_list_position(self, new_index):
+        """Abre a linha `new_index`, atravessando para a pagina vizinha; `False` no fim da lista."""
         if 0 <= new_index < len(self.state.rows):
             self.select_index(new_index)
         elif new_index < 0 and self.state.page_index > 0:
-            self.state.page_index -= 1
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(len(self.state.rows) - 1)
+            self._open_page_edge(self.state.page_index - 1, last=True)
         elif new_index >= len(self.state.rows) and self.state.page_index + 1 < self.page_count():
-            self.state.page_index += 1
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(0)
+            self._open_page_edge(self.state.page_index + 1, last=False)
         else:
-            self.show_message("Fim da lista")
+            return False
+        return True
+
+    def _open_page_edge(self, page_index, *, last):
+        self.state.page_index = page_index
+        self.reload_rows()
+        if self.state.rows:
+            self.select_index(len(self.state.rows) - 1 if last else 0)
 
     def change_page(self, delta):
         if self._writing_action_blocked():
@@ -5240,29 +5378,24 @@ class TranslationEditor:
             self.frequent_warning_pending = False
             self.show_message(f"Não foi possível buscar avisos: {exc}")
 
-        def done(result):
-            self.frequent_warning_pending = False
-            if (self.current["id"] != current_id or self.lang != language or
+        def review_changed():
+            return (self.current["id"] != current_id or self.lang != language or
                     self.list_filters() != filters or self.selected_status_filter() != status or
                     self.state.dirty or self.trans_text.get("1.0", tk.END) != initial_text or
-                    self.reviewer_note_text.get() != initial_note):
+                    self.reviewer_note_text.get() != initial_note)
+
+        def done(result):
+            self.frequent_warning_pending = False
+            if review_changed():
                 self.show_message("A revisão mudou durante a busca; tente novamente")
                 return
             if result is None:
                 self.show_message("Nenhum outro aviso QA pendente nos filtros atuais")
                 return
             target_id, frequency = result
-            try:
-                with closing(open_database_readonly(db_path)) as conn:
-                    eligible = conn.execute(
-                        "SELECT 1 FROM comments WHERE id = ? AND verified <> 1 AND quality_warning = 1",
-                        (target_id,),
-                    ).fetchone()
-            except sqlite3.Error as exc:
-                self.show_message(f"Não foi possível conferir o aviso: {exc}")
-                return
-            if not eligible:
-                self.show_message("O aviso mudou durante a busca; tente novamente")
+            problem = self._pending_warning_problem(db_path, target_id)
+            if problem:
+                self.show_message(problem)
                 return
             self.remember_position()
             if not self.jump_to_id(target_id):
@@ -5273,6 +5406,20 @@ class TranslationEditor:
 
         run_with_progress(self.win, "Buscar aviso frequente", work, on_success=done,
                           on_error=failed, on_cancel=canceled, message="Consultando avisos e ocorrências...")
+
+    def _pending_warning_problem(self, db_path, target_id):
+        """Por que o aviso achado pela busca nao serve mais; `None` se ainda serve."""
+        try:
+            with closing(open_database_readonly(db_path)) as conn:
+                eligible = conn.execute(
+                    "SELECT 1 FROM comments WHERE id = ? AND verified <> 1 AND quality_warning = 1",
+                    (target_id,),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            return f"Não foi possível conferir o aviso: {exc}"
+        if not eligible:
+            return "O aviso mudou durante a busca; tente novamente"
+        return None
 
     def go_to_next_quality_warning(self):
         if self._writing_action_blocked():
@@ -5299,29 +5446,33 @@ class TranslationEditor:
             start_offset = 0
 
         if self.qa_filter_active():
-            # Todas as linhas do filtro ja tem aviso: basta ir para a proxima.
-            target_offset = start_offset
-            self.state.page_index = page_of_offset(target_offset, PAGE_SIZE)
-            self.reload_rows()
-            # `state.rows` vem de um reload novo e pode ser menor que a pagina
-            # anterior
-            # (o worker de traducao escreve no mesmo banco), entao o indice
-            # precisa ser limitado antes de indexar a lista.
-            local_index = local_index_for_offset(target_offset, PAGE_SIZE, len(self.state.rows))
-            if local_index is not None:
-                self.select_index(local_index)
-                # `row_quality_warnings`, e nao `evaluate_translation_quality`: a
-                # primeira le o par das proprias posicoes 7 e 8 da linha. Sem o
-                # par, uma linha marcada SO por terminologia devolvia lista vazia
-                # aqui — o F7 parava nela (ela esta na lista pela coluna) e ficava
-                # mudo sobre o motivo. E o ramo sem filtro, logo abaixo, sempre
-                # acertou: ele passa por `find_first_quality_warning`, que usa a
-                # mesma funcao (garantia Q3, ROADMAP 22.2).
-                warnings = row_quality_warnings(self.state.rows[local_index])
-                if warnings:
-                    self.show_message("Aviso QA: " + warnings[0])
-            return
+            self._open_qa_filter_offset(start_offset)
+        else:
+            self._open_next_warning_from(start_offset, total)
 
+    def _open_qa_filter_offset(self, target_offset):
+        # Todas as linhas do filtro ja tem aviso: basta ir para a proxima.
+        self.state.page_index = page_of_offset(target_offset, PAGE_SIZE)
+        self.reload_rows()
+        # `state.rows` vem de um reload novo e pode ser menor que a pagina
+        # anterior
+        # (o worker de traducao escreve no mesmo banco), entao o indice
+        # precisa ser limitado antes de indexar a lista.
+        local_index = local_index_for_offset(target_offset, PAGE_SIZE, len(self.state.rows))
+        if local_index is not None:
+            self.select_index(local_index)
+            # `row_quality_warnings`, e nao `evaluate_translation_quality`: a
+            # primeira le o par das proprias posicoes 7 e 8 da linha. Sem o
+            # par, uma linha marcada SO por terminologia devolvia lista vazia
+            # aqui — o F7 parava nela (ela esta na lista pela coluna) e ficava
+            # mudo sobre o motivo. E o ramo sem filtro, logo abaixo, sempre
+            # acertou: ele passa por `find_first_quality_warning`, que usa a
+            # mesma funcao (garantia Q3, ROADMAP 22.2).
+            warnings = row_quality_warnings(self.state.rows[local_index])
+            if warnings:
+                self.show_message("Aviso QA: " + warnings[0])
+
+    def _open_next_warning_from(self, start_offset, total):
         found = self.find_quality_warning_offset(start_offset, total)
         if found is None and start_offset > 0:
             found = self.find_quality_warning_offset(0, start_offset)
@@ -5391,10 +5542,7 @@ class TranslationEditor:
 
         if self.selected_status_filter() == "pending":
             if propagated:
-                self.show_message(
-                    f"Verificada; {propagated} outro(s) original(is) também "
-                    f"verificado(s)"
-                )
+                self.show_message(_verified_message(propagated))
             else:
                 self.show_message("Marcada como verificada" if self.current["id"] else "Sem traduções pendentes")
             return
@@ -5403,27 +5551,10 @@ class TranslationEditor:
         # proxima" nasceu aqui e agora vive em `index_after_save`, que e onde o
         # `navigate` e o F7 tambem a leem (garantia F15).
         new_index = self.index_after_save(current_id, index, 1)
-        if new_index is None:
+        if new_index is None or not self._open_list_position(new_index):
             self.show_message("Fim da lista")
             return
-
-        if 0 <= new_index < len(self.state.rows):
-            self.select_index(new_index)
-        elif new_index >= len(self.state.rows) and self.state.page_index + 1 < self.page_count():
-            self.state.page_index += 1
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(0)
-        else:
-            self.show_message("Fim da lista")
-            return
-
-        if propagated:
-            self.show_message(
-                f"Verificada; {propagated} outro(s) original(is) também verificado(s)"
-            )
-        else:
-            self.show_message("Marcada como verificada")
+        self.show_message(_verified_message(propagated))
 
     def mark_pending(self):
         if self._writing_action_blocked():
@@ -5443,20 +5574,19 @@ class TranslationEditor:
 
         index = self.get_index()
         if self.selected_status_filter() == "verified":
-            self.reload_rows()
-            if self.state.rows:
-                self.select_index(0 if index is None else min(index, len(self.state.rows) - 1))
-            else:
-                self.clear_current()
+            self._reload_and_reselect(index)
         elif index is not None and 0 <= index < len(self.state.rows):
-            old_verified = self.state.rows[index][3] if len(self.state.rows[index]) > 3 else 0
-            self.update_current_row_cache(0)
-            if old_verified == 1:
-                self.state.status_counts["verified"] = max(0, self.state.status_counts["verified"] - 1)
-                self.state.status_counts["pending"] += 1
-                self.update_counts_label()
+            self._uncount_verified_row(index)
 
         self.show_message("Marcada como pendente")
+
+    def _uncount_verified_row(self, index):
+        old_verified = _row_verified(self.state.rows[index])
+        self.update_current_row_cache(0)
+        if old_verified == 1:
+            self.state.status_counts["verified"] = max(0, self.state.status_counts["verified"] - 1)
+            self.state.status_counts["pending"] += 1
+            self.update_counts_label()
 
     def verify_selected_rows(self):
         """Marca como verificadas as linhas selecionadas (ROADMAP 19, item 9).

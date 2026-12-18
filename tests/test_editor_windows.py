@@ -2326,6 +2326,28 @@ class BulkVerificationConfirmationTests(EditorWindowTestCase):
 
         self.assertEqual(self.estados(), {"Draw.": 1, "Checkmate.": 0})
 
+    def test_an_explicit_save_reports_the_propagation_and_keeps_the_row_open(self):
+        self.dialogs.askyesno_result = True
+        self.abrir_o_draw()
+        messages = []
+        self.editor.show_message = messages.append
+        self.assertEqual(self.editor.save_changes(silent=False, mark_verified=True), 1)
+        self.assertEqual(messages, ["Tradução salva e verificada; 1 outro(s) original(is) também verificado(s)"])
+        self.assertEqual(self.editor.current["orig"], "Draw.")
+
+    def test_propagation_that_empties_the_pending_list_closes_the_row(self):
+        self.dialogs.askyesno_result = True
+        self.editor.status_segment.set("Pendentes")
+        self.editor.toggle_filter()
+        self.pump()
+        self.abrir_o_draw()
+        messages = []
+        self.editor.show_message = messages.append
+        self.assertEqual(self.editor.save_changes(mark_verified=True), 1)
+        self.assertEqual(self.editor.state.rows, [])
+        self.assertFalse(self.editor.current["id"])
+        self.assertEqual(messages, [])
+
     def test_a_translation_without_twins_asks_nothing(self):
         """A pergunta so aparece quando ha consequencia: um dialogo por
         verificacao viraria ruido e seria clicado no automatico."""
@@ -4517,6 +4539,144 @@ class NavigationAfterASaveThatShrinksTheListTests(EditorWindowTestCase):
         self.assertEqual(self.editor.current["orig"], "BBB aviso dois")
 
 
+class PageCrossingNavigationTests(EditorWindowTestCase):
+    """Andar, verificar e desmarcar atravessam a pagina e param no fim da lista."""
+
+    module = edit_window
+
+    LINHAS = ["Primeiro lance", "Segundo lance", "Terceiro lance"]
+
+    def setUp(self):
+        super().setUp()
+        with closing(initialize_database(self.db_path)) as conn:
+            for texto in self.LINHAS:
+                save_translation(conn.cursor(), texto, "Tradução de " + texto.lower(), "pt", "en")
+            conn.commit()
+        patcher = unittest.mock.patch.object(edit_window, "PAGE_SIZE", 2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.messages = []
+        self.editor.show_message = self.messages.append
+
+    def where(self):
+        return self.editor.state.page_index, self.editor.current["orig"]
+
+    def test_next_and_previous_cross_the_page_and_stop_at_the_ends(self):
+        self.editor.navigate(-1)
+        self.assertEqual((self.where(), self.messages), ((0, "Primeiro lance"), ["Fim da lista"]))
+        self.editor.navigate(1)
+        self.editor.navigate(1)
+        self.assertEqual(self.where(), (1, "Terceiro lance"))
+        self.editor.navigate(1)
+        self.assertEqual((self.where(), self.messages[-1]), ((1, "Terceiro lance"), "Fim da lista"))
+        self.editor.navigate(-1)
+        self.assertEqual(self.where(), (0, "Segundo lance"))
+        self.assertEqual(self.messages, ["Fim da lista", "Fim da lista"])
+
+    def test_verify_and_next_crosses_the_page_and_says_when_the_list_ended(self):
+        self.editor.select_index(1)
+        self.editor.mark_and_next()
+        self.assertEqual((self.where(), self.messages), ((1, "Terceiro lance"), ["Marcada como verificada"]))
+        self.editor.mark_and_next()
+        self.assertEqual((self.where(), self.messages[-1]), ((1, "Terceiro lance"), "Fim da lista"))
+        self.assertEqual(self.editor.state.status_counts["verified"], 2)
+
+    def test_marking_pending_updates_the_counts_or_leaves_the_verified_filter(self):
+        self.editor.mark_and_next()
+        self.editor.select_index(0)
+        self.assertEqual(self.editor.state.status_counts["verified"], 1)
+        self.editor.mark_pending()
+        self.assertEqual((self.editor.state.status_counts["verified"], self.editor.state.status_counts["pending"]),
+                         (0, 3))
+        self.assertEqual(self.editor.state.rows[0][3], 0)
+        self.editor.mark_pending()
+        self.assertEqual(self.editor.state.status_counts["pending"], 3)
+
+        self.editor.select_index(0)
+        self.editor.mark_and_next()
+        self.editor.select_index(1)
+        self.editor.mark_and_next()
+        self.editor.status_segment.set("Verificadas")
+        self.editor.toggle_filter()
+        self.pump()
+        self.editor.select_index(1)
+        self.editor.mark_pending()
+        self.assertEqual([row[1] for row in self.editor.state.rows], ["Primeiro lance"])
+        self.assertEqual(self.where(), (0, "Primeiro lance"))
+        self.editor.mark_pending()
+        self.assertEqual(self.editor.state.rows, [])
+        self.assertEqual(self.messages[-1], "Marcada como pendente")
+
+    def test_verifying_in_the_pending_filter_takes_the_row_out(self):
+        self.editor.status_segment.set("Pendentes")
+        self.editor.toggle_filter()
+        self.pump()
+        self.editor.select_index(0)
+        self.editor.mark_and_next()
+        self.assertEqual((self.where(), self.messages), ((0, "Segundo lance"), ["Marcada como verificada"]))
+        self.editor.mark_and_next()
+        self.editor.mark_and_next()
+        self.assertEqual(self.editor.state.rows, [])
+        self.assertEqual(self.messages[-1], "Sem traduções pendentes")
+
+
+class LoadedTranslationSourceTests(EditorWindowTestCase):
+    """Abrir uma linha mostra o rascunho guardado, a sugestao automatica ou a traducao."""
+
+    module = edit_window
+
+    def setUp(self):
+        super().setUp()
+        with closing(initialize_database(self.db_path)) as conn:
+            save_translation(conn.cursor(), "The rook", "a torre", "pt", "en")
+            conn.commit()
+        self.editor = edit_window.open_translation_editor(self.app)
+        self.pump()
+        self.messages = []
+        self.editor.show_message = self.messages.append
+
+    def test_a_saved_draft_comes_back_marked_as_restored(self):
+        settings.set_editor_draft(self.editor.settings, self.app.output_db, self.editor.lang,
+                                  self.editor.current["id"], "a torre forte", "a torre",
+                                  updated_at="2026-12-31 23:59:00")
+        self.editor.load_item()
+        self.assertEqual(self.editor.draft_text(), "a torre forte")
+        self.assertEqual((self.editor.state.dirty, self.editor.current["auto_only"]), (True, False))
+        self.assertEqual(self.editor.draft_label.cget("text"), "Rascunho restaurado 31/12/2026 23:59:00")
+        self.assertEqual(self.messages, ["Rascunho restaurado"])
+
+    def test_automatic_rules_only_suggest_and_a_quiet_save_writes_nothing(self):
+        with unittest.mock.patch.object(edit_window, "apply_automatic_substitutions",
+                                        side_effect=lambda text, _rules: text.replace("torre", "Torre")):
+            self.editor.load_item()
+        self.assertEqual(self.editor.draft_text(), "a Torre")
+        self.assertEqual((self.editor.state.dirty, self.editor.current["auto_only"]), (True, True))
+        self.assertFalse(settings.load_settings().get("editor_drafts"))
+        self.editor.save_changes()
+        with closing(initialize_database(self.db_path)) as conn:
+            saved = conn.execute("SELECT translated_comment FROM comments").fetchone()[0]
+        self.assertEqual(saved, "a torre")
+        self.assertEqual(self.messages, [])
+
+    def test_a_plain_row_is_shown_clean(self):
+        self.editor.set_translation_text("outro texto", mark_dirty=True)
+        self.editor.load_item()
+        self.assertEqual(self.editor.draft_text(), "a torre")
+        self.assertEqual((self.editor.state.dirty, self.editor.current["auto_only"]), (False, False))
+
+    def test_saving_a_copy_of_the_original_counts_a_new_warning(self):
+        self.assertEqual(self.editor.state.status_counts["qa"], 0)
+        self.editor.set_translation_text("The rook", mark_dirty=True)
+        self.editor.save_changes(silent=False)
+        self.assertEqual(self.editor.state.status_counts["qa"], 1)
+        self.assertEqual(self.messages, ["Tradução salva"])
+        self.editor.set_translation_text("a torre", mark_dirty=True)
+        self.editor.save_changes(silent=False)
+        self.assertEqual(self.editor.state.status_counts["qa"], 0)
+
+
 class FlashDurationTests(unittest.TestCase):
     """A conta do tempo de tela e pura, e por isso e conferida sem abrir janela."""
 
@@ -5673,14 +5833,17 @@ class ListToolsPanelTests(EditorWindowTestCase):
         self.editor.source_menu.set("Inglês")
         self.editor.change_language_filter()
         self.pump()
-        self.assertIn("1 filtro", self.editor.list_tools_toggle.cget("text"))
+        self.assertEqual(self.editor.list_tools_toggle.cget("text"), "▸  Filtros e ações · 1 filtro")
 
         self.editor.row_checkboxes[0].toggle()
         self.editor.row_checkboxes[1].toggle()
         self.pump()
         texto = self.editor.list_tools_toggle.cget("text")
-        self.assertIn("2 marcadas", texto)
-        self.assertIn("1 filtro", texto)
+        self.assertEqual(texto, "▸  Filtros e ações · 1 filtro · 2 marcadas")
+        self.editor.row_checkboxes[1].toggle()
+        self.editor.list_tools_toggle.invoke()
+        self.pump()
+        self.assertEqual(self.editor.list_tools_toggle.cget("text"), "▾  Filtros e ações · 1 filtro · 1 marcada")
 
     def test_the_choice_is_remembered(self):
         self.editor.list_tools_toggle.invoke()
@@ -10267,6 +10430,87 @@ class WritingEditorTests(GuiTestCase):
         self.assertEqual(conn.execute("SELECT translated_comment FROM comments ORDER BY id").fetchall(), [("errao errao",), ("errao",)])
         conn.close()
 
+    def test_book_preview_that_is_cancelled_or_empty_changes_nothing(self):
+        from tradutor_pgn.verbal_agreement_bulk import VerbalPreviewCancelled
+        messages = []
+        self.editor.show_message = messages.append
+        empty = types.SimpleNamespace(count=0, rows=())
+        for outcome, expected in ((VerbalPreviewCancelled(), "Prévia cancelada; nenhuma alteração foi feita."),
+                                  (empty, "Nenhuma ocorrência aplicável encontrada fora dos trechos protegidos.")):
+            with self.subTest(expected):
+                messages.clear()
+                effect = {"side_effect": outcome} if isinstance(outcome, Exception) else {"return_value": outcome}
+                with unittest.mock.patch.object(edit_window, "preview_identical_replacements", **effect):
+                    self.editor.apply_all_identical(self.ready(), "erro")
+                    self.wait_for(lambda: not self.editor._writing_busy)
+                self.assertEqual(messages, [expected])
+                self.assertEqual(self.editor.draft_text(), "errao errao")
+                self.assertNotIn("askyesno", [call[0] for call in self.dialogs.calls])
+
+    def test_book_undo_waits_for_a_draft_open_in_another_window(self):
+        self.dialogs.askyesno_result = True
+        self.editor.apply_all_identical(self.ready(), "erro")
+        self.wait_for(lambda: not self.editor._writing_busy)
+        other = edit_window.TranslationEditor(self.app, source_file=self.book)
+        self.addCleanup(other.shutdown_writing)
+        other.set_translation_text("rascunho da outra janela", mark_dirty=True)
+        messages = []
+        self.editor.show_message = messages.append
+        self.editor.undo_writing_bulk()
+        self.assertEqual(messages, ["Há edições posteriores abertas. Desfaça ou salve-as primeiro."])
+        self.assertFalse(self.editor._writing_busy)
+        conn = initialize_database(self.db_path)
+        self.assertEqual(conn.execute("SELECT translated_comment FROM comments ORDER BY id").fetchall(),
+                         [("erro erro",), ("erro",)])
+        conn.close()
+
+    def test_render_hides_ignored_protected_hidden_and_session_issues(self):
+        editor = self.editor
+        self.ready()
+        editor.set_translation_text("errao Nf3 errao lance tempo", mark_dirty=True)
+        self.wait_for(lambda: editor.writing_panel.issues
+                      and editor.writing_panel.issues[0].text_version == editor.writing_version)
+        text, version = editor.draft_text(), editor.writing_version
+
+        def issue(category, start, rule="R", state="active"):
+            end = text.index(" ", start) if " " in text[start:] else len(text)
+            return WritingIssue("", rule, category, start, end, text[start:end], "m", "e", ("x",),
+                                "error", "test", version, state=state)
+
+        shown_spelling = issue("SPELLING", 0)
+        shown_grammar = issue("GRAMMAR", 16)
+        ignored = issue("SPELLING", 10)
+        issues = (shown_spelling, issue("GRAMMAR", 6), issue("SPELLING", 10, state="suppressed_by_glossary"),
+                  ignored, issue("PUNCTUATION", 0, rule="P"), issue("GRAMMAR", 22, rule="R_SESSION"),
+                  issue("SPELLING", 16), shown_grammar)
+        editor._writing_ignored_once.add(ignored.issue_id)
+        self.app.writing_session_rules.add("R_SESSION")
+        self.app.writing_session_words.add("LANCE")
+        editor.writing_settings = dict(editor.writing_settings, visible_categories=[
+            category for category in editor.writing_settings["visible_categories"] if category != "PUNCTUATION"])
+        editor._writing_result = WritingResult(version, issues, "spelling_only")
+        editor._render_writing_result()
+        self.assertEqual(editor.writing_panel.issues, (shown_spelling, shown_grammar))
+        self.assertEqual([str(i) for i in editor.trans_text.tag_ranges("writing_spelling")], ["1.0", "1.5"])
+        self.assertEqual([str(i) for i in editor.trans_text.tag_ranges("spell_error")], ["1.0", "1.5"])
+        self.assertEqual([str(i) for i in editor.trans_text.tag_ranges("writing_grammar")], ["1.16", "1.21"])
+        editor.writing_settings = dict(editor.writing_settings, spelling_enabled=False)
+        editor._render_writing_result()
+        self.assertEqual(editor.writing_panel.issues, (shown_grammar,))
+        self.assertEqual(editor.trans_text.tag_ranges("spell_error"), ())
+
+    def test_native_undo_is_refused_while_busy_or_after_close(self):
+        editor = self.editor
+        self.ready()
+        editor.trans_text.insert("end", " extra")
+        editor._writing_busy = True
+        editor.trans_text.edit_undo()
+        self.assertEqual(editor.draft_text(), "errao errao extra")
+        editor._writing_busy = False
+        editor.shutdown_writing()
+        editor.trans_text.edit_undo()
+        self.assertEqual(editor.draft_text(), "errao errao extra")
+
     def test_ignore_once_session_personal_and_rule_never_create_glossary(self):
         item = self.ready()
         self.editor.ignore_once(item)
@@ -10830,6 +11074,32 @@ class TextUndoHistoryTests(GuiTestCase):
         text.edit_undo()
         self.assertEqual(text.get("1.0", "end-1c"), "")
         self.assertIsNone(history.undo_token)
+
+    def test_cget_reports_requested_autoseparators_while_native_widget_stays_off(self):
+        text, history = self.text, self.history
+        text.configure(autoseparators=False)
+        self.assertFalse(text.tk.getboolean(text.cget("autoseparators")))
+        text.configure(autoseparators=True)
+        self.assertTrue(text.tk.getboolean(text.cget("autoseparators")))
+        self.assertFalse(text.tk.getboolean(text.tk.call(history.original, "cget", "-autoseparators")))
+
+    def test_refused_undo_and_redo_keep_text_and_report_the_group_asked_for(self):
+        text, history = self.text, self.history
+        text.insert("1.0", "a")
+        group = history.undo_token
+        asked, allow = [], [False]
+        history.allow_action = lambda action, token: asked.append((action, token)) or allow[0]
+        text.edit_undo()
+        self.assertEqual(text.get("1.0", "end-1c"), "a")
+        self.assertIs(history.undo_token, group)
+        allow[0] = True
+        text.edit_undo()
+        self.assertEqual(text.get("1.0", "end-1c"), "")
+        allow[0] = False
+        text.edit_redo()
+        self.assertEqual(text.get("1.0", "end-1c"), "")
+        self.assertIs(history.redo_token, group)
+        self.assertEqual(asked, [("undo", group), ("undo", group), ("redo", group)])
 
 
 class WritingFixtureIsolationTests(GuiTestCase):
