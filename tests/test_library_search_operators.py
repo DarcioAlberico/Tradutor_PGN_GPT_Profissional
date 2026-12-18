@@ -98,3 +98,64 @@ def test_search_date_can_match_year_or_month():
     assert search_bundles(items, 'data:2026-10') == [items[1]]
     assert search_bundles(items, 'data:2026-99') == []
     assert search_bundles(items, 'data:>=2026-10') == []
+
+
+def test_date_comparisons_are_strict_or_inclusive_as_written():
+    items = samples()
+    assert search_bundles(items, 'data:>2026-11-16') == []
+    assert search_bundles(items, 'data:>2026-11-15') == [items[0]]
+    assert search_bundles(items, 'data:<=2026-10-01') == [items[1]]
+    assert search_bundles(items, 'data:<2026-10-01') == []
+    assert search_bundles(items, 'data:2026-02-30') == []
+
+
+def test_date_prefix_never_matches_a_bundle_without_date():
+    items = samples()
+    assert search_bundles(items, 'data:2026-11') == [items[0]]
+    assert search_bundles(items, 'data:2025') == []
+    assert search_bundles([LibraryBundle(Path('Sem'), 'ready', created_at='ontem')], 'data:?') != []
+    assert search_bundles([LibraryBundle(Path('Sem'), 'ready', created_at='ontem')], 'data:2026') == []
+    impossible = LibraryBundle(Path('Mes13'), 'ready', created_at='2026-13-01T00:00:00+00:00')
+    assert search_bundles([impossible], 'data:2026') == []
+    assert search_bundles([impossible], 'data:?') == [impossible]
+
+
+def test_operator_without_value_is_searched_as_plain_text():
+    odd = LibraryBundle(Path('A'), 'ready', provider='motor:')
+    plain = LibraryBundle(Path('B'), 'ready', provider='motor')
+    assert search_bundles([odd, plain], 'motor:') == [odd]
+    assert search_bundles([odd, plain], 'motor:?') == []
+    assert search_bundles([odd, plain], 'MOTOR:Motor:') == [odd]
+
+
+def test_metadata_operators_compare_the_whole_value():
+    items = [LibraryBundle(Path('A'), 'ready', source_language='en', provider='google-gtx'),
+             LibraryBundle(Path('B'), 'ready', source_language='en-us', provider='google')]
+    assert search_bundles(items, 'motor:google') == [items[1]]
+    assert search_bundles(items, 'origem:en') == [items[0]]
+    assert search_bundles(items, 'idioma:en') == [items[0]]
+
+
+def test_file_operators_are_accent_insensitive_substrings():
+    item = LibraryBundle(Path('A'), 'ready', original=Path('Estratégia.pgn'), translated=Path('Estratégia-BR.pgn'))
+    assert search_bundles([item], 'original:estrategia') == [item]
+    assert search_bundles([item], 'traduzido:gia-br') == [item]
+    assert search_bundles([item], 'original:-br') == []
+
+
+def test_unknown_failures_operator_combines_with_text_and_facets():
+    known = LibraryBundle(Path('Livro A'), 'ready', failed_comments=2)
+    unknown = LibraryBundle(Path('Livro B'), 'legacy')
+    assert search_bundles([known, unknown], 'livro falhas:?') == [unknown]
+    assert search_bundles([known, unknown], 'falhas:?', 'ready') == []
+    assert search_bundles([known, unknown], 'falhas:2 livro') == [known]
+    assert search_bundles([known, unknown], 'falhas:<3', failures='with') == [known]
+    assert search_bundles([known, unknown], '', failures='unknown') == [unknown]
+
+
+def test_status_operator_accepts_every_documented_value():
+    items = [LibraryBundle(Path(status), status) for status in ('ready', 'legacy', 'incomplete', 'invalid')]
+    values = ('com-manifesto', 'sem-manifesto', 'incompleto', 'invalido')
+    for item, value in zip(items, values):
+        assert search_bundles(items, f'situacao:{value}') == [item]
+    assert search_bundles(items, 'situacao:?') == []

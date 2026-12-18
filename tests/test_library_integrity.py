@@ -92,3 +92,58 @@ def test_verification_can_be_cancelled_during_file_read(tmp_path):
         return calls >= 4
     assert verify_bundle(directory, should_cancel=cancel).status == "canceled"
     assert calls == 4
+
+
+def test_missing_or_non_directory_bundle_is_unavailable_without_reading(tmp_path):
+    from tradutor_pgn import translation_library as library
+    arquivo = tmp_path / "arquivo.pgn"
+    arquivo.write_text("x", encoding="utf8")
+    with patch.object(library, "_read_manifest_bytes") as read:
+        assert verify_bundle(tmp_path / "ausente") == library.IntegrityResult("unavailable")
+        assert verify_bundle(arquivo) == library.IntegrityResult("unavailable")
+    read.assert_not_called()
+
+
+def test_manifest_swapped_between_reads_is_reported_changed(tmp_path):
+    from tradutor_pgn import translation_library as library
+    directory, original, _translated = published(tmp_path)
+    real = library._manifest_bundle
+    manifest_file = directory / "manifesto.json"
+    # O manifesto aponta para uma copia so durante a 2a leitura e volta ao que era:
+    # as copias tem os mesmos hashes, mas nao sao os arquivos do manifesto lido.
+    def swap_read_restore(path):
+        saved = manifest_file.read_bytes()
+        manifest = json.loads(saved)
+        (directory / "outro.pgn").write_bytes(original.read_bytes())
+        manifest["files"]["original"]["path"] = "outro.pgn"
+        manifest_file.write_text(json.dumps(manifest), encoding="utf8")
+        try:
+            return real(path)
+        finally:
+            manifest_file.write_bytes(saved)
+    with patch.object(library, "_manifest_bundle", side_effect=swap_read_restore):
+        assert verify_bundle(directory) == library.IntegrityResult("changed")
+
+
+def test_cancel_right_after_hashing_discards_the_result(tmp_path):
+    from tradutor_pgn import translation_library as library
+    directory, _original, _translated = published(tmp_path)
+    real = library._hash_file
+    done = []
+    def hash_and_count(path, should_cancel=None):
+        digest = real(path, should_cancel)
+        done.append(path)
+        return digest
+    with patch.object(library, "_hash_file", side_effect=hash_and_count):
+        result = verify_bundle(directory, should_cancel=lambda: len(done) == 2)
+    assert result == library.IntegrityResult("canceled") and len(done) == 2
+
+
+def test_cancelable_verification_reports_each_file(tmp_path):
+    from tradutor_pgn.translation_library import IntegrityResult
+    directory, original, translated = published(tmp_path)
+    assert verify_bundle(directory, should_cancel=lambda: False) == IntegrityResult("verified", True, True)
+    original.write_text("alterado", encoding="utf8")
+    assert verify_bundle(directory, should_cancel=lambda: False) == IntegrityResult("mismatch", False, True)
+    translated.write_text("alterado", encoding="utf8")
+    assert verify_bundle(directory) == IntegrityResult("mismatch", False, False)

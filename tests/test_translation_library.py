@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from tradutor_pgn.translation_library import LibraryScanCanceled, list_bundles, search_bundles
+from tradutor_pgn.translation_library import LibraryBundle, LibraryScanCanceled, list_bundles, search_bundles
 from tradutor_pgn.translation_output import publish_translation_bundle
 
 
@@ -115,3 +115,109 @@ def test_manifest_rejects_link_to_outside_bundle(tmp_path):
     manifest["files"]["original"]["path"] = link.name
     file.write_text(json.dumps(manifest), encoding="utf8")
     assert list_bundles(root)[0].status == "incomplete"
+
+
+def _rewrite_manifest(bundle, change):
+    file = bundle / "manifesto.json"
+    manifest = json.loads(file.read_text(encoding="utf8"))
+    change(manifest)
+    file.write_text(json.dumps(manifest), encoding="utf8")
+
+
+def _set(*keys_and_value):
+    *keys, value = keys_and_value
+    def change(manifest):
+        target = manifest
+        for key in keys[:-1]:
+            target = target[key]
+        target[keys[-1]] = value
+    return change
+
+
+@pytest.mark.parametrize("change", [
+    ("schema_version", True), ("schema_version", "1"), ("schema_version", 2),
+    ("files", []), ("files", "translation", "sha256", "A" * 64), ("files", "original", "sha256", 7),
+    ("files", "original", "path", "livro.txt"),
+    ("files", "original", "path", "LIVRO-br.pgn"),
+    ("target_language", None), ("target_language", ""), ("created_at_utc", None),
+    ("source_language", 3), ("created_at_utc", "2024-05-06T10:00:00"),
+    ("created_at_utc", "ontem"), ("failed_comments", -1), ("failed_comments", True),
+    ("failed_comments", "2"),
+], ids=repr)
+def test_manifest_rules_mark_the_bundle_invalid(tmp_path, change):
+    root, bundle = make_bundle(tmp_path)
+    _rewrite_manifest(bundle, _set(*change))
+    assert list_bundles(root) == [LibraryBundle(bundle, "invalid")]
+
+
+@pytest.mark.parametrize("payload", [b"[1, 2]", b"\xff\xfe", b"{" + b" " * (1024 * 1024) + b"}"],
+                         ids=["lista", "nao-utf8", "grande"])
+def test_unreadable_or_oversized_manifest_is_invalid(tmp_path, payload):
+    root, bundle = make_bundle(tmp_path)
+    (bundle / "manifesto.json").write_bytes(payload)
+    assert list_bundles(root) == [LibraryBundle(bundle, "invalid")]
+
+
+def test_valid_manifest_padded_past_the_limit_is_invalid(tmp_path):
+    root, bundle = make_bundle(tmp_path)
+    file = bundle / "manifesto.json"
+    file.write_bytes(file.read_bytes() + b" " * (1024 * 1024))
+    assert list_bundles(root) == [LibraryBundle(bundle, "invalid")]
+
+
+def test_missing_file_wins_over_bad_metadata(tmp_path):
+    root, bundle = make_bundle(tmp_path)
+    _rewrite_manifest(bundle, _set("target_language", None))
+    (bundle / "livro.pgn").unlink()
+    assert list_bundles(root) == [LibraryBundle(bundle, "incomplete")]
+
+
+def test_valid_manifest_exposes_every_field(tmp_path):
+    root, bundle = make_bundle(tmp_path)
+    _rewrite_manifest(bundle, _set("failed_comments", 3))
+    _rewrite_manifest(bundle, _set("created_at_utc", "2024-05-06T10:00:00-03:00"))
+    assert list_bundles(root) == [LibraryBundle(bundle, "ready", bundle / "livro.pgn", bundle / "livro-BR.pgn",
+                                                "en", "pt", "google-gtx", "2024-05-06T10:00:00-03:00", 3)]
+
+
+def test_legacy_folder_needs_exactly_two_pgns_one_named_after_it(tmp_path):
+    root = tmp_path / "biblioteca"
+    plans = {"certo-BR": ["certo.pgn", "CERTO-br.PGN", "notas.txt"], "tres-BR": ["a.pgn", "b.pgn", "tres-BR.pgn"],
+             "sem-nome-BR": ["a.pgn", "b.pgn"], "so-um-BR": ["so-um-BR.pgn"]}
+    for folder, files in plans.items():
+        (root / folder).mkdir(parents=True)
+        for name in files:
+            (root / folder / name).write_text("x", encoding="utf8")
+    (root / "pasta-pgn-BR").mkdir()
+    (root / "pasta-pgn-BR" / "a.pgn").write_text("x", encoding="utf8")
+    (root / "pasta-pgn-BR" / "pasta-pgn-BR.pgn").mkdir()
+    found = {item.directory.name: (item.status, item.original and item.original.name,
+                                   item.translated and item.translated.name) for item in list_bundles(root)}
+    assert found == {"certo-BR": ("legacy", "certo.pgn", "CERTO-br.PGN"), "tres-BR": ("incomplete", None, None),
+                     "sem-nome-BR": ("incomplete", None, None), "so-um-BR": ("incomplete", None, None),
+                     "pasta-pgn-BR": ("incomplete", None, None)}
+
+
+def test_legacy_folder_that_vanished_is_incomplete(tmp_path):
+    from tradutor_pgn.translation_library import _legacy_bundle
+    folder = tmp_path / "sumiu-BR"
+    assert _legacy_bundle(folder) == LibraryBundle(folder, "incomplete")
+
+
+def test_listing_skips_files_staging_and_quarantine_but_keeps_other_hidden_folders(tmp_path):
+    from tradutor_pgn.translation_library import QUARANTINE_DIRNAME
+    root = tmp_path / "biblioteca"
+    for name in (".livro.tmp-1", QUARANTINE_DIRNAME, ".oculta", "b", "A"):
+        (root / name).mkdir(parents=True)
+    (root / "arquivo.pgn").write_text("x", encoding="utf8")
+    assert [item.directory.name for item in list_bundles(root)] == [".oculta", "A", "b"]
+
+
+def test_listing_reads_a_broken_manifest_instead_of_guessing_legacy(tmp_path):
+    root = tmp_path / "biblioteca"
+    folder = root / "livro-BR"
+    folder.mkdir(parents=True)
+    (folder / "livro.pgn").write_text("x", encoding="utf8")
+    (folder / "livro-BR.pgn").write_text("x", encoding="utf8")
+    (folder / "manifesto.json").write_text("{}", encoding="utf8")
+    assert list_bundles(root) == [LibraryBundle(folder, "invalid")]

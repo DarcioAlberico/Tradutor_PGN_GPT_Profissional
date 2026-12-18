@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from tradutor_pgn import __version__
 from tradutor_pgn.translation_output import publish_translation_bundle
 
@@ -68,3 +70,45 @@ def test_cancel_after_manifest_write_publishes_nothing(tmp_path):
                                         is_canceled=lambda: any(root.glob(".source-BR.tmp-*/manifesto.json")))
     assert result.status == "canceled"
     assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("fase", ["depois_da_geracao", "depois_da_copia", "sob_o_bloqueio"])
+def test_cancel_at_each_checkpoint_stops_there_and_publishes_nothing(tmp_path, fase):
+    from tradutor_pgn import translation_output
+    from tradutor_pgn.translation_output import TranslationBundleResult
+    source = tmp_path / "source.pgn"
+    source.write_text("original", encoding="utf8")
+    root = tmp_path / "out"
+    cancelado, copias, hashes, caminhos = [], [], [], []
+    def generate(path):
+        Path(path).write_text("translated", encoding="utf8")
+        if fase == "depois_da_geracao":
+            cancelado.append(fase)
+        return True
+    copiar_real = translation_output._copy_source_snapshot
+    def copiar(*args, **kwargs):
+        copias.append(args)
+        digest = copiar_real(*args, **kwargs)
+        if fase == "depois_da_copia":
+            cancelado.append(fase)
+        return digest
+    hash_real = translation_output.source_sha256
+    def hash_traducao(*args, **kwargs):
+        hashes.append(args)
+        return hash_real(*args, **kwargs)
+    caminhos_real = translation_output.translated_bundle_paths
+    def nomes(*args):
+        caminhos.append(args)
+        if fase == "sob_o_bloqueio" and len(caminhos) == 2:
+            cancelado.append(fase)
+        return caminhos_real(*args)
+    with patch.object(translation_output, "_copy_source_snapshot", side_effect=copiar), \
+         patch.object(translation_output, "source_sha256", side_effect=hash_traducao), \
+         patch.object(translation_output, "translated_bundle_paths", side_effect=nomes):
+        result = publish_translation_bundle(str(source), "pt", str(root), generate,
+                                            is_canceled=lambda: bool(cancelado))
+    assert result == TranslationBundleResult(status="canceled")
+    assert not any(path.is_dir() for path in root.iterdir())
+    assert source.read_text(encoding="utf8") == "original"
+    etapas = {"depois_da_geracao": (0, 0, 1), "depois_da_copia": (1, 0, 1), "sob_o_bloqueio": (1, 1, 2)}
+    assert (len(copias), len(hashes), len(caminhos)) == etapas[fase]

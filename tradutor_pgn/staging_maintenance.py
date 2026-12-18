@@ -119,34 +119,37 @@ def recover_verified_staging(root, *, now=None, min_age_seconds=DEFAULT_MIN_AGE_
     for item in listagem.entries:
         if should_cancel is not None and should_cancel():
             raise StagingInspectionCanceled()
-        pasta = root / item.name
         base = final_name_for_staging(item.name)
-        if base is None:
-            continue
-        resultado = verify_bundle(pasta, should_cancel=should_cancel)
-        if resultado.status == "canceled":
-            raise StagingInspectionCanceled()
-        if resultado.status != "verified":
-            acoes.append(StagingAction(item.name, "skipped"))
-            continue
-        try:
-            with _publication_thread_lock(should_cancel), _settings_lock_handle(
-                str(root / ".publicacao"), should_cancel=should_cancel
-            ):
-                # Conferido de novo sob o bloqueio: outra instância pode ter
-                # publicado ou movido a pasta entre a verificação e aqui.
-                if not _old_staging_dir(root, item.name, now, min_age_seconds):
-                    acoes.append(StagingAction(item.name, "unavailable"))
-                    continue
-                destino = _free_bundle_dir(root, base)
-                _rename_translated_pgn(pasta, base, destino.name)
-                os.replace(pasta, destino)
-            acoes.append(StagingAction(item.name, "recovered", destino.name))
-        except (_PublicationCanceled, SettingsLockCanceled) as exc:
-            raise StagingInspectionCanceled() from exc
-        except (OSError, ValueError, KeyError, TypeError):
-            acoes.append(StagingAction(item.name, "failed"))
+        if base is not None:
+            _recover_one(acoes, root, item.name, base, now, min_age_seconds, should_cancel)
     return tuple(acoes)
+
+
+def _recover_one(acoes, root, name, base, now, min_age_seconds, should_cancel):
+    pasta = root / name
+    resultado = verify_bundle(pasta, should_cancel=should_cancel)
+    if resultado.status == "canceled":
+        raise StagingInspectionCanceled()
+    if resultado.status != "verified":
+        acoes.append(StagingAction(name, "skipped"))
+        return
+    try:
+        with _publication_thread_lock(should_cancel), _settings_lock_handle(
+            str(root / ".publicacao"), should_cancel=should_cancel
+        ):
+            # Conferido de novo sob o bloqueio: outra instância pode ter
+            # publicado ou movido a pasta entre a verificação e aqui.
+            if not _old_staging_dir(root, name, now, min_age_seconds):
+                acoes.append(StagingAction(name, "unavailable"))
+                return
+            destino = _free_bundle_dir(root, base)
+            _rename_translated_pgn(pasta, base, destino.name)
+            os.replace(pasta, destino)
+        acoes.append(StagingAction(name, "recovered", destino.name))
+    except (_PublicationCanceled, SettingsLockCanceled) as exc:
+        raise StagingInspectionCanceled() from exc
+    except (OSError, ValueError, KeyError, TypeError):
+        acoes.append(StagingAction(name, "failed"))
 
 
 def quarantine_old_staging(root, *, now=None, min_age_seconds=DEFAULT_MIN_AGE_SECONDS, should_cancel=None):
@@ -170,45 +173,55 @@ def quarantine_old_staging(root, *, now=None, min_age_seconds=DEFAULT_MIN_AGE_SE
             for item in listagem.entries:
                 if should_cancel is not None and should_cancel():
                     raise StagingInspectionCanceled()
-                if not _old_staging_dir(root, item.name, now, min_age_seconds):
-                    acoes.append(StagingAction(item.name, "unavailable"))
-                    continue
-                try:
-                    lote.mkdir(parents=True, exist_ok=True)
-                    destino = lote / item.name
-                    if os.path.lexists(destino):
-                        acoes.append(StagingAction(item.name, "failed"))
-                        continue
-                    os.replace(root / item.name, destino)
-                    acoes.append(StagingAction(item.name, "quarantined", f"{QUARANTINE_DIRNAME}/{carimbo}/{item.name}"))
-                except OSError:
-                    acoes.append(StagingAction(item.name, "failed"))
+                acoes.append(_quarantine_one(root, item.name, lote, carimbo, now, min_age_seconds))
     except (_PublicationCanceled, SettingsLockCanceled) as exc:
         raise StagingInspectionCanceled() from exc
     return tuple(acoes)
 
 
-def format_staging_actions(acoes, *, kind):
-    titulo = ("Recuperação de temporários verificados" if kind == "recover"
-              else "Temporários movidos para quarentena")
+def _quarantine_one(root, name, lote, carimbo, now, min_age_seconds):
+    if not _old_staging_dir(root, name, now, min_age_seconds):
+        return StagingAction(name, "unavailable")
+    try:
+        lote.mkdir(parents=True, exist_ok=True)
+        destino = lote / name
+        if os.path.lexists(destino):
+            return StagingAction(name, "failed")
+        os.replace(root / name, destino)
+        return StagingAction(name, "quarantined", f"{QUARANTINE_DIRNAME}/{carimbo}/{name}")
+    except OSError:
+        return StagingAction(name, "failed")
+
+
+_OUTCOME_LABELS = {
+    "recovered": "publicada(s) como pacote",
+    "quarantined": f"movida(s) para {QUARANTINE_DIRNAME}",
+    "skipped": "sem manifesto conferido (mantida(s) no lugar)",
+    "unavailable": "alterada(s) ou removida(s) por outra instância",
+    "failed": "não puderam ser movidas (em uso ou sem permissão)",
+}
+
+
+def _outcome_count_lines(acoes):
     contagem = {}
     for acao in acoes:
         contagem[acao.outcome] = contagem.get(acao.outcome, 0) + 1
-    linhas = [f"{titulo}:"]
-    rotulos = {
-        "recovered": "publicada(s) como pacote",
-        "quarantined": f"movida(s) para {QUARANTINE_DIRNAME}",
-        "skipped": "sem manifesto conferido (mantida(s) no lugar)",
-        "unavailable": "alterada(s) ou removida(s) por outra instância",
-        "failed": "não puderam ser movidas (em uso ou sem permissão)",
-    }
-    for chave in ("recovered", "quarantined", "skipped", "unavailable", "failed"):
-        if contagem.get(chave):
-            linhas.append(f"• {contagem[chave]} {rotulos[chave]}")
+    return [f"• {contagem[chave]} {rotulo}" for chave, rotulo in _OUTCOME_LABELS.items() if contagem.get(chave)]
+
+
+def _destination_lines(acoes):
+    linhas = []
     for acao in acoes[:20]:
         if acao.destination:
             nome = acao.name.replace("\r", " ").replace("\n", " ")[:100]
             linhas.append(f"  {nome} → {acao.destination[:120]}")
+    return linhas
+
+
+def format_staging_actions(acoes, *, kind):
+    titulo = ("Recuperação de temporários verificados" if kind == "recover"
+              else "Temporários movidos para quarentena")
+    linhas = [f"{titulo}:", *_outcome_count_lines(acoes), *_destination_lines(acoes)]
     if len(acoes) > 20:
         linhas.append(f"  … e outras {len(acoes) - 20}.")
     if not acoes:

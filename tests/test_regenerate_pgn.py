@@ -2,6 +2,8 @@ from pathlib import Path
 from unittest.mock import patch
 import sqlite3
 
+import pytest
+
 from tradutor_pgn.database import initialize_database, record_occurrences, resolve_comment_ids, save_translation
 from tradutor_pgn.translation_library_links import register_link
 from tradutor_pgn.translation_output import publish_translation_bundle
@@ -216,3 +218,161 @@ def test_uses_requested_output_bom_without_changing_original(tmp_path):
     assert result.status == "published"
     assert Path(result.translated_path).read_bytes().startswith(b"\xef\xbb\xbf")
     assert Path(old.original_path).read_bytes() == before
+
+
+def _dirs(root):
+    return sorted(p.name for p in root.iterdir() if p.is_dir())
+
+
+def _legacy_copy(tmp_path, old, root):
+    legacy = root / "livro-BR-antigo"
+    legacy.mkdir()
+    (legacy / "livro.pgn").write_bytes(Path(old.original_path).read_bytes())
+    (legacy / "livro-BR-antigo.pgn").write_text("versão antiga", encoding="utf-8")
+    return legacy
+
+
+def test_integrity_cancel_or_failure_stops_before_reading_the_original(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_library import IntegrityResult
+    db, old, root = fixture_package(tmp_path)
+    before = _dirs(root)
+    for integrity, expected in (("canceled", "canceled"), ("mismatch", "unavailable"), ("changed", "unavailable")):
+        with patch.object(regenerate_pgn, "verify_bundle", return_value=IntegrityResult(integrity)), \
+             patch.object(regenerate_pgn, "_read_original") as read:
+            assert regenerate_bundle(db, old.bundle_dir, root).status == expected
+        read.assert_not_called()
+    assert _dirs(root) == before
+
+
+def test_manifest_rewritten_during_verification_stops_before_reading(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    db, old, root = fixture_package(tmp_path)
+    manifest = Path(old.bundle_dir) / "manifesto.json"
+    real = regenerate_pgn.verify_bundle
+    def verify_then_touch(directory, *, should_cancel=None):
+        result = real(directory, should_cancel=should_cancel)
+        manifest.write_bytes(manifest.read_bytes() + b"\n")
+        return result
+    with patch.object(regenerate_pgn, "verify_bundle", side_effect=verify_then_touch), \
+         patch.object(regenerate_pgn, "_read_original") as read:
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    read.assert_not_called()
+    assert _dirs(root) == [Path(old.bundle_dir).name]
+
+
+def test_unusable_bundle_after_verification_is_unavailable(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_library import LibraryBundle
+    db, old, root = fixture_package(tmp_path)
+    incomplete = LibraryBundle(Path(old.bundle_dir), "incomplete", Path(old.original_path), Path(old.translated_path))
+    with patch.object(regenerate_pgn, "_manifest_bundle", return_value=incomplete), \
+         patch.object(regenerate_pgn, "_read_original") as read:
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    read.assert_not_called()
+
+
+def test_link_replaced_in_database_after_resolution_does_not_publish(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_library_links import ReviewLink
+    db, old, root = fixture_package(tmp_path)
+    with patch.object(regenerate_pgn, "resolve_link", return_value=ReviewLink("outro.pgn", "en", "pt")):
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    assert _dirs(root) == [Path(old.bundle_dir).name]
+
+
+def test_original_changed_after_verification_does_not_publish(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    db, old, root = fixture_package(tmp_path)
+    real = regenerate_pgn._read_original
+    def change_then_read(path, should_cancel):
+        Path(path).write_text('[Event "Outro"]\n\n1. e4 {hello} e5 {world} *\n', encoding="utf-8")
+        return real(path, should_cancel)
+    with patch.object(regenerate_pgn, "_read_original", side_effect=change_then_read):
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    assert _dirs(root) == [Path(old.bundle_dir).name]
+
+
+def test_confirmed_compatible_source_must_still_match_name_content_and_occurrences(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_library_links import ReviewLink, ReviewResolution
+    db, old, root = fixture_package(tmp_path)
+    legacy = _legacy_copy(tmp_path, old, root)
+    renamed = tmp_path / "outro-nome.pgn"
+    renamed.write_bytes((tmp_path / "livro.pgn").read_bytes())
+    with sqlite3.connect(db) as conn:
+        ids = resolve_comment_ids(conn.cursor(), "pt", ["hello"], "en")
+        record_occurrences(conn.cursor(), str(renamed), [(1, 1, 1, "hello")], ids)
+    other_content = tmp_path / "outra" / "livro.pgn"
+    other_content.parent.mkdir()
+    other_content.write_text("conteúdo diferente", encoding="utf-8")
+    links = (ReviewLink(str(renamed), "en", "pt"), ReviewLink(str(other_content), "en", "pt"),
+             ReviewLink(str(tmp_path / "livro.pgn"), "en", "fr"))
+    for link in links:
+        with patch.object(regenerate_pgn, "resolve_bundle_review", return_value=ReviewResolution("compatible", link)):
+            assert regenerate_bundle(db, legacy, root, confirmed_link=link).status == "unavailable", link
+    assert _dirs(root) == sorted([Path(old.bundle_dir).name, legacy.name])
+    good = ReviewLink(str(tmp_path / "livro.pgn"), "en", "pt")
+    with patch.object(regenerate_pgn, "resolve_bundle_review", return_value=ReviewResolution("compatible", good)):
+        assert regenerate_bundle(db, legacy, root, confirmed_link=good).status == "published"
+
+
+def _after_cache(action):
+    from tradutor_pgn import regenerate_pgn
+    real = regenerate_pgn.load_translation_cache
+    def load_then_act(*args, **kwargs):
+        result = real(*args, **kwargs)
+        action()
+        return result
+    return patch.object(regenerate_pgn, "load_translation_cache", side_effect=load_then_act)
+
+
+def test_cancel_after_reading_translations_does_not_start_publication(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    db, old, root = fixture_package(tmp_path)
+    flag = []
+    with _after_cache(lambda: flag.append(True)), \
+         patch.object(regenerate_pgn, "publish_translation_bundle") as publish:
+        result = regenerate_bundle(db, old.bundle_dir, root, should_cancel=lambda: bool(flag))
+    assert result.status == "canceled"
+    publish.assert_not_called()
+
+
+def test_manifest_changed_while_reading_translations_does_not_publish(tmp_path):
+    db, old, root = fixture_package(tmp_path)
+    manifest = Path(old.bundle_dir) / "manifesto.json"
+    with _after_cache(lambda: manifest.write_bytes(manifest.read_bytes() + b"\n")):
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    assert _dirs(root) == [Path(old.bundle_dir).name]
+
+
+@pytest.mark.parametrize("change", ["novo_pgn", "manifesto"])
+def test_legacy_package_changed_while_reading_translations_does_not_publish(tmp_path, change):
+    db, old, root = fixture_package(tmp_path)
+    legacy = _legacy_copy(tmp_path, old, root)
+    found = regenerate_bundle(db, legacy, root)
+    target = legacy / ("extra.pgn" if change == "novo_pgn" else "manifesto.json")
+    with _after_cache(lambda: target.write_text("{}", encoding="utf-8")):
+        result = regenerate_bundle(db, legacy, root, confirmed_link=found.link)
+    assert result.status == "unavailable"
+    assert _dirs(root) == sorted([Path(old.bundle_dir).name, legacy.name])
+
+
+def test_cancel_raised_while_reading_and_unexpected_errors_are_reported(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_output import _PublicationCanceled
+    db, old, root = fixture_package(tmp_path)
+    with patch.object(regenerate_pgn, "_read_original", side_effect=_PublicationCanceled()):
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "canceled"
+    with patch.object(regenerate_pgn, "extract_comments_from_content", side_effect=ValueError("PGN ruim")):
+        assert regenerate_bundle(db, old.bundle_dir, root).status == "unavailable"
+    assert _dirs(root) == [Path(old.bundle_dir).name]
+
+
+def test_failed_publication_reports_its_status(tmp_path):
+    from tradutor_pgn import regenerate_pgn
+    from tradutor_pgn.translation_output import TranslationBundleResult
+    db, old, root = fixture_package(tmp_path)
+    with patch.object(regenerate_pgn, "publish_translation_bundle", return_value=TranslationBundleResult("failed")):
+        result = regenerate_bundle(db, old.bundle_dir, root)
+    assert result == regenerate_pgn.RegenerationResult("failed")

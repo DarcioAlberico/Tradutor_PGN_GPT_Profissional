@@ -167,3 +167,196 @@ def test_the_palette_offers_both_actions():
     assert ids["staging_recover"].action == "recover_staging"
     assert ids["staging_quarantine"].action == "quarantine_staging"
     assert ids["staging_quarantine"].reason is None
+
+
+def _verificar_e(acao):
+    """Verifica de verdade e depois executa `acao(pasta)`, como outra
+    instancia mexendo na pasta entre a verificacao e o bloqueio."""
+    real = translation_library.verify_bundle
+
+    def verificar(pasta, *, should_cancel=None):
+        resultado = real(pasta, should_cancel=should_cancel)
+        acao(pasta)
+        return resultado
+
+    return verificar
+
+
+def test_recover_rechecks_age_under_the_lock(tmp_path):
+    root = tmp_path / "biblioteca"
+    now = time.time()
+    pasta, _base = _pacote_interrompido(tmp_path, root, now)
+    tocar = _verificar_e(lambda p: os.utime(p, (now, now)))
+    with patch.object(staging_maintenance, "verify_bundle", side_effect=tocar):
+        acoes = staging_maintenance.recover_verified_staging(root, now=now)
+    assert [(a.name, a.outcome, a.destination) for a in acoes] == [(pasta.name, "unavailable", None)]
+    assert pasta.exists() and translation_library.list_bundles(root) == []
+
+
+def test_recover_reports_a_folder_that_cannot_be_moved(tmp_path):
+    root = tmp_path / "biblioteca"
+    now = time.time()
+    pasta, _base = _pacote_interrompido(tmp_path, root, now)
+    with patch.object(staging_maintenance.os, "replace", side_effect=PermissionError("em uso")):
+        acoes = staging_maintenance.recover_verified_staging(root, now=now)
+    assert [(a.name, a.outcome, a.destination) for a in acoes] == [(pasta.name, "failed", None)]
+    assert pasta.exists()
+
+
+@pytest.mark.parametrize("onde", ["verificacao", "bloqueio_thread", "bloqueio_arquivo"])
+def test_recover_cancel_anywhere_raises_and_publishes_nothing(tmp_path, onde):
+    from tradutor_pgn.settings import SettingsLockCanceled
+    from tradutor_pgn.translation_output import _PublicationCanceled
+    root = tmp_path / "biblioteca"
+    now = time.time()
+    pasta, _base = _pacote_interrompido(tmp_path, root, now)
+    alvos = {
+        "verificacao": ("verify_bundle", {"return_value": translation_library.IntegrityResult("canceled")}),
+        "bloqueio_thread": ("_publication_thread_lock", {"side_effect": _PublicationCanceled()}),
+        "bloqueio_arquivo": ("_settings_lock_handle", {"side_effect": SettingsLockCanceled()}),
+    }
+    nome, kwargs = alvos[onde]
+    with patch.object(staging_maintenance, nome, **kwargs), \
+         pytest.raises(translation_library.StagingInspectionCanceled):
+        staging_maintenance.recover_verified_staging(root, now=now)
+    assert pasta.exists() and translation_library.list_bundles(root) == []
+
+
+def test_recover_cancel_between_folders_keeps_the_rest(tmp_path):
+    root = tmp_path / "biblioteca"
+    now = time.time()
+    adulterada, base = _pacote_interrompido(tmp_path, root, now, "aaa")
+    (adulterada / f"{base}.pgn").write_bytes(b"adulterado")
+    _envelhecer(adulterada, now - 10)
+    integra, _ = _pacote_interrompido(tmp_path, root, now, "bbb")
+    verificadas = []
+    marcar = _verificar_e(verificadas.append)
+    with patch.object(staging_maintenance, "verify_bundle", side_effect=marcar), \
+         pytest.raises(translation_library.StagingInspectionCanceled):
+        staging_maintenance.recover_verified_staging(root, now=now, should_cancel=lambda: bool(verificadas))
+    assert verificadas == [adulterada]
+    assert adulterada.exists() and integra.exists()
+
+
+def _temporario_antigo(root, nome, now):
+    pasta = root / nome
+    pasta.mkdir(parents=True)
+    (pasta / "x.pgn").write_bytes(b"dados")
+    _envelhecer(pasta, now)
+    return pasta
+
+
+def _carimbo(now):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def test_quarantine_rechecks_age_under_the_lock(tmp_path):
+    now = time.time()
+    pasta = _temporario_antigo(tmp_path, ".velho.tmp-1", now)
+    real = staging_maintenance._settings_lock_handle
+
+    def bloquear_e_tocar(*args, **kwargs):
+        os.utime(pasta, (now, now))
+        return real(*args, **kwargs)
+
+    with patch.object(staging_maintenance, "_settings_lock_handle", side_effect=bloquear_e_tocar):
+        acoes = staging_maintenance.quarantine_old_staging(tmp_path, now=now)
+    assert [(a.name, a.outcome, a.destination) for a in acoes] == [(pasta.name, "unavailable", None)]
+    assert pasta.exists()
+
+
+def test_quarantine_never_overwrites_an_existing_destination(tmp_path):
+    now = time.time()
+    pasta = _temporario_antigo(tmp_path, ".velho.tmp-1", now)
+    ocupado = tmp_path / translation_library.QUARANTINE_DIRNAME / _carimbo(now) / pasta.name
+    ocupado.mkdir(parents=True)
+    # Pasta vazia: no POSIX o os.replace a substituiria sem erro; nao pode nem ser tentado.
+    with patch.object(staging_maintenance.os, "replace", wraps=os.replace) as substituir:
+        acoes = staging_maintenance.quarantine_old_staging(tmp_path, now=now)
+    assert [(a.name, a.outcome, a.destination) for a in acoes] == [(pasta.name, "failed", None)]
+    substituir.assert_not_called()
+    assert pasta.exists() and ocupado.is_dir()
+
+
+def test_quarantine_reports_a_folder_in_use_and_moves_the_others(tmp_path):
+    now = time.time()
+    preso = _temporario_antigo(tmp_path, ".b-preso.tmp-1", now)
+    _envelhecer(preso, now - 10)
+    livre = _temporario_antigo(tmp_path, ".a-livre.tmp-1", now)
+    real = os.replace
+
+    def substituir(origem, destino):
+        if os.path.basename(origem) == preso.name:
+            raise PermissionError("em uso")
+        return real(origem, destino)
+
+    with patch.object(staging_maintenance.os, "replace", side_effect=substituir):
+        acoes = staging_maintenance.quarantine_old_staging(tmp_path, now=now)
+    carimbo = _carimbo(now)
+    assert [(a.name, a.outcome, a.destination) for a in acoes] == [
+        (preso.name, "failed", None),
+        (livre.name, "quarantined", f"{translation_library.QUARANTINE_DIRNAME}/{carimbo}/{livre.name}"),
+    ]
+    assert preso.exists() and not livre.exists()
+
+
+@pytest.mark.parametrize("onde", ["bloqueio_thread", "bloqueio_arquivo"])
+def test_quarantine_cancel_while_locking_moves_nothing(tmp_path, onde):
+    from tradutor_pgn.settings import SettingsLockCanceled
+    from tradutor_pgn.translation_output import _PublicationCanceled
+    now = time.time()
+    pasta = _temporario_antigo(tmp_path, ".velho.tmp-1", now)
+    nome, erro = {"bloqueio_thread": ("_publication_thread_lock", _PublicationCanceled()),
+                  "bloqueio_arquivo": ("_settings_lock_handle", SettingsLockCanceled())}[onde]
+    with patch.object(staging_maintenance, nome, side_effect=erro), \
+         pytest.raises(translation_library.StagingInspectionCanceled):
+        staging_maintenance.quarantine_old_staging(tmp_path, now=now)
+    assert pasta.exists()
+
+
+def test_quarantine_cancel_between_folders_keeps_the_rest(tmp_path):
+    now = time.time()
+    primeira = _temporario_antigo(tmp_path, ".b.tmp-1", now)
+    _envelhecer(primeira, now - 10)
+    segunda = _temporario_antigo(tmp_path, ".a.tmp-1", now)
+    movidas = []
+    real = os.replace
+
+    def substituir(origem, destino):
+        real(origem, destino)
+        movidas.append(origem)
+
+    with patch.object(staging_maintenance.os, "replace", side_effect=substituir), \
+         pytest.raises(translation_library.StagingInspectionCanceled):
+        staging_maintenance.quarantine_old_staging(tmp_path, now=now, should_cancel=lambda: bool(movidas))
+    assert not primeira.exists() and segunda.exists()
+
+
+def test_action_report_counts_each_outcome_and_bounds_the_list():
+    Acao = staging_maintenance.StagingAction
+    acoes = ([Acao(f".p{n}.tmp-1", "recovered", f"p{n}") for n in range(22)]
+             + [Acao(".s.tmp-1", "skipped"), Acao(".u.tmp-1", "unavailable"), Acao(".f.tmp-1", "failed")])
+    linhas = staging_maintenance.format_staging_actions(acoes, kind="recover").splitlines()
+    assert linhas[:5] == [
+        "Recuperação de temporários verificados:",
+        "• 22 publicada(s) como pacote",
+        "• 1 sem manifesto conferido (mantida(s) no lugar)",
+        "• 1 alterada(s) ou removida(s) por outra instância",
+        "• 1 não puderam ser movidas (em uso ou sem permissão)",
+    ]
+    assert linhas[5:25] == [f"  .p{n}.tmp-1 → p{n}" for n in range(20)]
+    assert linhas[25:] == ["  … e outras 5.", "Hashes coincidentes não autenticam a procedência do manifesto."]
+
+
+def test_quarantine_report_has_its_own_title_and_omits_actions_without_destination():
+    Acao = staging_maintenance.StagingAction
+    acoes = (Acao(".a\r\n.tmp-1", "quarantined", "q/.a.tmp-1"), Acao(".b.tmp-1", "failed"))
+    linhas = staging_maintenance.format_staging_actions(acoes, kind="quarantine").splitlines()
+    assert linhas == [
+        "Temporários movidos para quarentena:",
+        f"• 1 movida(s) para {translation_library.QUARANTINE_DIRNAME}",
+        "• 1 não puderam ser movidas (em uso ou sem permissão)",
+        "  .a  .tmp-1 → q/.a.tmp-1",
+        "Nada foi apagado: para desfazer, mova a pasta de volta para a biblioteca.",
+    ]

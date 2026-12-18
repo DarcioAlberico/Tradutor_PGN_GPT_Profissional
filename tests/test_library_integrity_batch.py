@@ -78,3 +78,34 @@ def test_unexpected_status_does_not_create_a_success_report():
     with pytest.raises(ValueError):
         verify_bundles([LibraryBundle(Path('book'), 'ready')],
                        verifier=lambda *_a, **_k: IntegrityResult('unknown'))
+
+
+@pytest.mark.parametrize('limit', [-1, True, 2.0, None])
+def test_invalid_example_limit_is_refused_before_any_verification(limit):
+    calls = []
+    def verify(path, should_cancel=None):
+        calls.append(path)
+        return IntegrityResult('verified')
+    with pytest.raises(ValueError, match='Limite de exemplos'):
+        verify_bundles([LibraryBundle(Path('book'), 'ready')], verifier=verify, max_examples=limit)
+    assert calls == []
+
+
+def test_mismatch_example_names_which_files_diverge():
+    items = [LibraryBundle(Path(name), 'ready') for name in ('so-original', 'ambos', 'so-traducao', 'sem-detalhe')]
+    results = iter((IntegrityResult('mismatch', False, True), IntegrityResult('mismatch', False, False),
+                    IntegrityResult('mismatch', True, False), IntegrityResult('mismatch')))
+    text = format_integrity_batch(verify_bundles(items, verifier=lambda *_a, **_k: next(results)))
+    lines = text.splitlines()
+    assert '• so-original — divergência: original' in lines
+    assert '• ambos — divergência: original e traduzido' in lines
+    assert '• so-traducao — divergência: traduzido' in lines
+    assert '• sem-detalhe — divergência' in lines
+
+
+def test_example_name_hides_control_characters_and_is_truncated():
+    items = [LibraryBundle(Path('a\tb\nc'), 'ready'), LibraryBundle(Path('x' * 150), 'ready')]
+    result = verify_bundles(items, verifier=lambda *_a, **_k: IntegrityResult('changed'))
+    lines = format_integrity_batch(result).splitlines()
+    assert '• a b c — alterado durante a leitura' in lines
+    assert f"• {'x' * 99}… — alterado durante a leitura" in lines

@@ -308,3 +308,114 @@ def test_library_can_inspect_and_verify_recent_staging(tmp_path):
     assert detail.call_args.kwargs["min_age_seconds"] == 0
     assert verify.call_args.kwargs["min_age_seconds"] == 0
     assert all("qualquer idade" in call.args[2] for call in report.call_args_list)
+
+
+@pytest.mark.parametrize("limits", [{"max_entries": True}, {"max_entries": -1}, {"max_entries": 2.0},
+                                    {"max_entries": None}, {"min_age_seconds": True}, {"min_age_seconds": "1"}])
+def test_invalid_listing_limits_are_rejected_before_reading(tmp_path, limits):
+    with patch.object(translation_library.os, "scandir") as scandir, pytest.raises(ValueError, match="inspeção"):
+        translation_library.inspect_staging_directories(tmp_path, **limits)
+    scandir.assert_not_called()
+
+
+def test_missing_library_folder_is_an_empty_inspection(tmp_path):
+    result = translation_library.inspect_staging_directories(tmp_path / "ausente", min_age_seconds=7200)
+    assert result == translation_library.StagingInspection(0, (), 7200)
+
+
+def test_inspection_cancelled_while_scanning_raises(tmp_path):
+    for name in (".a.tmp-1", ".b.tmp-1"):
+        (tmp_path / name).mkdir()
+    checks = iter([False, True])
+    with pytest.raises(translation_library.StagingInspectionCanceled):
+        translation_library.inspect_staging_directories(tmp_path, min_age_seconds=0, should_cancel=lambda: next(checks))
+
+
+def test_inspection_counts_old_recent_and_future_and_ignores_non_staging(tmp_path):
+    now = time.time()
+    plan = {".velha.tmp-1": now - 5000, ".recente.tmp-1": now - 10, ".futura.tmp-1": now + 500,
+            "pacote": now - 5000}
+    for name, stamp in plan.items():
+        (tmp_path / name).mkdir()
+        os.utime(tmp_path / name, (stamp, stamp))
+    (tmp_path / ".arquivo.tmp-1").write_bytes(b"nao e pasta")
+    os.utime(tmp_path / ".arquivo.tmp-1", (now - 5000, now - 5000))
+    result = translation_library.inspect_staging_directories(tmp_path, now=now, min_age_seconds=3600)
+    assert (result.total, result.recent_count, result.future_count) == (1, 1, 1)
+    assert [entry.name for entry in result.entries] == [".velha.tmp-1"]
+    assert result.entries[0].age_seconds == pytest.approx(5000, abs=1)
+
+
+def _listing(*names):
+    entries = tuple(translation_library.StagingEntry(name, 100000) for name in names)
+    return translation_library.StagingInspection(len(entries), entries)
+
+
+def test_staging_details_mark_vanished_or_replaced_folders_inaccessible(tmp_path):
+    (tmp_path / ".virou-arquivo.tmp-1").write_bytes(b"x")
+    (tmp_path / ".ok.tmp-1").mkdir()
+    (tmp_path / ".ok.tmp-1" / "a.pgn").write_bytes(b"x")
+    with patch.object(translation_library, "inspect_staging_directories",
+                      return_value=_listing(".sumiu.tmp-1", ".virou-arquivo.tmp-1", ".ok.tmp-1")):
+        result = translation_library.inspect_staging_details(tmp_path)
+    assert result == (
+        translation_library.StagingDetail(".sumiu.tmp-1", "inaccessible"),
+        translation_library.StagingDetail(".virou-arquivo.tmp-1", "inaccessible"),
+        translation_library.StagingDetail(".ok.tmp-1", "ok", 1, False, 0),
+    )
+
+
+def test_staging_details_report_a_folder_that_changed_during_counting(tmp_path):
+    folder = tmp_path / ".mexida.tmp-1"
+    folder.mkdir()
+    (folder / "a.pgn").write_bytes(b"x")
+    os.utime(folder, (1, 1))
+    real = os.scandir
+    def scandir_and_write(path):
+        iterator = real(path)
+        (folder / "novo.pgn").write_bytes(b"chegou agora")
+        os.utime(folder, (2, 2))
+        return iterator
+    with patch.object(translation_library, "inspect_staging_directories", return_value=_listing(folder.name)), \
+         patch.object(translation_library.os, "scandir", side_effect=scandir_and_write):
+        result = translation_library.inspect_staging_details(tmp_path)
+    assert result == (translation_library.StagingDetail(folder.name, "changed"),)
+
+
+def test_staging_details_count_manifest_pgn_and_other_entries(tmp_path):
+    folder = tmp_path / ".conta.tmp-1"
+    folder.mkdir()
+    for name in ("MANIFESTO.JSON", "a.PGN", "b.pgn", "notas.txt"):
+        (folder / name).write_bytes(b"x")
+    (folder / "sub.pgn").mkdir()
+    with patch.object(translation_library, "inspect_staging_directories", return_value=_listing(folder.name)):
+        result = translation_library.inspect_staging_details(tmp_path)
+    assert result == (translation_library.StagingDetail(folder.name, "ok", 2, True, 2),)
+
+
+@pytest.mark.parametrize("cancel_at", [2, 3])
+def test_staging_details_cancel_between_folders_or_entries(tmp_path, cancel_at):
+    (tmp_path / ".a.tmp-1").mkdir()
+    (tmp_path / ".b.tmp-1").mkdir()
+    (tmp_path / ".b.tmp-1" / "x.pgn").write_bytes(b"x")
+    calls = []
+    def cancel():
+        calls.append(1)
+        return len(calls) >= cancel_at
+    # .a vazia: 1a chamada antes de .a, 2a antes de .b, 3a dentro de .b
+    with patch.object(translation_library, "inspect_staging_directories", return_value=_listing(".a.tmp-1", ".b.tmp-1")), \
+         pytest.raises(translation_library.StagingInspectionCanceled):
+        translation_library.inspect_staging_details(tmp_path, should_cancel=cancel)
+    assert len(calls) == cancel_at
+
+
+@pytest.mark.skipif(os.name != "nt", reason="juncao e do Windows")
+def test_staging_details_do_not_follow_a_junction(tmp_path):
+    import _winapi
+    alvo = tmp_path / "fora"
+    alvo.mkdir()
+    (alvo / "segredo.pgn").write_bytes(b"x")
+    _winapi.CreateJunction(str(alvo), str(tmp_path / ".juncao.tmp-1"))
+    with patch.object(translation_library, "inspect_staging_directories", return_value=_listing(".juncao.tmp-1")):
+        result = translation_library.inspect_staging_details(tmp_path)
+    assert result == (translation_library.StagingDetail(".juncao.tmp-1", "inaccessible"),)

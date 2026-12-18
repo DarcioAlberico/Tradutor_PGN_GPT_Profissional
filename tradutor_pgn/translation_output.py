@@ -82,6 +82,88 @@ def _copy_source_snapshot(source_path: str, destination: Path, is_canceled=None)
     return digest.hexdigest()
 
 
+def _canceled(is_canceled: Callable[[], bool] | None) -> bool:
+    return is_canceled is not None and is_canceled()
+
+
+def _check_failed_comments(failed_comments: int | None) -> None:
+    if failed_comments is not None and (type(failed_comments) is not int or failed_comments < 0):
+        raise ValueError("contagem inválida de falhas")
+
+
+def _generation_stopped(
+    generate: Callable[[str], bool], staged_translation: Path, is_canceled: Callable[[], bool] | None
+) -> BundleStatus | None:
+    """Situação final se a geração não deixou a publicação seguir; `None` se seguiu."""
+    if not generate(str(staged_translation)):
+        return "canceled" if _canceled(is_canceled) else "failed"
+    return "canceled" if _canceled(is_canceled) else None
+
+
+def _snapshot_source(
+    input_file: str, staged_original: Path, is_canceled: Callable[[], bool] | None,
+    expected_source_sha256: str | None,
+) -> str:
+    copied_sha256 = _copy_source_snapshot(input_file, staged_original, is_canceled)
+    if expected_source_sha256 and copied_sha256 != expected_source_sha256:
+        raise OSError("O arquivo de origem foi alterado durante a tradução")
+    return copied_sha256
+
+
+def _bundle_manifest(
+    bundle_id: str, source_language: str | None, target_language: str, provider: str | None,
+    failed_comments: int | None, original: tuple[str, str], translation: tuple[str, str],
+) -> dict:
+    """`original` e `translation` são pares (nome do arquivo, sha256)."""
+    return {
+        "schema_version": 1,
+        "bundle_id": bundle_id,
+        "application_version": __version__,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source_language": source_language or None,
+        "target_language": target_language,
+        "execution_provider": provider or None,
+        "failed_comments": failed_comments,
+        "files": {
+            "original": {"path": original[0], "sha256": original[1]},
+            "translation": {"path": translation[0], "sha256": translation[1]},
+        },
+    }
+
+
+def _write_manifest(staging_dir: Path, manifest: dict) -> None:
+    with (staging_dir / "manifesto.json").open("w", encoding="utf-8", newline="\n") as stream:
+        json.dump(manifest, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+
+
+def _adopt_final_names(
+    staging_dir: Path, manifest: dict, staged: tuple[Path, Path], targets: tuple[Path, Path]
+) -> tuple[Path, Path]:
+    """Renomeia (original, tradução) na pasta temporária e regrava o manifesto."""
+    if targets == staged:
+        return staged
+    staged_original, staged_translation = staged
+    target_original, target_translation = targets
+    # Os novos nomes podem cruzar com os antigos. Uma subpasta
+    # temporária evita sobrescrever qualquer um dos dois arquivos.
+    with tempfile.TemporaryDirectory(prefix=".renomear-", dir=str(staging_dir)) as temp:
+        saved_original, saved_translation = Path(temp) / "original", Path(temp) / "translation"
+        os.replace(staged_original, saved_original)
+        os.replace(staged_translation, saved_translation)
+        os.replace(saved_original, target_original)
+        os.replace(saved_translation, target_translation)
+    manifest["files"]["original"]["path"] = target_original.name
+    manifest["files"]["translation"]["path"] = target_translation.name
+    _write_manifest(staging_dir, manifest)
+    return targets
+
+
+def _discard_staging(staging_dir: Path | None) -> None:
+    if staging_dir is not None and staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 def publish_translation_bundle(
     input_file: str,
     target_language: str,
@@ -100,8 +182,7 @@ def publish_translation_bundle(
     try:
         root = Path(output_root)
         root.mkdir(parents=True, exist_ok=True)
-        if failed_comments is not None and (type(failed_comments) is not int or failed_comments < 0):
-            raise ValueError("contagem inválida de falhas")
+        _check_failed_comments(failed_comments)
         bundle_dir, original_path, translated_path = translated_bundle_paths(
             input_file, target_language, output_root
         )
@@ -112,39 +193,20 @@ def publish_translation_bundle(
         staged_original = staging_dir / Path(original_path).name
         staged_translation = staging_dir / Path(translated_path).name
 
-        generated = generate(str(staged_translation))
-        if not generated:
-            status: BundleStatus = (
-                "canceled" if is_canceled is not None and is_canceled() else "failed"
-            )
-            return TranslationBundleResult(status=status)
-        if is_canceled is not None and is_canceled():
-            return TranslationBundleResult(status="canceled")
-        copied_sha256 = _copy_source_snapshot(input_file, staged_original, is_canceled)
-        if expected_source_sha256 and copied_sha256 != expected_source_sha256:
-            raise OSError("O arquivo de origem foi alterado durante a tradução")
-        if is_canceled is not None and is_canceled():
+        stopped = _generation_stopped(generate, staged_translation, is_canceled)
+        if stopped is not None:
+            return TranslationBundleResult(status=stopped)
+        copied_sha256 = _snapshot_source(input_file, staged_original, is_canceled, expected_source_sha256)
+        if _canceled(is_canceled):
             return TranslationBundleResult(status="canceled")
         translated_sha256 = source_sha256(str(staged_translation), is_canceled)
         bundle_id = str(uuid4())
-        manifest = {
-            "schema_version": 1,
-            "bundle_id": bundle_id,
-            "application_version": __version__,
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            "source_language": source_language or None,
-            "target_language": target_language,
-            "execution_provider": provider or None,
-            "failed_comments": failed_comments,
-            "files": {
-                "original": {"path": staged_original.name, "sha256": copied_sha256},
-                "translation": {"path": staged_translation.name, "sha256": translated_sha256},
-            },
-        }
-        with (staging_dir / "manifesto.json").open("w", encoding="utf-8", newline="\n") as stream:
-            json.dump(manifest, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        if is_canceled is not None and is_canceled():
+        manifest = _bundle_manifest(
+            bundle_id, source_language, target_language, provider, failed_comments,
+            (staged_original.name, copied_sha256), (staged_translation.name, translated_sha256),
+        )
+        _write_manifest(staging_dir, manifest)
+        if _canceled(is_canceled):
             return TranslationBundleResult(status="canceled")
         # A geração pode durar horas: só a escolha final do nome e a publicação
         # precisam ser serializadas entre instâncias do programa.
@@ -153,24 +215,11 @@ def publish_translation_bundle(
                 input_file, target_language, output_root
             )
             final_dir = Path(final_name)
-            target_original = staging_dir / Path(final_original).name
-            target_translation = staging_dir / Path(final_translation).name
-            if (target_original, target_translation) != (staged_original, staged_translation):
-                # Os novos nomes podem cruzar com os antigos. Uma subpasta
-                # temporária evita sobrescrever qualquer um dos dois arquivos.
-                with tempfile.TemporaryDirectory(prefix=".renomear-", dir=str(staging_dir)) as temp:
-                    saved_original, saved_translation = Path(temp) / "original", Path(temp) / "translation"
-                    os.replace(staged_original, saved_original)
-                    os.replace(staged_translation, saved_translation)
-                    os.replace(saved_original, target_original)
-                    os.replace(saved_translation, target_translation)
-                staged_original, staged_translation = target_original, target_translation
-                manifest["files"]["original"]["path"] = staged_original.name
-                manifest["files"]["translation"]["path"] = staged_translation.name
-                with (staging_dir / "manifesto.json").open("w", encoding="utf-8", newline="\n") as stream:
-                    json.dump(manifest, stream, ensure_ascii=False, indent=2)
-                    stream.write("\n")
-            if is_canceled is not None and is_canceled():
+            staged_original, staged_translation = _adopt_final_names(
+                staging_dir, manifest, (staged_original, staged_translation),
+                (staging_dir / Path(final_original).name, staging_dir / Path(final_translation).name),
+            )
+            if _canceled(is_canceled):
                 return TranslationBundleResult(status="canceled")
             os.replace(staging_dir, final_dir)
         result = TranslationBundleResult(
@@ -188,5 +237,4 @@ def publish_translation_bundle(
     except Exception as exc:
         return TranslationBundleResult(status="failed", error=exc)
     finally:
-        if staging_dir is not None and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        _discard_staging(staging_dir)
