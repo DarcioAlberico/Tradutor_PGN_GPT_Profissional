@@ -908,11 +908,6 @@ class TranslationEditor:
         # `self.lang` e dos seletores existirem — ver `scoped_languages`.
         self.glossary = self.app.glossary_substitutions
         self.automatic_glossary = []
-        # O corretor de prosa (ROADMAP 26). O cache do dicionario e do PROCESSO e
-        # vive em `prose_spellcheck`; o que a janela guarda e so a trava da
-        # reagendagem, para nao empilhar um `after` por tecla enquanto o
-        # dicionario ainda esta sendo lido.
-        self._prose_retry_scheduled = False
         self._prose_glossary_key = None
         self._prose_glossary_vocabulary = frozenset()
         self.current_suggestions = []
@@ -3139,42 +3134,6 @@ class TranslationEditor:
         else:
             self.trans_text.tag_add("bold", inicio, fim)
         return "break"
-
-    def prose_dictionary(self):
-        """O dicionario do idioma da linha, ou `None` enquanto ele nao chegou.
-
-        A carga custa ~2,3 s e le 4,6 MB — na thread da interface isso e a janela
-        congelada na abertura, que e exatamente o que 2.11 tirou de todo o resto
-        do programa. Ela vai para uma thread, e **a janela pergunta** em vez de
-        ser chamada de volta: um retorno vindo da thread de carga precisaria de
-        `after` para voltar ao Tk, e `after` fora da thread principal levanta
-        `RuntimeError` (ROADMAP 26.5). Aqui o unico `after` e este, e ele roda
-        onde deve.
-
-        Ate a resposta chegar o texto fica sem marca — o mesmo que ele mostrava
-        antes deste recurso existir.
-        """
-        _origem, destino = self.current_row_languages()
-        dicionario = prose_spellcheck.request_dictionary(destino)
-        if dicionario is not None:
-            self._prose_retry_scheduled = False
-            return dicionario
-
-        # Uma reagendagem por vez: `highlight_spelling` roda a cada tecla, e sem
-        # a trava cada uma delas poria mais um `after` na fila enquanto o
-        # dicionario ainda estivesse sendo lido.
-        if prose_spellcheck.is_loading(destino) and not self._prose_retry_scheduled:
-            self._prose_retry_scheduled = True
-
-            def tentar():
-                self._prose_retry_scheduled = False
-                self.highlight_spelling()
-
-            try:
-                self.win.after(250, tentar)
-            except tk.TclError:  # pragma: no cover - janela ja fechada
-                self._prose_retry_scheduled = False
-        return None
 
     def glossary_vocabulary(self):
         """A terminologia do glossario DESTA janela, para o corretor nao marca-la.

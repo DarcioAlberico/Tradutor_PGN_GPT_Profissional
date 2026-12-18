@@ -1,8 +1,7 @@
 """Offline writing analysis independent of editors and provider internals.
 
 Analysis belongs on a worker thread: the default loader shares the existing
-per-process dictionary cache. UI callers can keep using request_dictionary's
-asynchronous warm-up. No failure is presented as a successful empty analysis.
+per-process dictionary cache. No failure is presented as a successful empty analysis.
 """
 
 from collections import OrderedDict

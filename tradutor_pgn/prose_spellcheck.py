@@ -86,8 +86,6 @@ _dictionaries: dict[str, SpellingDictionary | None] = {}
 # passou de 407 s para nao terminar. Ver ROADMAP 26.4.
 _registry_lock = threading.Lock()
 _language_locks: dict[str, threading.Lock] = {}
-# Idiomas cuja carga esta em andamento. Protegido por `_registry_lock`.
-_loading: set[str] = set()
 
 
 def dictionary_files(target_language):
@@ -124,8 +122,8 @@ def load_dictionary(target_language):
     """O dicionario do idioma, carregado uma vez por processo.
 
     A carga custa ~2,3 s e le 4,6 MB, entao ela NAO pode acontecer na thread da
-    interface (a mesma regra do 2.11). Quem chama de dentro da janela usa
-    `request_dictionary`.
+    interface (a mesma regra do 2.11): quem a pede e o assistente de escrita, na
+    thread dele (`writing_assistant`).
 
     Devolve `None` quando nao ha dicionario ou quando o `spylls` nao esta
     instalado — o corretor e a unica coisa que depende dele, e o programa
@@ -158,48 +156,6 @@ def load_dictionary(target_language):
         with _registry_lock:
             _dictionaries[chave] = dicionario
         return dicionario
-
-
-def is_loading(target_language):
-    """Ha uma carga deste idioma em andamento?"""
-    with _registry_lock:
-        return (target_language or "").lower() in _loading
-
-
-def request_dictionary(target_language):
-    """O dicionario se ele ja estiver pronto; senao pede a carga e devolve `None`.
-
-    **Quem pergunta e a interface, e nao a thread que avisa.** A versao anterior
-    recebia um `on_ready` e o chamava NA THREAD de carga; quem estava do outro
-    lado precisava de `win.after(...)` para voltar a thread do Tk, e `after`
-    registra um comando no interpretador Tk. Fora da thread principal isso
-    levanta `RuntimeError: main thread is not in main loop` sempre que a janela
-    ja morreu ou que nao ha mainloop rodando — a suite de janelas produziu isso
-    dezenas de vezes, uma por janela de teste (ROADMAP 26.5).
-
-    Assim nenhuma chamada Tk sai da thread principal: a janela pergunta, e se a
-    resposta ainda nao chegou ela **reagenda a si mesma** com o `after` dela,
-    que roda onde deve.
-    """
-    chave = (target_language or "").lower()
-    with _registry_lock:
-        if chave in _dictionaries:
-            return _dictionaries[chave]
-        if chave in _loading:
-            return None
-        if dictionary_files(chave) is None:
-            return None
-        _loading.add(chave)
-
-    def trabalho():
-        try:
-            load_dictionary(chave)
-        finally:
-            with _registry_lock:
-                _loading.discard(chave)
-
-    threading.Thread(target=trabalho, daemon=True).start()
-    return None
 
 
 def source_vocabulary(text):

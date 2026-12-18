@@ -136,10 +136,6 @@ def rule_type_value(label):
     return RULE_TYPE_BY_LABEL.get(label, GLOSSARY_RULE_SUGGESTION)
 
 
-def entry_pairs(entries):
-    return [glossary_entry_pair(entry) for entry in entries]
-
-
 def preview(text, limit=68):
     return common_preview(text, limit)
 
@@ -2620,19 +2616,6 @@ class GlossaryEditor:
         self.reload_all()
         self.show_message("Seleção incompleta; catálogo recarregado. Selecione novamente.", WARNING_COLOR)
         return None
-
-    def report_entry_vanished(self):
-        """A entrada editada nao existe mais como estava no arquivo."""
-        self.apply_filter()
-        self.clear_form()
-        messagebox.showwarning(
-            "Entrada não encontrada",
-            "A entrada que estava sendo editada foi alterada ou removida do "
-            "glossário por fora desta janela.\n\n"
-            "Nada foi gravado, para não sobrescrever outra entrada. A lista foi "
-            "recarregada.",
-            parent=self.win,
-        )
 
     def save_current(self):
         orig, new = self.current_pair()

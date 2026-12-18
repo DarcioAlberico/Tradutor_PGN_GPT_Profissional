@@ -239,41 +239,6 @@ class ProseSpellcheckTests(unittest.TestCase):
         self.assertEqual(len(chamadas), 1, "o dicionario foi carregado mais de uma vez")
         self.assertEqual(len(set(id(r) for r in resultados)), 1)
 
-    def test_the_loader_never_calls_back_into_the_caller(self):
-        """A janela PERGUNTA; a thread nao avisa (ROADMAP 26.5).
-
-        A versao anterior recebia um `on_ready` e o chamava na thread de carga.
-        Do outro lado isso virava `win.after(...)`, que registra um comando no
-        interpretador Tk — e fora da thread principal levanta `RuntimeError:
-        main thread is not in main loop`. A suite de janelas produziu esse
-        traceback uma vez por janela.
-
-        O contrato que substitui aquele: `request_dictionary` devolve o
-        dicionario ou `None`, e `is_loading` diz se vale a pena perguntar de
-        novo. Nenhuma das duas toca em nada de fora.
-        """
-        idioma = "zy-teste"
-        real = prose_spellcheck.dictionary_files
-        prose_spellcheck.dictionary_files = lambda alvo: (
-            real("pt") if alvo == idioma else real(alvo)
-        )
-        try:
-            self.assertIsNone(prose_spellcheck.request_dictionary(idioma))
-            for _ in range(200):  # ate 20 s; a carga leva ~2,3 s
-                if not prose_spellcheck.is_loading(idioma):
-                    break
-                time.sleep(0.1)
-            self.assertFalse(prose_spellcheck.is_loading(idioma))
-            self.assertIsNotNone(prose_spellcheck.request_dictionary(idioma))
-        finally:
-            prose_spellcheck.dictionary_files = real
-            prose_spellcheck._dictionaries.pop(idioma, None)
-            prose_spellcheck._language_locks.pop(idioma, None)
-
-    def test_asking_for_a_language_without_a_dictionary_starts_no_thread(self):
-        self.assertIsNone(prose_spellcheck.request_dictionary("it"))
-        self.assertFalse(prose_spellcheck.is_loading("it"))
-
     def test_a_suggestion_is_offered_for_the_typo(self):
         self.assertIn(
             "posição", prose_spellcheck.suggestions("posiçao", self.dicionario)

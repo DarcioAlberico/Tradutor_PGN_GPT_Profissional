@@ -123,10 +123,6 @@ def _keyring_module() -> Any:
     return keyring
 
 
-def keyring_available() -> bool:
-    return not dpapi_available() and _keyring_module() is not None
-
-
 def _keyring_account(provider_id: str, path: str | None) -> str:
     """A conta no chaveiro: o provedor e um resumo do caminho do arquivo, para
     duas pastas de dados (a instalada e a de um teste) nao trocarem chaves."""

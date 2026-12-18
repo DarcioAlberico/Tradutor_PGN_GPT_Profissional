@@ -101,10 +101,6 @@ def restore_deferred(keys, *, path=None, expected_revision=None):
     _change_decisions(keys, False, _DEFERRED_SECTION, _SECTION, path=path, expected_revision=expected_revision)
 
 
-def _change_ignored(keys, ignored, *, path=None):
-    _change_decisions(keys, ignored, _SECTION, _DEFERRED_SECTION, path=path)
-
-
 def _change_decisions(keys, enabled, section, other_section, *, path=None, expected=None, expected_revision=None):
     keys = list(keys)
     if not isinstance(enabled, bool) or any(not isinstance(k, str) or not _HASH.fullmatch(k) for k in keys):
