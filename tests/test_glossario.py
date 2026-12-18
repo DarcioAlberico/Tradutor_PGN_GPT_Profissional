@@ -2384,7 +2384,10 @@ class EmptyCleanupSpanRemovalTests(unittest.TestCase):
                 str(entrada), str(saida), {"junk": "", "keep": "fica"}, posicoes
             )
             texto = saida.read_text(encoding="utf-8")
-            self.assertIn("1. e4{fica} e5", texto)
+            # O espaco antes de `{junk}` fica: ele separa `e4` do `{fica}` que
+            # sobra colado a direita (ver test_pgn,
+            # test_an_emptied_comment_never_glues_the_moves_around_it).
+            self.assertIn("1. e4 {fica} e5", texto)
             self.assertNotIn("{}", texto)
 
 
