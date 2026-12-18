@@ -3689,15 +3689,18 @@ def _automatic_rules_query(
     return " AND ".join(clauses), params
 
 
-def _automatic_rules_checkpoint(
+def _scan_checkpoint(
     lidas: int,
     total: int,
     progress_callback: ProgressCallback | None,
     should_cancel: ShouldCancel | None,
     progress_every: int,
+    canceled: type[Exception],
 ) -> None:
+    """Ponto de parada das varreduras longas: cancela a cada 200 linhas e
+    avisa o progresso a cada `progress_every` e na ultima linha."""
     if should_cancel is not None and lidas % 200 == 0 and should_cancel():
-        raise AutomaticRulesCanceled()
+        raise canceled()
     if progress_callback and (lidas % progress_every == 0 or lidas == total):
         progress_callback(lidas, total)
 
@@ -3745,7 +3748,10 @@ def _iter_automatic_rule_rows(
         params,
     ):
         lidas += 1
-        _automatic_rules_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
+        _scan_checkpoint(
+            lidas, total, progress_callback, should_cancel, progress_every,
+            AutomaticRulesCanceled,
+        )
         yield row
 
     if progress_callback:
@@ -4070,19 +4076,6 @@ def _empty_move_notation_stats(
     }
 
 
-def _move_notation_checkpoint(
-    lidas: int,
-    total: int,
-    progress_callback: ProgressCallback | None,
-    should_cancel: ShouldCancel | None,
-    progress_every: int,
-) -> None:
-    if should_cancel is not None and lidas % 200 == 0 and should_cancel():
-        raise MoveNotationCanceled()
-    if progress_callback and (lidas % progress_every == 0 or lidas == total):
-        progress_callback(lidas, total)
-
-
 def _count_move_notation_change(
     stats: Stats, row_id: int, original: str, traduzido: str, novo: str, quantos: int,
     sample_limit: int,
@@ -4145,7 +4138,10 @@ def analyze_move_notation_updates(
     ):
         lidas += 1
         stats["scanned"] += 1
-        _move_notation_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
+        _scan_checkpoint(
+            lidas, total, progress_callback, should_cancel, progress_every,
+            MoveNotationCanceled,
+        )
 
         novo, quantos = fix_notation(original, traduzido, source_language, target_language)
         if quantos and novo != traduzido:
@@ -4203,7 +4199,10 @@ def apply_move_notation_updates(
     ):
         lidas += 1
         stats["scanned"] += 1
-        _move_notation_checkpoint(lidas, total, progress_callback, should_cancel, progress_every)
+        _scan_checkpoint(
+            lidas, total, progress_callback, should_cancel, progress_every,
+            MoveNotationCanceled,
+        )
 
         novo, quantos = fix_notation(original, traduzido, source_language, target_language)
         if not quantos or novo == traduzido:
