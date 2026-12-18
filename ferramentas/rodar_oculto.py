@@ -87,6 +87,65 @@ def _windows_api():
     return kernel32, user32, STARTUPINFOW, PROCESS_INFORMATION, wintypes
 
 
+def _startupinfo(STARTUPINFOW, area, handle_log):
+    """Inicio na area `area`, com a entrada fechada e as duas saidas no log."""
+    STARTF_USESTDHANDLES = 0x00000100
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(si)
+    si.lpDesktop = f"WinSta0\\{area}"
+    si.dwFlags = STARTF_USESTDHANDLES
+    si.hStdInput = None
+    si.hStdOutput = handle_log
+    si.hStdError = handle_log
+    return si
+
+
+def _bloco_de_ambiente():
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    bloco = "".join(f"{k}={v}\0" for k, v in env.items()) + "\0"
+    return ctypes.create_unicode_buffer(bloco, len(bloco))
+
+
+def _linha_de_comando(comando):
+    # O CreateProcessW nao acha `.venv/Scripts/python.exe` (relativo, com
+    # barras normais, como o Git Bash escreve): resolve antes, como o
+    # `subprocess` faria pelo PATH.
+    programa = shutil.which(comando[0]) or comando[0]
+    comando = [os.path.abspath(programa) if os.path.exists(programa) else programa, *comando[1:]]
+    return ctypes.create_unicode_buffer(subprocess.list2cmdline(comando))
+
+
+def _repassar(leitor, saida):
+    pedaco = leitor.read()
+    if pedaco:
+        saida.write(pedaco)
+        saida.flush()
+
+
+def _acompanhar(kernel32, processo, log_path, saida):
+    """Repassa o log ate o processo terminar; Ctrl+C encerra o processo."""
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as leitor:
+            while True:
+                terminou = kernel32.WaitForSingleObject(processo, 200) == 0
+                _repassar(leitor, saida)
+                if terminou:
+                    _repassar(leitor, saida)
+                    break
+    except KeyboardInterrupt:
+        kernel32.TerminateProcess(processo, 130)
+        kernel32.WaitForSingleObject(processo, 5000)
+
+
+def _remover_log(log_path):
+    for _ in range(10):
+        try:
+            os.remove(log_path)
+            break
+        except OSError:
+            time.sleep(0.2)
+
+
 def rodar_oculto(comando, area=AREA_PADRAO, saida=sys.stdout):
     """Roda `comando` (lista) na area de trabalho `area`. Devolve o codigo de saida."""
     import msvcrt
@@ -103,29 +162,14 @@ def rodar_oculto(comando, area=AREA_PADRAO, saida=sys.stdout):
     try:
         handle_log = msvcrt.get_osfhandle(log.fileno())
         os.set_handle_inheritable(handle_log, True)
-
-        STARTF_USESTDHANDLES = 0x00000100
-        si = STARTUPINFOW()
-        si.cb = ctypes.sizeof(si)
-        si.lpDesktop = f"WinSta0\\{area}"
-        si.dwFlags = STARTF_USESTDHANDLES
-        si.hStdInput = None
-        si.hStdOutput = handle_log
-        si.hStdError = handle_log
+        si = _startupinfo(STARTUPINFOW, area, handle_log)
         pi = PROCESS_INFORMATION()
 
         # Sem console proprio: o filho escreve no arquivo, que e repassado aqui.
         CREATE_NO_WINDOW = 0x08000000
         CREATE_UNICODE_ENVIRONMENT = 0x00000400
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-        bloco = "".join(f"{k}={v}\0" for k, v in env.items()) + "\0"
-        env_buffer = ctypes.create_unicode_buffer(bloco, len(bloco))
-        # O CreateProcessW nao acha `.venv/Scripts/python.exe` (relativo, com
-        # barras normais, como o Git Bash escreve): resolve antes, como o
-        # `subprocess` faria pelo PATH.
-        programa = shutil.which(comando[0]) or comando[0]
-        comando = [os.path.abspath(programa) if os.path.exists(programa) else programa, *comando[1:]]
-        linha = ctypes.create_unicode_buffer(subprocess.list2cmdline(comando))
+        env_buffer = _bloco_de_ambiente()
+        linha = _linha_de_comando(comando)
 
         ok = kernel32.CreateProcessW(
             None, linha, None, None, True,
@@ -136,23 +180,7 @@ def rodar_oculto(comando, area=AREA_PADRAO, saida=sys.stdout):
             raise ctypes.WinError(ctypes.get_last_error())
 
         codigo = wintypes.DWORD()
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as leitor:
-                while True:
-                    terminou = kernel32.WaitForSingleObject(pi.hProcess, 200) == 0
-                    pedaco = leitor.read()
-                    if pedaco:
-                        saida.write(pedaco)
-                        saida.flush()
-                    if terminou:
-                        resto = leitor.read()
-                        if resto:
-                            saida.write(resto)
-                            saida.flush()
-                        break
-        except KeyboardInterrupt:
-            kernel32.TerminateProcess(pi.hProcess, 130)
-            kernel32.WaitForSingleObject(pi.hProcess, 5000)
+        _acompanhar(kernel32, pi.hProcess, log_path, saida)
         kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(codigo))
         kernel32.CloseHandle(pi.hThread)
         kernel32.CloseHandle(pi.hProcess)
@@ -160,12 +188,7 @@ def rodar_oculto(comando, area=AREA_PADRAO, saida=sys.stdout):
     finally:
         log.close()
         user32.CloseDesktop(desktop)
-        for _ in range(10):
-            try:
-                os.remove(log_path)
-                break
-            except OSError:
-                time.sleep(0.2)
+        _remover_log(log_path)
 
 
 def main(argv=None):

@@ -226,7 +226,7 @@ class TraduzirComClienteFalsoTests(unittest.TestCase):
                 itens = responder(pedido["itens"])
                 resposta = type("R", (), {})()
                 resposta.content = [teste.Bloco(json.dumps({"itens": itens}))]
-                resposta.stop_reason = "end_turn"
+                resposta.stop_reason = getattr(teste, "stop_reason", "end_turn")
                 resposta.usage = teste.Uso()
                 return resposta
 
@@ -286,6 +286,310 @@ class TraduzirComClienteFalsoTests(unittest.TestCase):
         self.assertFalse(por_id[1]["sentinela_ok"])
         self.assertEqual(por_id[1]["final"], "")
         self.assertEqual(por_id[2]["final"], "sem marcador")
+
+    def rodar(self, responder, modelo="claude-opus-5", lote=20, max_lotes=0, amostra=None):
+        import contextlib
+        import io
+        saida = io.StringIO()
+        with contextlib.redirect_stdout(saida):
+            piloto.traduzir(type("A", (), {"modelo": modelo, "lote": lote, "max_lotes": max_lotes})(),
+                            client=self.cliente(responder), amostra=self.amostra() if amostra is None else amostra)
+        dados = json.loads((piloto.PASTA / f"traducoes-{modelo}.json").read_text(encoding="utf-8"))
+        return dados, saida.getvalue()
+
+    def test_an_item_that_never_comes_back_is_recorded_as_failed(self):
+        dados, saida = self.rodar(lambda itens: [])
+        self.assertEqual([r["ids"] for r in dados["requisicoes"]], [[1, 2], [1], [2]])
+        self.assertEqual([r.get("reenvio", False) for r in dados["requisicoes"]], [False, True, True])
+        self.assertEqual(dados["resultados"], [
+            {"id": 1, "cru": None, "final": "", "sentinela_ok": False, "falhou": True},
+            {"id": 2, "cru": None, "final": "", "sentinela_ok": False, "falhou": True}])
+        self.assertEqual(dados["resumo"]["reenvios"], 2)
+        self.assertEqual(dados["resumo"]["itens"], 2)
+        self.assertEqual(dados["resumo"]["uso_total"],
+                         {"input_tokens": 300, "output_tokens": 120, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 0})
+        self.assertIn("lote 1/1: end_turn, 100 in / 40 out, cache lido 30, ", saida)
+        self.assertIn(" s, 2 problema(s)\n", saida)
+        self.assertTrue(saida.rstrip().endswith("gravado em piloto/traducoes-claude-opus-5.json"))
+
+    def test_max_lotes_translates_only_the_first_batches_and_skips_the_rest(self):
+        chamadas = []
+
+        def responder(itens):
+            chamadas.append([i["id"] for i in itens])
+            return [{"id": i["id"], "traducao": "ok"} for i in itens]
+
+        dados, saida = self.rodar(responder, lote=1, max_lotes=1)
+        self.assertEqual(chamadas, [[1]])
+        self.assertEqual([r["id"] for r in dados["resultados"]], [1])
+        self.assertNotIn("falhou", dados["resultados"][0])
+        self.assertIn("lote 1/1:", saida)
+
+    def test_batches_are_cut_by_the_batch_size_and_truncation_is_counted(self):
+        self.stop_reason = "max_tokens"
+        chamadas = []
+
+        def responder(itens):
+            chamadas.append([i["id"] for i in itens])
+            return [{"id": i["id"], "traducao": "ok"} for i in itens]
+
+        dados, saida = self.rodar(responder, modelo="modelo-sem-preco", lote=1)
+        self.assertEqual(chamadas, [[1], [2]])
+        self.assertEqual(dados["resumo"]["cortados_por_max_tokens"], 2)
+        self.assertIsNone(dados["resumo"]["custo_usd"])
+        self.assertEqual(dados["resumo"]["modelo"], "modelo-sem-preco")
+        self.assertIn("lote 2/2: max_tokens", saida)
+
+    def test_an_empty_sample_still_writes_a_zeroed_summary(self):
+        dados, _saida = self.rodar(lambda itens: [], amostra=[])
+        self.assertEqual(dados["resumo"]["uso_total"],
+                         {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0})
+        self.assertEqual(dados["resumo"]["custo_usd"], 0.0)
+        self.assertEqual((dados["resumo"]["requisicoes"], dados["resumo"]["segundos"]), (0, 0))
+        self.assertEqual((dados["requisicoes"], dados["resultados"]), ([], []))
+
+
+class PastaTemporaria(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for nome, valor in (("PASTA", Path(self.tmp.name) / "piloto"), ("BANCO", Path(self.tmp.name) / "banco.db")):
+            self.addCleanup(setattr, piloto, nome, getattr(piloto, nome))
+            setattr(piloto, nome, valor)
+
+    def capturar(self, funcao, *args):
+        import contextlib
+        import io
+        saida = io.StringIO()
+        with contextlib.redirect_stdout(saida):
+            funcao(*args)
+        return saida.getvalue()
+
+
+class AmostrarTests(PastaTemporaria):
+    def banco(self, arquivos):
+        import sqlite3
+        conn = sqlite3.connect(piloto.BANCO)
+        conn.executescript("""
+            CREATE TABLE comments (id INTEGER PRIMARY KEY, original_comment TEXT, translated_comment TEXT,
+                                   verified INTEGER, source_language TEXT, target_language TEXT);
+            CREATE TABLE comment_history (id INTEGER PRIMARY KEY, comment_id INTEGER, created_at TEXT,
+                                          previous_translation TEXT, action TEXT);
+            CREATE TABLE occurrences (source_file TEXT);
+        """)
+        conn.executemany("INSERT INTO comments VALUES (?, ?, ?, ?, ?, ?)", [
+            (1, "and Black is fine after", "humano1", 1, "en", "pt"),
+            (2, "x" * 300, "atual2", 0, "en", "pt"),
+            (3, ", A. Karpov-B. Kasparov, Linares 1993.", "atual3", 0, "en", "pt"),
+            (4, "and fine after", "outro par", 0, "en", "es"),
+            (5, "Nothing special.", None, 0, "en", "pt"),
+        ])
+        conn.executemany("INSERT INTO comment_history VALUES (?, ?, ?, ?, ?)", [
+            (1, 1, "2026-07-01 10:00:00", "maquina1", "verify"),
+            (2, 1, "2026-07-02 10:00:00", "segunda", "edit"),
+            (3, 3, "2026-08-01 09:00:00", None, "edit"),
+        ])
+        conn.executemany("INSERT INTO occurrences VALUES (?)", [(a,) for a in arquivos])
+        conn.commit()
+        conn.close()
+
+    def test_the_sample_comes_from_the_database_with_context_and_summary(self):
+        pgn = Path(self.tmp.name) / "livro.pgn"
+        pgn.write_text("1. e4 e5 2. Nf3 {and Black is fine after} 2... Nc6 *\n", encoding="utf-8")
+        ausente = str(Path(self.tmp.name) / "sumiu.pgn")
+        self.banco([str(pgn), ausente])
+        saida = self.capturar(piloto.amostrar, None)
+        amostra = json.loads((piloto.PASTA / "amostra.json").read_text(encoding="utf-8"))
+        comum = {"verificada": False, "primeira_acao": None}
+        self.assertEqual(amostra, [
+            {"id": 1, "original": "and Black is fine after", "google": "maquina1", "humano": "humano1", "julgada": True,
+             "primeira_acao": "verify", "verificada": True, "estrato": "preposicao",
+             "lance_anterior": "2. Nf3", "lance_seguinte": "2... Nc6"},
+            {"id": 3, "original": ", A. Karpov-B. Kasparov, Linares 1993.", "google": "atual3", "humano": "atual3",
+             "julgada": False, **comum, "primeira_acao": "edit", "estrato": "citacao", "lance_anterior": "", "lance_seguinte": ""},
+            {"id": 2, "original": "x" * 300, "google": "atual2", "humano": "atual2", "julgada": False, **comum,
+             "estrato": "longo", "lance_anterior": "", "lance_seguinte": ""},
+        ])
+        self.assertEqual(saida, (
+            f"[aviso] PGN nao encontrado, sem contexto de lances: {ausente}\n"
+            f"3 comentarios em {piloto.PASTA / 'amostra.json'}\n"
+            "  por estrato: {'preposicao': 1, 'citacao': 1, 'longo': 1}\n"
+            "  julgadas por humano: 1 (1 aceitas sem editar = 100 % — a regua do Google nesta amostra)\n"
+            "  com contexto de lances: 1\n"))
+
+
+def _item(cid, original, estrato, julgada=False, acao=None, humano=""):
+    return {"id": cid, "original": original, "google": "g", "humano": humano, "julgada": julgada,
+            "primeira_acao": acao, "estrato": estrato}
+
+
+class AvaliarMotorTests(unittest.TestCase):
+    def setUp(self):
+        original = piloto.evaluate_translation_quality
+        self.addCleanup(setattr, piloto, "evaluate_translation_quality", original)
+        piloto.evaluate_translation_quality = lambda o, t, *_: [f"aviso {t[:1]}: detalhe"] if "!" in t else []
+
+    def test_each_count_of_an_engine(self):
+        amostra = [
+            _item(1, "After 12.Nf3 it is fine.", "preposicao", julgada=True, acao="edit", humano="Depois de 12.Cf3  ok."),
+            _item(2, "Black is fine after", "preposicao", julgada=True, acao="edit_verify", humano="outro texto"),
+            _item(3, "long", "longo", julgada=True, acao="verify", humano="igual"),
+            _item(4, "cited", "citacao"),
+            _item(5, "fora do motor", "longo"),
+        ]
+        traducoes = {1: "Depois de 12.Cf3 ok.", 2: "A! as pretas", 3: "   ", 4: "B! 13.Bb5"}
+        contagem = piloto.avaliar_motor(amostra, traducoes)
+        semelhanca = piloto.similaridade("A! as pretas", "outro texto")
+        self.assertEqual(contagem, {
+            "itens": 4, "com_aviso_qa": 2, "ancora_divergente": 1, "vazias": 1,
+            "avisos_mais_comuns": [("aviso A", 1), ("aviso B", 1)],
+            "julgadas_editadas": 2, "iguais_ao_texto_do_humano": 1,
+            "similaridade_media_com_o_humano": round((1.0 + semelhanca) / 2, 3),
+            "por_estrato": {"preposicao": {"itens": 2, "com_aviso_qa": 1, "ancora_divergente": 0},
+                            "citacao": {"itens": 1, "com_aviso_qa": 1, "ancora_divergente": 1},
+                            "longo": {"itens": 1, "com_aviso_qa": 0, "ancora_divergente": 0}},
+        })
+        self.assertEqual(list(contagem), ["itens", "com_aviso_qa", "ancora_divergente", "vazias", "avisos_mais_comuns",
+                                          "julgadas_editadas", "iguais_ao_texto_do_humano",
+                                          "similaridade_media_com_o_humano", "por_estrato"])
+
+    def test_without_edited_judged_lines_there_is_no_similarity(self):
+        contagem = piloto.avaliar_motor([_item(1, "x", "longo")], {1: None})
+        self.assertIsNone(contagem["similaridade_media_com_o_humano"])
+        self.assertEqual(contagem["vazias"], 1)
+
+
+RELATORIO_ESPERADO = (
+    '# Piloto do modelo de linguagem — avaliacao automatica\n'
+    '\n'
+    'Amostra: 2 comentarios; 2 julgados por humano, dos quais 1 editados (a referencia da similaridade).\n'
+    '\n'
+    '| motor | itens | com aviso QA | ancora divergente | vazias | iguais ao humano (das editadas) | similaridade media |\n'
+    '|---|---|---|---|---|---|---|\n'
+    '| google | 2 | 0 | 0 | 0 | 0/1 | 0.0 |\n'
+    '| google-hoje | 2 | 0 | 0 | 0 | 0/1 | 0.0 |\n'
+    '| claude-opus-5 | 2 | 1 | 0 | 1 | 0/1 | 0.973 |\n'
+    '| modelo-x | 2 | 1 | 0 | 1 | 0/1 | 0.973 |\n'
+    '\n'
+    '## google\n'
+    '\n'
+    'Por estrato (itens / com aviso QA / ancora divergente):\n'
+    '- preposicao: 1 / 0 / 0\n'
+    '- citacao: 0 / 0 / 0\n'
+    '- longo: 1 / 0 / 0\n'
+    '\n'
+    'Avisos mais comuns:\n'
+    '\n'
+    '## google-hoje\n'
+    '\n'
+    'Por estrato (itens / com aviso QA / ancora divergente):\n'
+    '- preposicao: 1 / 0 / 0\n'
+    '- citacao: 0 / 0 / 0\n'
+    '- longo: 1 / 0 / 0\n'
+    '\n'
+    'Avisos mais comuns:\n'
+    '\n'
+    '## claude-opus-5\n'
+    '\n'
+    'Por estrato (itens / com aviso QA / ancora divergente):\n'
+    '- preposicao: 1 / 0 / 0\n'
+    '- citacao: 0 / 0 / 0\n'
+    '- longo: 1 / 1 / 0\n'
+    '\n'
+    'Avisos mais comuns:\n'
+    '- 1x aviso A\n'
+    '\n'
+    '## modelo-x\n'
+    '\n'
+    'Por estrato (itens / com aviso QA / ancora divergente):\n'
+    '- preposicao: 1 / 0 / 0\n'
+    '- citacao: 0 / 0 / 0\n'
+    '- longo: 1 / 1 / 0\n'
+    '\n'
+    'Avisos mais comuns:\n'
+    '- 1x aviso A\n'
+    '\n'
+    '## Custo e mecanica — claude-opus-5 (2026-12-01 10:00)\n'
+    '\n'
+    '- requisicoes: 2 (1 reenvios individuais), 3.5 s no total\n'
+    '- tokens: entrada 140 (cache lido 30, cache escrito 10), saida 40\n'
+    '- por linha: 140 de entrada, 40 de saida\n'
+    '- cache lido / entrada total: 21 %\n'
+    '- lotes cortados por max_tokens: 1\n'
+    '- custo: US$ 0.0123\n'
+    '- sentinela ⟦n⟧: 1 falha(s) em 1 item(ns) mascarados\n'
+    '- lances que fix_move_notation ainda corrigiu: 2\n'
+    '- itens em que normalize_prose mudaria algo (artefatos do gtx?): 1\n'
+    '- itens sem resposta: 1\n'
+    '- problemas de lote: 2x id N faltou; 1x json invalido: x\n'
+    '\n'
+    '## Custo e mecanica — modelo-x (2026-12-01 10:00)\n'
+    '\n'
+    '- requisicoes: 2 (1 reenvios individuais), 3.5 s no total\n'
+    '- tokens: entrada 140 (cache lido 30, cache escrito 10), saida 40\n'
+    '- cache lido / entrada total: 21 %\n'
+    '- lotes cortados por max_tokens: 1\n'
+    '- custo: modelo sem preco na tabela\n'
+    '- sentinela ⟦n⟧: 1 falha(s) em 1 item(ns) mascarados\n'
+    '- lances que fix_move_notation ainda corrigiu: 2\n'
+    '- itens em que normalize_prose mudaria algo (artefatos do gtx?): 1\n'
+    '- itens sem resposta: 1\n'
+    '\n'
+    'A regua que decide nao esta aqui: e a leitura cega (`folha` e `apurar`). Google hoje: 64 % aceitas sem editar no banco de dev; barra do piloto: >= 80 %.\n'
+)
+
+
+class AvaliarTests(PastaTemporaria):
+    def setUp(self):
+        super().setUp()
+        original = piloto.evaluate_translation_quality
+        self.addCleanup(setattr, piloto, "evaluate_translation_quality", original)
+        piloto.evaluate_translation_quality = lambda o, t, *_: [f"aviso {t[:1]}: detalhe"] if "!" in t else []
+        piloto.PASTA.mkdir()
+        amostra = [
+            _item(1, "White plays [%cal Ra1h8] and wins.", "longo", julgada=True, acao="edit", humano="As brancas vencem."),
+            _item(2, "Black is fine after", "preposicao", julgada=True, acao="verify"),
+        ]
+        (piloto.PASTA / "amostra.json").write_text(json.dumps(amostra), encoding="utf-8")
+        uso = {"input_tokens": 100, "output_tokens": 40, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 10}
+        for modelo, custo, itens, problemas in (("claude-opus-5", 0.0123, 1, ["id 2 faltou", "id 17 faltou", "json invalido: x"]),
+                                                 ("modelo-x", None, 0, [])):
+            (piloto.PASTA / f"traducoes-{modelo}.json").write_text(json.dumps({
+                "resumo": {"modelo": modelo, "quando": "2026-12-01 10:00", "itens": itens, "requisicoes": 2, "reenvios": 1,
+                           "cortados_por_max_tokens": 1, "uso_total": uso, "custo_usd": custo, "segundos": 3.5},
+                "requisicoes": [{"problemas": problemas}],
+                "resultados": [{"id": 1, "final": "As brancas! vencem.", "sentinela_ok": False, "lances_corrigidos": 2,
+                                "prosa_mudaria": True},
+                               {"id": 2, "final": "", "falhou": True}],
+            }), encoding="utf-8")
+
+    def test_the_report_is_written_and_printed(self):
+        saida = self.capturar(piloto.avaliar, None)
+        relatorio = (piloto.PASTA / "relatorio.md").read_text(encoding="utf-8")
+        self.assertEqual(relatorio, RELATORIO_ESPERADO)
+        self.assertEqual(saida, relatorio + "\ngravado em piloto/relatorio.md\n")
+
+
+class SortearTests(unittest.TestCase):
+    def test_the_draw_is_reproducible_and_each_stratum_takes_its_quota(self):
+        linhas = [linha(n, f"move {n} after") for n in range(10)]
+        linhas += [linha(100 + n, "y" * 300, julgada=n % 2 == 0) for n in range(6)]
+        estratos = (("preposicao", 3), ("longo", 4))
+        amostra = piloto.sortear_estratificado(linhas, estratos=estratos, semente=7)
+        self.assertEqual(amostra, piloto.sortear_estratificado(linhas, estratos=estratos, semente=7))
+        self.assertEqual([a["estrato"] for a in amostra], ["preposicao"] * 3 + ["longo"] * 4)
+        self.assertEqual([a["julgada"] for a in amostra[3:]], [True, True, True, False])
+        import random
+        sorteio = random.Random(7)
+        julgadas = list(linhas[:10])
+        sorteio.shuffle(julgadas)
+        sorteio.shuffle([])
+        longas_julgadas, longas_outras = linhas[10::2], linhas[11::2]
+        sorteio.shuffle(longas_julgadas)
+        sorteio.shuffle(longas_outras)
+        esperado = julgadas[:3] + longas_julgadas + longas_outras[:1]
+        self.assertEqual([a["id"] for a in amostra], [l["id"] for l in esperado])
 
 
 if __name__ == "__main__":

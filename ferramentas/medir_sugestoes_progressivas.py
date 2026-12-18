@@ -57,111 +57,127 @@ def measure(*, repeats: int, include_baseline: bool, budget_ms: float = 3000) ->
         for size in initial["sizes"].values():
             del size["target_met"]
         report["initial_detection_stage_only"] = initial
-        rows = []
         selected = [(case["id"], item.original) for case in corpus["cases"]
                     for item in assistant.analyze_initial(_request(case, "spelling")).issues
                     if item.category == "SPELLING"]
-        # The same first yield, direct vs a warm single thread, isolates the
-        # scheduling overhead without exploring the known expensive tail.
-        direct, threaded = [], []
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            for _ in range(repeats):
-                for _, word in selected:
-                    started = time.perf_counter()
-                    next(iter(dictionary.suggest(word)), None)
-                    direct.append((time.perf_counter() - started) * 1000)
-                    started = time.perf_counter()
-                    executor.submit(next, iter(dictionary.suggest(word)), None).result()
-                    threaded.append((time.perf_counter() - started) * 1000)
-        report["in_process_first_yield"] = {
-            "samples": len(direct), "direct_p95_ms": percentile95(direct),
-            "thread_p95_ms": percentile95(threaded), "thread_cancellation_is_hard_bound": False,
-        }
-
-        def sample(case_id: str, word: str) -> dict[str, Any]:
-            done = threading.Event()
-            first: list[float] = []
-            final: list[SuggestionSnapshot] = []
-            warm = process._process is not None and process._process.is_alive()
-            started = time.perf_counter()
-
-            def receive(snapshot: SuggestionSnapshot) -> None:
-                if snapshot.suggestions and not first:
-                    first.append((time.perf_counter() - started) * 1000)
-                if snapshot.state not in {"loading", "pending", "partial"}:
-                    final.append(snapshot)
-                    done.set()
-
-            process.submit("measurement", word, receive)
-            if not done.wait(15):
-                raise RuntimeError("bounded sample did not finish")
-            return {"case_id": case_id, "warm_child_at_submit": warm,
-                    "first_option_ms": first[0] if first else None,
-                    "terminal_ms": (time.perf_counter() - started) * 1000,
-                    "terminal_state": final[-1].state, "option_count": len(final[-1].suggestions)}
-
+        report["in_process_first_yield"] = _in_process_first_yield(dictionary, selected, repeats)
         # This reviewed typo has five quick suggestions: the next sample can
         # measure a reused, dictionary-warm child as well as cold replacements.
-        report["process_cold_warmup"] = sample("spelling-accent-warmup", "peao")
-        for _ in range(repeats):
-            for case_id, word in selected:
-                rows.append(sample(case_id, word))
+        report["process_cold_warmup"] = _bounded_sample(process, "spelling-accent-warmup", "peao")
+        rows = [_bounded_sample(process, case_id, word) for _ in range(repeats) for case_id, word in selected]
         report["bounded_process_samples"] = rows
-        report["bounded_process_summary"] = {
-            "samples": len(rows), "with_first": sum(row["first_option_ms"] is not None for row in rows),
-            "first_option_p95_ms": percentile95([row["first_option_ms"] for row in rows
-                                                if row["first_option_ms"] is not None]),
-            "terminal_p95_ms": percentile95([row["terminal_ms"] for row in rows]),
-            "timeouts": sum(row["terminal_state"] == "timed_out" for row in rows),
-            "first_option_with_initial_startup_p95_ms": percentile95([
-                report["process_cold_warmup"]["first_option_ms"],
-                *[row["first_option_ms"] for row in rows if row["first_option_ms"] is not None],
-            ]),
-        }
-        for warm in (False, True):
-            values = [row["first_option_ms"] for row in rows if row["first_option_ms"] is not None
-                      and row["warm_child_at_submit"] is warm]
-            report["bounded_process_summary"]["warm" if warm else "cold"] = {
-                "samples": len(values), "min_ms": min(values) if values else None,
-                "median_ms": statistics.median(values) if values else None,
-                "max_ms": max(values) if values else None,
-                "p95_ms": percentile95(values) if values else None,
-            }
-        by_id = dict(selected)
-        started = time.perf_counter()
-        first_ready, finished = threading.Event(), threading.Event()
-        pair: dict[str, dict[str, Any]] = {owner: {} for owner in ("one", "two")}
-        resources = {"peak_children": 0, "peak_pending": 0}
-
-        def observer(owner: str, snapshot: SuggestionSnapshot) -> None:
-            elapsed = (time.perf_counter() - started) * 1000
-            resources["peak_children"] = max(resources["peak_children"], len(multiprocessing.active_children()))
-            if snapshot.suggestions:
-                pair[owner].setdefault("first_option_ms", elapsed)
-                if owner == "one":
-                    first_ready.set()
-            if snapshot.state not in {"loading", "partial", "pending"}:
-                pair[owner].update(terminal_ms=elapsed, terminal_state=snapshot.state,
-                                   option_count=len(snapshot.suggestions))
-                if all("terminal_state" in row for row in pair.values()):
-                    finished.set()
-
-        process.submit("one", by_id["TA-004"], lambda snapshot: observer("one", snapshot))
-        if not first_ready.wait(12):
-            raise RuntimeError("missing first window prefix")
-        second_submitted_ms = (time.perf_counter() - started) * 1000
-        for _ in range(30):
-            process.submit("two", by_id["spelling-accent"], lambda snapshot: observer("two", snapshot))
-            resources["peak_pending"] = max(resources["peak_pending"], len(process._pending))
-        if not finished.wait(15):
-            raise RuntimeError("two-window sequence did not finish")
-        pair["two"]["first_option_after_submit_ms"] = pair["two"]["first_option_ms"] - second_submitted_ms
-        report["two_window_fifo_burst"] = {"owners": pair, "second_owner_submissions": 30, **resources}
+        report["bounded_process_summary"] = _bounded_summary(rows, report["process_cold_warmup"])
+        report["two_window_fifo_burst"] = _two_window_fifo_burst(process, dict(selected))
         return report
     finally:
         process.shutdown()
         process._thread.join(3)
         assistant.shutdown()
+
+
+def _in_process_first_yield(dictionary: Any, selected: list[tuple[str, str]], repeats: int) -> dict[str, Any]:
+    # The same first yield, direct vs a warm single thread, isolates the
+    # scheduling overhead without exploring the known expensive tail.
+    direct: list[float] = []
+    threaded: list[float] = []
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        for _ in range(repeats):
+            for _, word in selected:
+                started = time.perf_counter()
+                next(iter(dictionary.suggest(word)), None)
+                direct.append((time.perf_counter() - started) * 1000)
+                started = time.perf_counter()
+                executor.submit(next, iter(dictionary.suggest(word)), None).result()
+                threaded.append((time.perf_counter() - started) * 1000)
+    return {
+        "samples": len(direct), "direct_p95_ms": percentile95(direct),
+        "thread_p95_ms": percentile95(threaded), "thread_cancellation_is_hard_bound": False,
+    }
+
+
+def _bounded_sample(process: SpellingSuggestionService, case_id: str, word: str) -> dict[str, Any]:
+    """One word through the bounded child: first option, terminal state and time."""
+    done = threading.Event()
+    first: list[float] = []
+    final: list[SuggestionSnapshot] = []
+    warm = process._process is not None and process._process.is_alive()
+    started = time.perf_counter()
+
+    def receive(snapshot: SuggestionSnapshot) -> None:
+        if snapshot.suggestions and not first:
+            first.append((time.perf_counter() - started) * 1000)
+        if snapshot.state not in {"loading", "pending", "partial"}:
+            final.append(snapshot)
+            done.set()
+
+    process.submit("measurement", word, receive)
+    if not done.wait(15):
+        raise RuntimeError("bounded sample did not finish")
+    return {"case_id": case_id, "warm_child_at_submit": warm,
+            "first_option_ms": first[0] if first else None,
+            "terminal_ms": (time.perf_counter() - started) * 1000,
+            "terminal_state": final[-1].state, "option_count": len(final[-1].suggestions)}
+
+
+def _bounded_summary(rows: list[dict[str, Any]], warmup: dict[str, Any]) -> dict[str, Any]:
+    firsts = [row["first_option_ms"] for row in rows if row["first_option_ms"] is not None]
+    summary: dict[str, Any] = {
+        "samples": len(rows), "with_first": sum(row["first_option_ms"] is not None for row in rows),
+        "first_option_p95_ms": percentile95(firsts),
+        "terminal_p95_ms": percentile95([row["terminal_ms"] for row in rows]),
+        "timeouts": sum(row["terminal_state"] == "timed_out" for row in rows),
+        "first_option_with_initial_startup_p95_ms": percentile95([warmup["first_option_ms"], *firsts]),
+    }
+    for warm in (False, True):
+        summary["warm" if warm else "cold"] = _latency_summary(_first_options(rows, warm=warm))
+    return summary
+
+
+def _first_options(rows: list[dict[str, Any]], *, warm: bool) -> list[float]:
+    return [row["first_option_ms"] for row in rows if row["first_option_ms"] is not None
+            and row["warm_child_at_submit"] is warm]
+
+
+def _latency_summary(values: list[float]) -> dict[str, Any]:
+    return {
+        "samples": len(values), "min_ms": min(values) if values else None,
+        "median_ms": statistics.median(values) if values else None,
+        "max_ms": max(values) if values else None,
+        "p95_ms": percentile95(values) if values else None,
+    }
+
+
+def _two_window_fifo_burst(process: SpellingSuggestionService, by_id: dict[str, str]) -> dict[str, Any]:
+    """A second window floods the queue while the first still waits for its options."""
+    started = time.perf_counter()
+    first_ready, finished = threading.Event(), threading.Event()
+    pair: dict[str, dict[str, Any]] = {owner: {} for owner in ("one", "two")}
+    resources = {"peak_children": 0, "peak_pending": 0}
+
+    def observer(owner: str, snapshot: SuggestionSnapshot) -> None:
+        elapsed = (time.perf_counter() - started) * 1000
+        resources["peak_children"] = max(resources["peak_children"], len(multiprocessing.active_children()))
+        if snapshot.suggestions:
+            pair[owner].setdefault("first_option_ms", elapsed)
+            if owner == "one":
+                first_ready.set()
+        if snapshot.state not in {"loading", "partial", "pending"}:
+            pair[owner].update(terminal_ms=elapsed, terminal_state=snapshot.state,
+                               option_count=len(snapshot.suggestions))
+            if all("terminal_state" in row for row in pair.values()):
+                finished.set()
+
+    process.submit("one", by_id["TA-004"], lambda snapshot: observer("one", snapshot))
+    if not first_ready.wait(12):
+        raise RuntimeError("missing first window prefix")
+    second_submitted_ms = (time.perf_counter() - started) * 1000
+    for _ in range(30):
+        process.submit("two", by_id["spelling-accent"], lambda snapshot: observer("two", snapshot))
+        resources["peak_pending"] = max(resources["peak_pending"], len(process._pending))
+    if not finished.wait(15):
+        raise RuntimeError("two-window sequence did not finish")
+    pair["two"]["first_option_after_submit_ms"] = pair["two"]["first_option_ms"] - second_submitted_ms
+    return {"owners": pair, "second_owner_submissions": 30, **resources}
 
 
 def main() -> int:

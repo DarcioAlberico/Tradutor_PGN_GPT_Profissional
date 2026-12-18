@@ -503,8 +503,12 @@ def test_prune_keeps_portuguese_and_what_the_server_requires(tmp_path):
         "languageClasses=org.languagetool.language.PortugalPortuguese\n",
         encoding="utf-8")
 
-    packaging.prune_languages(lt)
+    removed = packaging.prune_languages(lt)
 
+    assert removed == [f"org/languagetool/{kind}/{code}" for kind in ("resource", "rules", "tagging")
+                       for code in ("de", "de-DE-x-simple-language", "uk")] + [
+        f"libs/{name}" for name in ("ca-pos-dict.jar", "de-pos-dict.jar", "es-pos-dict.jar", "junit.jar",
+                                    "languagetool-core-tests.jar", "morfologik-ukrainian-lt.jar")]
     for kind in ("resource", "rules", "tagging"):
         assert sorted(p.name for p in (lt / "org/languagetool" / kind).iterdir()) == (
             ["ca", "disambiguation", "en", "es", "pt"] if kind == "tagging" else ["ca", "en", "es", "pt"])
@@ -576,3 +580,234 @@ def test_full_review_clears_the_audit_with_attribution(tmp_path, monkeypatch):
     assert audit["unresolved"] == []
     assert [r["item"] for r in audit["resolved_by_review"]] == _audit()["unresolved"]
     assert {r["reviewed_by"] for r in audit["resolved_by_review"]} == {"Revisor"}
+
+
+@pytest.mark.parametrize("name", ["tool/ctrl\x01char", "tool/space ", "tool//double", "tool/./here", "tool/nul.txt", "tool/LPT1.log", 'tool/a"b'])
+def test_safe_path_rejects_each_windows_hazard(name):
+    with pytest.raises(ValueError, match="unsafe archive path"):
+        packaging._safe_path(name)
+
+
+def test_safe_path_keeps_ordinary_names():
+    assert packaging._safe_path("tool/libs/server.jar") == packaging.PurePosixPath("tool/libs/server.jar")
+    assert packaging._safe_path("tool/dir/") == packaging.PurePosixPath("tool/dir")
+    assert packaging._safe_path("tool/console.txt") == packaging.PurePosixPath("tool/console.txt")
+
+
+def test_extraction_writes_files_and_directories_under_the_root(tmp_path):
+    path = tmp_path / "source.zip"
+    with zipfile.ZipFile(path, "w") as zipped:
+        zipped.writestr("tool/", b"")
+        zipped.writestr("tool/server.jar", b"server")
+        zipped.writestr("tool/empty/", b"")
+        zipped.writestr("tool/libs/deep/a.jar", b"deep")
+    target = tmp_path / "target"
+    packaging.extract_zip(path, target, package(path.read_bytes()))
+    assert sorted(p.relative_to(target).as_posix() for p in target.rglob("*")) == [
+        "empty", "libs", "libs/deep", "libs/deep/a.jar", "server.jar"]
+    assert (target / "libs/deep/a.jar").read_bytes() == b"deep"
+
+
+def test_extraction_rejects_another_root_a_bad_hash_and_an_existing_destination(tmp_path):
+    path = tmp_path / "source.zip"
+    path.write_bytes(archive("tool/server.jar", "other/x"))
+    with pytest.raises(ValueError, match="root"):
+        packaging.extract_zip(path, tmp_path / "a", package(path.read_bytes()))
+    path.write_bytes(archive("tool/server.jar"))
+    with pytest.raises(ValueError, match="archive SHA-256"):
+        packaging.extract_zip(path, tmp_path / "a", package(b"other bytes"))
+    (tmp_path / "a").mkdir()
+    with pytest.raises(ValueError, match="fresh destination"):
+        packaging.extract_zip(path, tmp_path / "a", package(path.read_bytes()))
+    assert not (tmp_path / "target").exists()
+
+
+def test_extraction_cleans_up_when_writing_fails(tmp_path, monkeypatch):
+    path = tmp_path / "source.zip"
+    path.write_bytes(archive("tool/server.jar", "tool/b.jar"))
+    calls = []
+    def fail_second(source, output, *args):
+        calls.append(output)
+        if len(calls) == 2:
+            raise OSError("disk full")
+        output.write(source.read())
+    monkeypatch.setattr(packaging.shutil, "copyfileobj", fail_second)
+    with pytest.raises(OSError, match="disk full"):
+        packaging.extract_zip(path, tmp_path / "target", package(path.read_bytes()))
+    assert not (tmp_path / "target").exists()
+
+
+def test_approval_components_cover_poms_dictionaries_natives_and_trees(tmp_path):
+    root = tmp_path / "vendor"
+    jar = root / "languagetool/libs/a.jar"
+    jar.parent.mkdir(parents=True)
+    members = {"META-INF/maven/x/a/pom.xml": b"pom", "data/pt.DICT": b"dict", "data/pt.aff": b"aff",
+               "native/lib.so.1": b"so", "native/x.DLL": b"dll", "Main.class": b"class",
+               "META-INF/maven/x/a/pom.properties": b"props", "notes.a.txt": b"text"}
+    with zipfile.ZipFile(jar, "w") as zipped:
+        zipped.writestr("dir/", b"")
+        for name, data in members.items():
+            zipped.writestr(name, data)
+    (root / "runtime/bin").mkdir(parents=True)
+    (root / "runtime/bin/java.exe").write_bytes(b"java")
+    components = packaging.approval_components(root)
+    inner = {key.split("!/")[1]: value for key, value in components.items() if "!/" in key}
+    assert inner == {name: hashlib.sha256(members[name]).hexdigest()
+                     for name in ("META-INF/maven/x/a/pom.xml", "data/pt.DICT", "data/pt.aff", "native/lib.so.1", "native/x.DLL")}
+    assert components["languagetool/libs/a.jar"] == packaging.sha256(jar)
+    assert components["runtime/"] == packaging._json_digest({"runtime/bin/java.exe": packaging.sha256(root / "runtime/bin/java.exe")})
+    assert components["languagetool/"] == packaging._json_digest({"languagetool/libs/a.jar": packaging.sha256(jar)})
+
+
+def _rewrite_approval(root, change):
+    approval = json.loads(packaging.APPROVAL.read_text())
+    change(approval)
+    packaging.APPROVAL.write_text(json.dumps(approval))
+    (root / "release-approval.json").write_bytes(packaging.APPROVAL.read_bytes())
+
+
+def _first(approval):
+    return approval["components"][0]
+
+
+APPROVAL_DEFECTS = {
+    "schema": (lambda a: a.update(schema=2), "approval is blocked"),
+    "candidate": (lambda a: a.update(candidate_sha256="0" * 64), "does not cover"),
+    "reviewer": (lambda a: a.update(reviewed_by=""), "attribution"),
+    "date": (lambda a: a.update(reviewed_on="ontem"), "attribution"),
+    "omitted": (lambda a: a["components"].pop(), "omits or duplicates"),
+    "duplicated": (lambda a: a["components"].append(dict(_first(a))), "omits or duplicates"),
+    "not a list": (lambda a: a.update(components={}), "omits or duplicates"),
+    "hash": (lambda a: _first(a).update(sha256="0" * 64), "hash or decision"),
+    "decision": (lambda a: _first(a).update(decision="pending"), "hash or decision"),
+    "no notices": (lambda a: _first(a)["notices"].update(files=[]), "license/source/notices evidence"),
+    "evidence hash": (lambda a: _first(a)["license"]["evidence"][0].update(sha256="0" * 64), "evidence checksum"),
+    "evidence missing": (lambda a: _first(a)["source"]["evidence"][0].update(path="LICENSES/none.txt"), "evidence checksum"),
+    "expression": (lambda a: _first(a)["license"].update(expression=""), "explicit license/source"),
+    "url": (lambda a: _first(a)["source"].update(url="http://example.invalid/x"), "explicit license/source"),
+    "source hash": (lambda a: _first(a)["source"].update(sha256="latest"), "explicit license/source"),
+}
+
+
+@pytest.mark.parametrize("defect", sorted(APPROVAL_DEFECTS))
+def test_release_approval_rejects_each_defect(tmp_path, defect):
+    root = bundle(tmp_path)
+    packaging.validate_release_approval(root)
+    change, message = APPROVAL_DEFECTS[defect]
+    _rewrite_approval(root, change)
+    with pytest.raises(ValueError, match=message):
+        packaging.validate_release_approval(root)
+
+
+def test_release_approval_must_exist_and_match_the_shipped_copy(tmp_path):
+    root = bundle(tmp_path)
+    (root / "release-approval.json").write_bytes(packaging.APPROVAL.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="shipped release approval differs"):
+        packaging.validate_release_approval(root)
+    packaging.APPROVAL.unlink()
+    with pytest.raises(ValueError, match="approval is absent"):
+        packaging.validate_release_approval(root)
+
+
+@pytest.mark.parametrize("name,allowed", [
+    ("runtime/include/jni.h", False), ("application/game.pgn", False), ("application/run.log", False),
+    ("application/data.sqlite", False), ("application/x.sqlite3-journal", False), ("application/jmods/a", False),
+    ("library/cache/README.txt", True), ("library/logs/LICENSE", True), ("library/dados/tables.tcl", True),
+    ("library/backups/notes.txt", False), ("application/include/x.h", True),
+])
+def test_distribution_scan_separates_program_files_from_private_payload(tmp_path, name, allowed):
+    root = bundle(tmp_path)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "PGN_Tradutor_Pro.exe").write_bytes(b"MZ")
+    root.rename(dist / "_internal")
+    path = dist / "_internal" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"file")
+    if name.startswith("runtime/"):
+        packaging.write_manifest(dist / "_internal")
+    if allowed:
+        packaging.validate_distribution(dist, release=False)
+    else:
+        with pytest.raises(ValueError, match="forbidden bundle resource"):
+            packaging.validate_distribution(dist, release=False)
+
+
+@pytest.mark.parametrize("extra,application,message", [
+    ("stray.txt", False, "unexpected bundle entries"), ("jdk", True, "unexpected bundle entries"),
+    ("dados", True, "unexpected bundle entries"), ("stray.txt", True, None),
+])
+def test_bundle_top_level_entries(tmp_path, extra, application, message):
+    root = bundle(tmp_path)
+    (root / extra).mkdir()
+    if message:
+        with pytest.raises(ValueError, match=message):
+            packaging.validate_bundle(root, application=application)
+    else:
+        packaging.validate_bundle(root, application=application)
+
+
+def test_bundle_rejects_a_lock_that_differs_from_the_repository(tmp_path):
+    root = bundle(tmp_path)
+    (root / "languagetool-lock.json").write_bytes(packaging.LOCK.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="bundle lock mismatch"):
+        packaging.validate_bundle(root)
+
+
+def test_bundle_rejects_an_audit_of_other_artifacts_only_for_release(tmp_path):
+    root = bundle(tmp_path)
+    (root / "license-audit.json").write_text(json.dumps({"unresolved": [], "artifacts": {}}))
+    packaging.write_manifest(root)
+    with pytest.raises(ValueError, match="license audit"):
+        packaging.validate_bundle(root)
+    (root / "LICENSES/LanguageTool-6.6-evidence.json").write_text('{"status": "blocked"}')
+    packaging.write_manifest(root)
+    packaging.validate_bundle(root, release=False)
+
+
+def test_sbom_records_manifest_inherited_licenses_loose_dictionaries_and_runtime_notices(tmp_path):
+    root = tmp_path / "vendor"
+    libs = root / "languagetool/libs"
+    libs.mkdir(parents=True)
+    with zipfile.ZipFile(libs / "a.jar", "w") as zipped:
+        zipped.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\nBundle-License: Apache\r\n -2.0\r\nImplementation-Title:  Core \r\nOther: x\r\n")
+        zipped.writestr("META-INF/maven/g/core/pom.xml",
+                        "<project><parent><groupId>pg</groupId><artifactId>pa</artifactId><version>9</version></parent>"
+                        "<groupId>g</groupId><artifactId></artifactId><version>${v}</version></project>")
+        zipped.writestr("META-INF/maven/g/core/pom.properties", "version=1")
+        zipped.writestr("NOTICE", "notice text")
+    with zipfile.ZipFile(libs / "plain.jar", "w") as zipped:
+        zipped.writestr("Main.class", b"class")
+    (root / "languagetool/org/pt").mkdir(parents=True)
+    (root / "languagetool/org/pt/loose.dic").write_bytes(b"loose")
+    (root / "runtime/legal/java.base").mkdir(parents=True)
+    (root / "runtime/legal/java.base/LICENSE").write_bytes(b"gpl")
+    (root / "LICENSES").mkdir()
+    (root / "LICENSES/LanguageTool-6.6-evidence.json").write_text("{}")
+    packaging.sbom(root)
+    audit = json.loads((root / "license-audit.json").read_text(encoding="utf-8"))
+    bom = json.loads((root / "sbom.json").read_text(encoding="utf-8"))
+    core = audit["jars"][0]
+    assert core["manifest_fields"] == {"Bundle-License": "Apache-2.0", "Implementation-Title": "Core"}
+    assert core["poms"] == [{"path": "META-INF/maven/g/core/pom.xml", "group": "g", "name": "", "version": "${v}",
+                             "parent": {"groupId": "pg", "artifactId": "pa", "version": "9"}, "license_declarations": []}]
+    assert core["notices"] == [{"path": "NOTICE", "sha256": hashlib.sha256(b"notice text").hexdigest()}]
+    assert (root / "LICENSES/embedded/languagetool/libs/a.jar/META-INF/maven/g/core/pom.properties").read_text() == "version=1"
+    assert "manifest_fields" not in audit["jars"][1] and audit["jars"][1]["poms"] == []
+    assert audit["unresolved"] == [packaging.GENERAL_REVIEW_ITEM,
+                                   "languagetool/libs/a.jar!/META-INF/maven/g/core/pom.xml: absent or inherited license declaration",
+                                   "languagetool/libs/plain.jar: no embedded Maven license declaration; inspect notices/upstream"]
+    assert audit["dictionaries"] == [{"path": "languagetool/org/pt/loose.dic", "sha256": hashlib.sha256(b"loose").hexdigest()}]
+    assert audit["runtime_notices"] == [{"path": "runtime/legal/java.base/LICENSE", "sha256": hashlib.sha256(b"gpl").hexdigest()}]
+    assert audit["additional_primary_evidence"] == "LICENSES/LanguageTool-6.6-evidence.json"
+    names = [c["name"] for c in bom["components"]]
+    assert names == ["languagetool/libs/a.jar", "languagetool/libs/plain.jar", "languagetool/org/pt/loose.dic",
+                     *(name + " (upstream build input)" for name in packaging.load_lock()["packages"])]
+    assert bom["components"][0]["components"] == [{"type": "library", "name": "META-INF/maven/g/core/pom.xml", "group": "g",
+                                                   "properties": [{"name": "evidence-pom", "value": "languagetool/libs/a.jar!/META-INF/maven/g/core/pom.xml"}]}]
+    assert "components" not in bom["components"][1]
+    upstream = bom["components"][3]
+    locked = next(iter(packaging.load_lock()["packages"].values()))
+    assert upstream["version"] == locked["version"]
+    assert upstream["externalReferences"] == [{"type": "distribution", "url": locked["url"]}, {"type": "vcs", "url": locked["source"]}]
+    assert {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}.items() <= bom.items()

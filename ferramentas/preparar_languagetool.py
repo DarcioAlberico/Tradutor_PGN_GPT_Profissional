@@ -117,16 +117,52 @@ def download(package: dict[str, Any], cache: Path) -> Path:
     return target
 
 
+_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))})
+
+
+def _unsafe_part(part: str) -> bool:
+    return (part in ("", ".", "..") or part.endswith((" ", "."))
+            or any(ord(c) < 32 or c in ':*?<>|"' for c in part)
+            or part.split(".")[0].upper() in _RESERVED_NAMES)
+
+
 def _safe_path(name: str) -> PurePosixPath:
     path = PurePosixPath(name)
     parts = name.rstrip("/").split("/")
-    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
-    if (not parts or path.is_absolute() or "\\" in name
-            or any(p in ("", ".", "..") or p.endswith((" ", "."))
-                   or any(ord(c) < 32 or c in ':*?<>|"' for c in p)
-                   or p.split(".")[0].upper() in reserved for p in parts)):
+    if not parts or path.is_absolute() or "\\" in name or any(_unsafe_part(p) for p in parts):
         raise ValueError(f"unsafe archive path: {name}")
     return path
+
+
+def _archive_files(members: list[zipfile.ZipInfo], root: str) -> set[str]:
+    """The files under `root`, refusing other roots, case collisions and special files."""
+    seen: set[str] = set()
+    files: set[str] = set()
+    for entry in members:
+        path = _safe_path(entry.filename)
+        mode = stat.S_IFMT(entry.external_attr >> 16)
+        key = str(path).casefold()
+        if (path.parts[0] != root or key in seen
+                or mode not in (0, stat.S_IFREG, stat.S_IFDIR)):
+            raise ValueError("archive root, collision or special file")
+        seen.add(key)
+        if not entry.is_dir():
+            files.add("/".join(path.parts[1:]))
+    return files
+
+
+def _write_members(zipped: zipfile.ZipFile, members: list[zipfile.ZipInfo], destination: Path) -> None:
+    for entry in members:
+        relative = PurePosixPath(entry.filename).parts[1:]
+        if not relative:
+            continue
+        target = destination.joinpath(*relative)
+        if entry.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zipped.open(entry) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output)
 
 
 def extract_zip(archive: Path, destination: Path, package: dict[str, Any]) -> None:
@@ -137,35 +173,13 @@ def extract_zip(archive: Path, destination: Path, package: dict[str, Any]) -> No
         members = zipped.infolist()
         if len(members) > 50_000 or sum(p.file_size for p in members) > 2_000_000_000:
             raise ValueError("archive extraction budget exceeded")
-        seen: set[str] = set()
-        files: set[str] = set()
-        for entry in members:
-            path = _safe_path(entry.filename)
-            mode = stat.S_IFMT(entry.external_attr >> 16)
-            key = str(path).casefold()
-            if (path.parts[0] != package["root"] or key in seen
-                    or mode not in (0, stat.S_IFREG, stat.S_IFDIR)):
-                raise ValueError("archive root, collision or special file")
-            seen.add(key)
-            if not entry.is_dir():
-                files.add("/".join(path.parts[1:]))
-        if not set(package["expected"]) <= files:
+        if not set(package["expected"]) <= _archive_files(members, package["root"]):
             raise ValueError("archive missing expected files")
         if destination.exists() or destination.is_symlink():
             raise ValueError("extraction requires a fresh destination")
         destination.mkdir(parents=True)
         try:
-            for entry in members:
-                relative = PurePosixPath(entry.filename).parts[1:]
-                if not relative:
-                    continue
-                target = destination.joinpath(*relative)
-                if entry.is_dir():
-                    target.mkdir(parents=True, exist_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with zipped.open(entry) as source, target.open("xb") as output:
-                        shutil.copyfileobj(source, output)
+            _write_members(zipped, members, destination)
         except BaseException:
             shutil.rmtree(destination)
             raise
@@ -208,19 +222,26 @@ def _json_digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+_NATIVE_FILE = re.compile(r"(?i)\.(dll|so(?:\.\d+)*|dylib|jnilib|exe|a)$")
+
+
+def _needs_approval(name: str) -> bool:
+    """A jar member reviewed on its own: a POM, a dictionary or a native library."""
+    if name.endswith("/"):
+        return False
+    path = _safe_path(name)
+    return bool(name.endswith("pom.xml") or path.suffix.lower() in DICTIONARY_SUFFIXES
+                or _NATIVE_FILE.search(path.name))
+
+
 def approval_components(root: Path) -> dict[str, str]:
     """Coverage comes from the bytes, including shaded POMs, data and natives."""
     components = license_artifacts(root)
     for jar in sorted((root / "languagetool").rglob("*.jar")):
         relative = jar.relative_to(root).as_posix()
         with zipfile.ZipFile(jar) as zipped:
-            for name in zipped.namelist():
-                if name.endswith("/"):
-                    continue
-                path = _safe_path(name)
-                if (name.endswith("pom.xml") or path.suffix.lower() in DICTIONARY_SUFFIXES
-                        or re.search(r"(?i)\.(dll|so(?:\.\d+)*|dylib|jnilib|exe|a)$", path.name)):
-                    components[relative + "!/" + name] = hashlib.sha256(zipped.read(name)).hexdigest()
+            for name in filter(_needs_approval, zipped.namelist()):
+                components[relative + "!/" + name] = hashlib.sha256(zipped.read(name)).hexdigest()
     inventory = _inventory(root)
     for prefix in ("runtime/", "languagetool/"):
         components[prefix] = _json_digest({name: digest for name, digest in inventory.items() if name.startswith(prefix)})
@@ -237,40 +258,56 @@ def validate_release_approval(root: Path) -> None:
     evidence = json.loads((root / "LICENSES/LanguageTool-6.6-evidence.json").read_text(encoding="utf-8"))
     if evidence.get("status") != "approved":
         raise ValueError("primary evidence remains blocked; release approval required")
-    try:
-        approval = json.loads(APPROVAL.read_text(encoding="utf-8"))
-    except OSError as exc:
-        raise ValueError("repository release approval is absent") from exc
-    if approval.get("schema") != 1 or approval.get("status") != "approved":
-        raise ValueError("repository release approval is blocked")
-    if (root / "release-approval.json").read_bytes() != APPROVAL.read_bytes():
-        raise ValueError("shipped release approval differs from repository decision")
-    candidate = {name: digest for name, digest in _inventory(root).items() if name != "release-approval.json"}
-    if approval.get("candidate_sha256") != _json_digest(candidate):
-        raise ValueError("release approval does not cover this candidate")
-    if not approval.get("reviewed_by") or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", approval.get("reviewed_on", "")):
-        raise ValueError("release approval lacks review attribution")
+    approval = _repository_approval(root)
     decisions = approval.get("components", [])
     coverage = approval_components(root)
     if (not isinstance(decisions, list) or len(decisions) != len(coverage)
             or {item.get("id") for item in decisions} != set(coverage)):
         raise ValueError("release approval omits or duplicates components")
     for item in decisions:
-        if item.get("sha256") != coverage[item["id"]] or item.get("decision") != "approved":
-            raise ValueError("component approval hash or decision mismatch")
-        for part, field in (("license", "evidence"), ("source", "evidence"), ("notices", "files")):
-            decision = item.get(part, {})
-            records = decision.get(field, [])
-            if decision.get("decision") != "approved" or not records:
-                raise ValueError("component approval lacks license/source/notices evidence")
-            for record in records:
-                path = root.joinpath(*_safe_path(record["path"]).parts)
-                if not path.is_file() or sha256(path) != record.get("sha256"):
-                    raise ValueError("component approval evidence checksum mismatch")
-        if (not item["license"].get("expression")
-                or urlsplit(item["source"].get("url", "")).scheme != "https"
-                or not re.fullmatch(r"[0-9a-f]{64}", item["source"].get("sha256", ""))):
-            raise ValueError("component approval lacks explicit license/source decision")
+        _check_component_approval(root, item, coverage)
+
+
+def _repository_approval(root: Path) -> dict[str, Any]:
+    """The approved, attributed repository decision for exactly this candidate."""
+    try:
+        approval: dict[str, Any] = json.loads(APPROVAL.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ValueError("repository release approval is absent") from exc
+    if approval.get("schema") != 1 or approval.get("status") != "approved":
+        raise ValueError("repository release approval is blocked")
+    if (root / "release-approval.json").read_bytes() != APPROVAL.read_bytes():
+        raise ValueError("shipped release approval differs from repository decision")
+    if approval.get("candidate_sha256") != _candidate_sha256(root):
+        raise ValueError("release approval does not cover this candidate")
+    if not approval.get("reviewed_by") or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", approval.get("reviewed_on", "")):
+        raise ValueError("release approval lacks review attribution")
+    return approval
+
+
+def _candidate_sha256(root: Path) -> str:
+    return _json_digest({name: digest for name, digest in _inventory(root).items() if name != "release-approval.json"})
+
+
+def _check_component_approval(root: Path, item: dict[str, Any], coverage: dict[str, str]) -> None:
+    if item.get("sha256") != coverage[item["id"]] or item.get("decision") != "approved":
+        raise ValueError("component approval hash or decision mismatch")
+    for part, field in (("license", "evidence"), ("source", "evidence"), ("notices", "files")):
+        _check_legal_part(root, item.get(part, {}), field)
+    if (not item["license"].get("expression")
+            or urlsplit(item["source"].get("url", "")).scheme != "https"
+            or not re.fullmatch(r"[0-9a-f]{64}", item["source"].get("sha256", ""))):
+        raise ValueError("component approval lacks explicit license/source decision")
+
+
+def _check_legal_part(root: Path, decision: dict[str, Any], field: str) -> None:
+    records = decision.get(field, [])
+    if decision.get("decision") != "approved" or not records:
+        raise ValueError("component approval lacks license/source/notices evidence")
+    for record in records:
+        path = root.joinpath(*_safe_path(record["path"]).parts)
+        if not path.is_file() or sha256(path) != record.get("sha256"):
+            raise ValueError("component approval evidence checksum mismatch")
 
 
 def required_files(lock: dict[str, Any]) -> list[str]:
@@ -282,10 +319,7 @@ def required_files(lock: dict[str, Any]) -> list[str]:
 
 def validate_bundle(root: Path, *, allow_jdk: bool = False, release: bool = True, application: bool = False) -> None:
     lock = load_lock()
-    permitted = SHIP | {MANIFEST} | ({"jdk", "source-manifest.json", "measurements.json", "modules.txt"} if allow_jdk else set())
-    extras = set(p.name for p in root.iterdir()) - permitted
-    if extras and (not application or {"jdk", "jmods", "cache", "logs", "corpus", "dados"} & extras):
-        raise ValueError("unexpected bundle entries")
+    _check_bundle_entries(root, allow_jdk=allow_jdk, application=application)
     for name in required_files(lock):
         if not (root / name).is_file():
             raise ValueError(f"missing bundle resource: {name}")
@@ -296,28 +330,47 @@ def validate_bundle(root: Path, *, allow_jdk: bool = False, release: bool = True
     if actual != expected:
         raise ValueError("bundle checksum mismatch")
     audit = json.loads((root / "license-audit.json").read_text(encoding="utf-8"))
-    if release and (audit.get("unresolved") != [] or audit.get("artifacts") != license_artifacts(root)):
-        raise ValueError("incomplete license audit; see license-audit.json")
     if release:
-        validate_release_approval(root)
+        _check_release_review(root, audit)
     # Scan every file that the portable/installer will copy, including Python
     # application/dependency trees outside the sidecar's checksum namespace.
-    inspected = _inventory(root, shipped_only=not application)
-    forbidden_files = {"javac.exe", "jdeps.exe", "jlink.exe", "chaves-api.json", "pgn_tradutor_pro_settings.json", "portatil.txt"}
-    private_folders = {"cache", "logs", "corpus", "dados", "backups"}
-    program_suffixes = {".py", ".pyc", ".pyd", ".dll", ".so", ".jar", ".tcl", ".tm"}
-    for name in inspected:
-        path = PurePosixPath(name)
-        parts = {part.lower() for part in path.parts}
-        private_payload = bool(parts & private_folders) and path.suffix.lower() not in program_suffixes
-        if re.match(r"(?i)(readme|licen[cs]es?|notices?|copying)([._-]|$)", path.name):
-            private_payload = False  # dependency/package notices are program data
-        if (parts & {"jdk", "jmods"} or path.name.lower() in forbidden_files
+    for name in _inventory(root, shipped_only=not application):
+        if _forbidden_resource(name):
+            raise ValueError(f"forbidden bundle resource: {name}")
+
+
+def _check_bundle_entries(root: Path, *, allow_jdk: bool, application: bool) -> None:
+    permitted = SHIP | {MANIFEST} | ({"jdk", "source-manifest.json", "measurements.json", "modules.txt"} if allow_jdk else set())
+    extras = set(p.name for p in root.iterdir()) - permitted
+    if extras and (not application or {"jdk", "jmods", "cache", "logs", "corpus", "dados"} & extras):
+        raise ValueError("unexpected bundle entries")
+
+
+def _check_release_review(root: Path, audit: dict[str, Any]) -> None:
+    if audit.get("unresolved") != [] or audit.get("artifacts") != license_artifacts(root):
+        raise ValueError("incomplete license audit; see license-audit.json")
+    validate_release_approval(root)
+
+
+_FORBIDDEN_FILES = frozenset({"javac.exe", "jdeps.exe", "jlink.exe", "chaves-api.json", "pgn_tradutor_pro_settings.json", "portatil.txt"})
+_PRIVATE_FOLDERS = frozenset({"cache", "logs", "corpus", "dados", "backups"})
+_PROGRAM_SUFFIXES = frozenset({".py", ".pyc", ".pyd", ".dll", ".so", ".jar", ".tcl", ".tm"})
+
+
+def _private_payload(path: PurePosixPath, parts: set[str]) -> bool:
+    if re.match(r"(?i)(readme|licen[cs]es?|notices?|copying)([._-]|$)", path.name):
+        return False  # dependency/package notices are program data
+    return bool(parts & _PRIVATE_FOLDERS) and path.suffix.lower() not in _PROGRAM_SUFFIXES
+
+
+def _forbidden_resource(name: str) -> bool:
+    path = PurePosixPath(name)
+    parts = {part.lower() for part in path.parts}
+    return bool(parts & {"jdk", "jmods"} or path.name.lower() in _FORBIDDEN_FILES
                 or path.name.lower().startswith("chaves-api.json")
                 or re.search(r"(?i)\.(db|sqlite3?)(?:-(wal|shm|journal))?$", path.name)
                 or path.suffix.lower() in {".db", ".sqlite", ".sqlite3", ".log", ".pgn"}
-                or private_payload or (path.parts[0] == "runtime" and "include" in parts)):
-            raise ValueError(f"forbidden bundle resource: {name}")
+                or _private_payload(path, parts) or (path.parts[0] == "runtime" and "include" in parts))
 
 
 def bundle_datas(vendor: Path = VENDOR, *, release: bool = True) -> list[tuple[str, str]]:
@@ -380,8 +433,15 @@ def _resource_only_language(jar: Path) -> str | None:
 def prune_languages(languagetool: Path, keep: frozenset[str] = KEEP_LANGUAGES,
                     support: frozenset[str] = SUPPORT_LANGUAGES) -> list[str]:
     """Remove the other languages and the test libraries; return what went."""
-    removed = []
     registered = keep | support
+    removed = _prune_language_dirs(languagetool, registered)
+    removed += _prune_jars(languagetool, keep | (DICTIONARY_LANGUAGES & registered))
+    _prune_registry(languagetool / LANGUAGE_REGISTRY, registered)
+    return removed
+
+
+def _prune_language_dirs(languagetool: Path, registered: frozenset[str]) -> list[str]:
+    removed = []
     for kind in LANGUAGE_DIRS:
         base = languagetool / "org" / "languagetool" / kind
         if not base.is_dir():
@@ -390,23 +450,31 @@ def prune_languages(languagetool: Path, keep: frozenset[str] = KEEP_LANGUAGES,
             if entry.is_dir() and _LANGUAGE_CODE.fullmatch(entry.name) and entry.name not in registered:
                 shutil.rmtree(entry)
                 removed.append(entry.relative_to(languagetool).as_posix())
+    return removed
+
+
+def _prune_jars(languagetool: Path, dictionaries: frozenset[str]) -> list[str]:
+    removed = []
     libs = languagetool / "libs"
     for jar in sorted(libs.glob("*.jar")) if libs.is_dir() else []:
         language = _resource_only_language(jar)
         if (jar.name in TEST_JARS or jar.name in OTHER_LANGUAGE_JARS
-                or (language and language not in keep | (DICTIONARY_LANGUAGES & registered))):
+                or (language and language not in dictionaries)):
             jar.unlink()
             removed.append(jar.relative_to(languagetool).as_posix())
-    registry = languagetool / LANGUAGE_REGISTRY
-    if registry.is_file():
-        lines = registry.read_text(encoding="utf-8").splitlines()
-        marks = [LANGUAGE_CLASS_MARKS[code] for code in registered]
-        kept = [line for line in lines if not line.startswith("languageClasses=")
-                or any(mark in line for mark in marks)]
-        if not any(line.startswith("languageClasses=") for line in kept):
-            raise ValueError("language registry would be left without a language")
-        registry.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return removed
+
+
+def _prune_registry(registry: Path, registered: frozenset[str]) -> None:
+    if not registry.is_file():
+        return
+    lines = registry.read_text(encoding="utf-8").splitlines()
+    marks = [LANGUAGE_CLASS_MARKS[code] for code in registered]
+    kept = [line for line in lines if not line.startswith("languageClasses=")
+            or any(mark in line for mark in marks)]
+    if not any(line.startswith("languageClasses=") for line in kept):
+        raise ValueError("language registry would be left without a language")
+    registry.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
 
 def fetch(vendor: Path = VENDOR, cache: Path = CACHE) -> None:
@@ -573,93 +641,134 @@ def sbom(vendor: Path) -> None:
     audit: dict[str, Any] = {"schema": 1, "artifacts": license_artifacts(vendor),
                              "jars": [], "dictionaries": [], "native_files": [], "runtime_notices": [],
                              "unresolved": [GENERAL_REVIEW_ITEM]}
-    ns = {"p": "http://maven.apache.org/POM/4.0.0"}
     for jar in sorted((vendor / "languagetool").rglob("*.jar")):
-        relative = jar.relative_to(vendor).as_posix()
-        record: dict[str, Any] = {"path": relative, "sha256": sha256(jar), "poms": [], "notices": []}
-        nested = []
-        with zipfile.ZipFile(jar) as zipped:
-            if "META-INF/MANIFEST.MF" in zipped.namelist():
-                manifest = re.sub(r"\r?\n ", "", zipped.read("META-INF/MANIFEST.MF").decode("utf-8", errors="replace"))
-                record["manifest_fields"] = {key: value.strip() for line in manifest.splitlines()
-                                             if ":" in line for key, value in [line.split(":", 1)]
-                                             if key in {"Bundle-License", "Bundle-Version", "Implementation-Version", "Automatic-Module-Name", "Implementation-Title", "Specification-Version"}}
-            for name in sorted(zipped.namelist()):
-                if name.endswith("/"):
-                    continue
-                entry_path = _safe_path(name)
-                is_pom = name.endswith(("pom.xml", "pom.properties"))
-                is_notice = re.match(r"(?i)(licen[cs]es?|notices?|copying|copyrights?|readme|authors?)([._-]|$)", entry_path.name)
-                if is_pom or is_notice:
-                    output = vendor / "LICENSES/embedded" / relative / Path(*entry_path.parts)
-                    output.parent.mkdir(parents=True, exist_ok=True)
-                    output.write_bytes(zipped.read(name))
-                    if is_notice:
-                        record["notices"].append({"path": name, "sha256": sha256(output)})
-                if name.endswith("pom.xml"):
-                    pom = ET.fromstring(zipped.read(name))
-                    ns = {"p": pom.tag[1:].split("}")[0] if pom.tag.startswith("{") else ""}
-                    def field(key: str) -> str:
-                        return pom.findtext("p:" + key, default="", namespaces=ns)
-                    declarations = [{"name": item.findtext("p:name", default="", namespaces=ns),
-                                     "url": item.findtext("p:url", default="", namespaces=ns),
-                                     "comments": item.findtext("p:comments", default="", namespaces=ns)}
-                                    for item in pom.findall("p:licenses/p:license", ns)]
-                    parent = pom.find("p:parent", ns)
-                    parent_id = {} if parent is None else {key: parent.findtext("p:" + key, default="", namespaces=ns)
-                                                          for key in ("groupId", "artifactId", "version")}
-                    metadata = {"path": name, "group": field("groupId"), "name": field("artifactId"),
-                                "version": field("version"), "parent": parent_id, "license_declarations": declarations}
-                    record["poms"].append(metadata)
-                    component: dict[str, Any] = {"type": "library", "name": metadata["name"] or name,
-                                                 "properties": [{"name": "evidence-pom", "value": relative + "!/" + name}]}
-                    for key in ("group", "version"):
-                        if metadata[key] and "${" not in metadata[key]:
-                            component[key] = metadata[key]
-                    if declarations:
-                        component["licenses"] = [{"license": {"name": item["name"]}} for item in declarations if item["name"]]
-                    else:
-                        audit["unresolved"].append(relative + "!/" + name + ": absent or inherited license declaration")
-                    nested.append(component)
-                if entry_path.suffix.lower() in DICTIONARY_SUFFIXES:
-                    data = zipped.read(name)
-                    audit["dictionaries"].append({"path": relative + "!/" + name, "sha256": hashlib.sha256(data).hexdigest()})
-                if re.search(r"(?i)\.(dll|so(?:\.\d+)*|dylib|jnilib|exe|a)$", entry_path.name):
-                    native = {"path": relative + "!/" + name, "sha256": hashlib.sha256(zipped.read(name)).hexdigest()}
-                    audit["native_files"].append(native)
-                    nested.append({"type": "file", "name": native["path"], "hashes": [{"alg": "SHA-256", "content": native["sha256"]}]})
-        if not record["poms"]:
-            audit["unresolved"].append(relative + ": no embedded Maven license declaration; inspect notices/upstream")
-        audit["jars"].append(record)
-        component = {"type": "file", "name": relative, "bom-ref": relative,
-                     "hashes": [{"alg": "SHA-256", "content": record["sha256"]}]}
-        if nested:
-            component["components"] = nested
-        components.append(component)
+        components.append(_jar_component(vendor, jar, audit))
+    components += _loose_dictionaries(vendor, audit)
+    for path in sorted((vendor / "runtime/legal").rglob("*")):
+        if path.is_file():
+            audit["runtime_notices"].append({"path": path.relative_to(vendor).as_posix(), "sha256": sha256(path)})
+    components += _upstream_components(vendor)
+    if (vendor / "LICENSES/LanguageTool-6.6-evidence.json").is_file():
+        audit["additional_primary_evidence"] = "LICENSES/LanguageTool-6.6-evidence.json"
+    _resolve_by_review(vendor, audit)
+    for name, value in (("license-audit.json", audit), ("sbom.json", {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components})):
+        (vendor / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+_MANIFEST_KEYS = frozenset({"Bundle-License", "Bundle-Version", "Implementation-Version", "Automatic-Module-Name", "Implementation-Title", "Specification-Version"})
+
+
+def _jar_component(vendor: Path, jar: Path, audit: dict[str, Any]) -> dict[str, Any]:
+    """Record one jar in the audit and return its SBOM component, nested ones inside."""
+    relative = jar.relative_to(vendor).as_posix()
+    record: dict[str, Any] = {"path": relative, "sha256": sha256(jar), "poms": [], "notices": []}
+    nested: list[dict[str, Any]] = []
+    with zipfile.ZipFile(jar) as zipped:
+        if "META-INF/MANIFEST.MF" in zipped.namelist():
+            record["manifest_fields"] = _manifest_fields(zipped.read("META-INF/MANIFEST.MF"))
+        for name in sorted(zipped.namelist()):
+            if not name.endswith("/"):
+                _scan_jar_member(vendor, zipped, relative, name, record, nested, audit)
+    if not record["poms"]:
+        audit["unresolved"].append(relative + ": no embedded Maven license declaration; inspect notices/upstream")
+    audit["jars"].append(record)
+    component = {"type": "file", "name": relative, "bom-ref": relative,
+                 "hashes": [{"alg": "SHA-256", "content": record["sha256"]}]}
+    if nested:
+        component["components"] = nested
+    return component
+
+
+def _manifest_fields(data: bytes) -> dict[str, str]:
+    manifest = re.sub(r"\r?\n ", "", data.decode("utf-8", errors="replace"))
+    return {key: value.strip() for line in manifest.splitlines()
+            if ":" in line for key, value in [line.split(":", 1)]
+            if key in _MANIFEST_KEYS}
+
+
+def _scan_jar_member(vendor: Path, zipped: zipfile.ZipFile, relative: str, name: str,
+                     record: dict[str, Any], nested: list[dict[str, Any]], audit: dict[str, Any]) -> None:
+    entry_path = _safe_path(name)
+    _copy_embedded_evidence(vendor, zipped, relative, name, record)
+    if name.endswith("pom.xml"):
+        metadata = _pom_metadata(ET.fromstring(zipped.read(name)), name)
+        record["poms"].append(metadata)
+        if not metadata["license_declarations"]:
+            audit["unresolved"].append(relative + "!/" + name + ": absent or inherited license declaration")
+        nested.append(_pom_component(metadata, name, relative + "!/" + name))
+    if entry_path.suffix.lower() in DICTIONARY_SUFFIXES:
+        data = zipped.read(name)
+        audit["dictionaries"].append({"path": relative + "!/" + name, "sha256": hashlib.sha256(data).hexdigest()})
+    if _NATIVE_FILE.search(entry_path.name):
+        native = {"path": relative + "!/" + name, "sha256": hashlib.sha256(zipped.read(name)).hexdigest()}
+        audit["native_files"].append(native)
+        nested.append({"type": "file", "name": native["path"], "hashes": [{"alg": "SHA-256", "content": native["sha256"]}]})
+
+
+def _copy_embedded_evidence(vendor: Path, zipped: zipfile.ZipFile, relative: str, name: str, record: dict[str, Any]) -> None:
+    """Copy POMs and notices out of the jar; notices are also listed in its record."""
+    entry_path = _safe_path(name)
+    is_pom = name.endswith(("pom.xml", "pom.properties"))
+    is_notice = re.match(r"(?i)(licen[cs]es?|notices?|copying|copyrights?|readme|authors?)([._-]|$)", entry_path.name)
+    if not (is_pom or is_notice):
+        return
+    output = vendor / "LICENSES/embedded" / relative / Path(*entry_path.parts)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(zipped.read(name))
+    if is_notice:
+        record["notices"].append({"path": name, "sha256": sha256(output)})
+
+
+def _pom_metadata(pom: ET.Element, name: str) -> dict[str, Any]:
+    ns = {"p": pom.tag[1:].split("}")[0] if pom.tag.startswith("{") else ""}
+    def field(key: str) -> str:
+        return pom.findtext("p:" + key, default="", namespaces=ns)
+    declarations = [{"name": item.findtext("p:name", default="", namespaces=ns),
+                     "url": item.findtext("p:url", default="", namespaces=ns),
+                     "comments": item.findtext("p:comments", default="", namespaces=ns)}
+                    for item in pom.findall("p:licenses/p:license", ns)]
+    parent = pom.find("p:parent", ns)
+    parent_id = {} if parent is None else {key: parent.findtext("p:" + key, default="", namespaces=ns)
+                                          for key in ("groupId", "artifactId", "version")}
+    return {"path": name, "group": field("groupId"), "name": field("artifactId"),
+            "version": field("version"), "parent": parent_id, "license_declarations": declarations}
+
+
+def _pom_component(metadata: dict[str, Any], name: str, evidence: str) -> dict[str, Any]:
+    component: dict[str, Any] = {"type": "library", "name": metadata["name"] or name,
+                                 "properties": [{"name": "evidence-pom", "value": evidence}]}
+    for key in ("group", "version"):
+        if metadata[key] and "${" not in metadata[key]:
+            component[key] = metadata[key]
+    declarations = metadata["license_declarations"]
+    if declarations:
+        component["licenses"] = [{"license": {"name": item["name"]}} for item in declarations if item["name"]]
+    return component
+
+
+def _loose_dictionaries(vendor: Path, audit: dict[str, Any]) -> list[dict[str, Any]]:
+    components = []
     for path in sorted((vendor / "languagetool").rglob("*")):
         if path.is_file() and path.suffix.lower() in DICTIONARY_SUFFIXES:
             relative = path.relative_to(vendor).as_posix()
             audit["dictionaries"].append({"path": relative, "sha256": sha256(path)})
             components.append({"type": "file", "name": relative, "hashes": [{"alg": "SHA-256", "content": sha256(path)}]})
-    for path in sorted((vendor / "runtime/legal").rglob("*")):
-        if path.is_file():
-            audit["runtime_notices"].append({"path": path.relative_to(vendor).as_posix(), "sha256": sha256(path)})
-    for name, package in load_lock()["packages"].items():
-        components.append({"type": "application", "name": name + " (upstream build input)", "version": package["version"],
-                           "properties": [{"name": "upstream-archive-sha256", "value": package["sha256"]}],
-                           "externalReferences": [{"type": "distribution", "url": package["url"]},
-                                                  {"type": "vcs", "url": package["source"]}]})
+    return components
+
+
+def _upstream_components(vendor: Path) -> list[dict[str, Any]]:
+    components = [{"type": "application", "name": name + " (upstream build input)", "version": package["version"],
+                   "properties": [{"name": "upstream-archive-sha256", "value": package["sha256"]}],
+                   "externalReferences": [{"type": "distribution", "url": package["url"]},
+                                          {"type": "vcs", "url": package["source"]}]}
+                  for name, package in load_lock()["packages"].items()]
     if (vendor / "runtime/lib/modules").is_file():
         components.append({"type": "application", "name": "Eclipse Temurin jlink runtime",
                            "version": load_lock()["packages"]["jdk"]["version"],
                            "hashes": [{"alg": "SHA-256", "content": sha256(vendor / "runtime/lib/modules")}],
                            "properties": [{"name": "complete-runtime-tree-hashes", "value": MANIFEST},
                                           {"name": "license-evidence", "value": "runtime/legal/ and LICENSES/; redistribution review incomplete"}]})
-    if (vendor / "LICENSES/LanguageTool-6.6-evidence.json").is_file():
-        audit["additional_primary_evidence"] = "LICENSES/LanguageTool-6.6-evidence.json"
-    _resolve_by_review(vendor, audit)
-    for name, value in (("license-audit.json", audit), ("sbom.json", {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components})):
-        (vendor / name).write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return components
 
 
 GENERAL_REVIEW_ITEM = "Corresponding source availability and dictionary-specific redistribution terms require review."
@@ -675,15 +784,10 @@ def _resolve_by_review(vendor: Path, audit: dict[str, Any]) -> None:
     every component covered. Hashes and evidence are checked later, by
     `validate_release_approval` — here only coverage decides.
     """
-    try:
-        approval = json.loads((vendor / "release-approval.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    approval = _attributed_approval(vendor)
+    if approval is None:
         return
-    if (approval.get("status") != "approved" or not approval.get("reviewed_by")
-            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(approval.get("reviewed_on", "")))):
-        return
-    approved = {item.get("id") for item in approval.get("components", []) if isinstance(item, dict)
-                and item.get("decision") == "approved"}
+    approved = _approved_ids(approval)
     stamp = {"reviewed_by": approval["reviewed_by"], "reviewed_on": approval["reviewed_on"]}
     resolved: list[Any] = []
     remaining: list[Any] = []
@@ -696,6 +800,23 @@ def _resolve_by_review(vendor: Path, audit: dict[str, Any]) -> None:
     audit["unresolved"] = remaining
     if resolved:
         audit["resolved_by_review"] = resolved
+
+
+def _approved_ids(approval: dict[str, Any]) -> set[Any]:
+    return {item.get("id") for item in approval.get("components", []) if isinstance(item, dict)
+            and item.get("decision") == "approved"}
+
+
+def _attributed_approval(vendor: Path) -> dict[str, Any] | None:
+    """The bundle's approval when it is approved and attributed; otherwise None."""
+    try:
+        approval: dict[str, Any] = json.loads((vendor / "release-approval.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (approval.get("status") != "approved" or not approval.get("reviewed_by")
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(approval.get("reviewed_on", "")))):
+        return None
+    return approval
 
 
 def preserve_evidence(staged: Path, build: Path) -> None:

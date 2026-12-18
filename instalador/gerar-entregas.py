@@ -77,6 +77,65 @@ def _assinatura(caminho):
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
 
 
+def _recursos_offline_prontos(interno):
+    try:
+        validate_bundle(Path(RAIZ) / "build/vendor", allow_jdk=True, release=not interno)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"ERRO: recursos offline indisponiveis: {exc}")
+        print("Prepare com: python ferramentas/preparar_languagetool.py fetch e runtime.")
+        return False
+    return True
+
+
+def _ambiente_do_build(argv, interno):
+    env = dict(os.environ, UV_PROJECT_ENVIRONMENT=AMBIENTE)
+    env["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] = "1" if "--sem-google-experimental" in argv else "0"
+    env["PGN_BUILD_USO_INTERNO"] = "1" if interno else "0"
+    # Um `.venv` ativado deixa o VIRTUAL_ENV apontando para ele, e o uv avisa
+    # que vai ignora-lo. Tirar a variavel so tira o aviso.
+    env.pop("VIRTUAL_ENV", None)
+    return env
+
+
+def _avisar_so_exe(interno):
+    print(f"\nPronto: {os.path.dirname(EXE)}")
+    if interno:
+        print("USO INTERNO: a redistribuicao do LanguageTool nao foi aprovada.")
+        print("Nao distribua esta pasta; instalador e zip nao foram gerados.")
+
+
+def _empacotar(iscc, entregas):
+    """O zip e o instalador; cada entrega tem de ter sido gravada por ESTA rodada."""
+    anteriores = [_assinatura(caminho) for caminho in entregas]
+    _rodar("portatil (zip)", [sys.executable, os.path.join("instalador", "empacotar-portatil.py")])
+    _rodar("instalador (Inno Setup)", [iscc, "/Q", os.path.join("instalador", "PGN_Tradutor_Pro.iss")])
+    if any((atual := _assinatura(caminho)) is None or atual == anterior
+           for caminho, anterior in zip(entregas, anteriores)):
+        raise SystemExit("FALHOU: uma entrega não foi criada ou atualizada nesta execução")
+
+
+def _gravar_metadados(prefixo, entregas, provenance):
+    sbom = os.path.join(SAIDA, prefixo + "-sbom-lock.json")
+    export_runtime_sbom(RAIZ, sbom)
+    with open(sbom, "rb") as stream:
+        provenance["sbom_sha256"] = hashlib.sha256(stream.read()).hexdigest()
+    checksums = os.path.join(SAIDA, prefixo + "-SHA256SUMS.txt")
+    write_checksums([*entregas, sbom], checksums)
+    with open(checksums, "rb") as stream:
+        provenance["checksums_sha256"] = hashlib.sha256(stream.read()).hexdigest()
+    write_provenance(provenance, os.path.join(SAIDA, prefixo + "-proveniencia.json"))
+
+
+def _listar_entregas(inicio):
+    # So o que ESTA rodada gravou: a pasta guarda as entregas de versoes
+    # anteriores, e lista-las junto misturaria o novo com o velho.
+    print("\nEntregas em instalador/saida/:")
+    for nome in sorted(os.listdir(SAIDA)):
+        caminho = os.path.join(SAIDA, nome)
+        if os.path.getmtime(caminho) >= inicio:
+            print(f"  {nome}  ({os.path.getsize(caminho) / 1024 / 1024:.1f} MB)")
+
+
 def main(argv):
     inicio = time.time()
     # Build de USO INTERNO: o executavel com o LanguageTool para testar nesta
@@ -88,11 +147,7 @@ def main(argv):
     interno = "--uso-interno" in argv
     if interno:
         argv = [*argv, "--so-exe"]
-    try:
-        validate_bundle(Path(RAIZ) / "build/vendor", allow_jdk=True, release=not interno)
-    except (OSError, ValueError, KeyError) as exc:
-        print(f"ERRO: recursos offline indisponiveis: {exc}")
-        print("Prepare com: python ferramentas/preparar_languagetool.py fetch e runtime.")
+    if not _recursos_offline_prontos(interno):
         return 1
     uv = shutil.which("uv")
     if not uv:
@@ -100,26 +155,17 @@ def main(argv):
         return 1
 
     provenance = build_provenance(RAIZ, __version__) if "--so-exe" not in argv else None
-    env = dict(os.environ, UV_PROJECT_ENVIRONMENT=AMBIENTE)
-    env["PGN_BUILD_DISABLE_EXPERIMENTAL_GOOGLE"] = "1" if "--sem-google-experimental" in argv else "0"
-    env["PGN_BUILD_USO_INTERNO"] = "1" if interno else "0"
-    # Um `.venv` ativado deixa o VIRTUAL_ENV apontando para ele, e o uv avisa
-    # que vai ignora-lo. Tirar a variavel so tira o aviso.
-    env.pop("VIRTUAL_ENV", None)
     _rodar(
         "executavel (PyInstaller)",
         [uv, "run", "--locked", "--no-dev", "--extra", "llm", "--with", "pyinstaller",
          "python", "-m", "PyInstaller", "--noconfirm", "--clean", "PGN_Tradutor_Pro.spec"],
-        env=env,
+        env=_ambiente_do_build(argv, interno),
     )
     if not os.path.isfile(EXE):
         raise SystemExit(f"\nFALHOU: o PyInstaller terminou sem gerar {EXE}")
     validate_distribution(Path(EXE).parent, release=not interno)
     if "--so-exe" in argv:
-        print(f"\nPronto: {os.path.dirname(EXE)}")
-        if interno:
-            print("USO INTERNO: a redistribuicao do LanguageTool nao foi aprovada.")
-            print("Nao distribua esta pasta; instalador e zip nao foram gerados.")
+        _avisar_so_exe(interno)
         return 0
 
     iscc = _iscc()
@@ -134,29 +180,9 @@ def main(argv):
     prefixo = f"PGN-Tradutor-Pro-{__version__}"
     entregas = [os.path.join(SAIDA, prefixo + "-instalador.exe"),
                 os.path.join(SAIDA, prefixo + "-portatil.zip")]
-    anteriores = [_assinatura(caminho) for caminho in entregas]
-    _rodar("portatil (zip)", [sys.executable, os.path.join("instalador", "empacotar-portatil.py")])
-    _rodar("instalador (Inno Setup)", [iscc, "/Q", os.path.join("instalador", "PGN_Tradutor_Pro.iss")])
-    if any((atual := _assinatura(caminho)) is None or atual == anterior
-           for caminho, anterior in zip(entregas, anteriores)):
-        raise SystemExit("FALHOU: uma entrega não foi criada ou atualizada nesta execução")
-    sbom = os.path.join(SAIDA, prefixo + "-sbom-lock.json")
-    export_runtime_sbom(RAIZ, sbom)
-    with open(sbom, "rb") as stream:
-        provenance["sbom_sha256"] = hashlib.sha256(stream.read()).hexdigest()
-    checksums = os.path.join(SAIDA, prefixo + "-SHA256SUMS.txt")
-    write_checksums([*entregas, sbom], checksums)
-    with open(checksums, "rb") as stream:
-        provenance["checksums_sha256"] = hashlib.sha256(stream.read()).hexdigest()
-    write_provenance(provenance, os.path.join(SAIDA, prefixo + "-proveniencia.json"))
-
-    # So o que ESTA rodada gravou: a pasta guarda as entregas de versoes
-    # anteriores, e lista-las junto misturaria o novo com o velho.
-    print("\nEntregas em instalador/saida/:")
-    for nome in sorted(os.listdir(SAIDA)):
-        caminho = os.path.join(SAIDA, nome)
-        if os.path.getmtime(caminho) >= inicio:
-            print(f"  {nome}  ({os.path.getsize(caminho) / 1024 / 1024:.1f} MB)")
+    _empacotar(iscc, entregas)
+    _gravar_metadados(prefixo, entregas, provenance)
+    _listar_entregas(inicio)
     return 0
 
 

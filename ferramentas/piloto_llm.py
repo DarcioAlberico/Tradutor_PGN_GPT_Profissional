@@ -177,12 +177,7 @@ def sortear_estratificado(linhas, estratos=ESTRATOS, semente=SEMENTE_SORTEIO):
     usados = set()
     amostra = []
     for nome, quantas in estratos:
-        candidatas = [
-            linha for linha in linhas
-            if nome in classificar(linha["original"]) and linha["id"] not in usados
-        ]
-        julgadas = [c for c in candidatas if c["julgada"]]
-        outras = [c for c in candidatas if not c["julgada"]]
+        julgadas, outras = _candidatas_do_estrato(linhas, nome, usados)
         sorteio.shuffle(julgadas)
         sorteio.shuffle(outras)
         escolhidas = (julgadas + outras)[:quantas]
@@ -190,6 +185,17 @@ def sortear_estratificado(linhas, estratos=ESTRATOS, semente=SEMENTE_SORTEIO):
             usados.add(linha["id"])
             amostra.append(dict(linha, estrato=nome))
     return amostra
+
+
+def _candidatas_do_estrato(linhas, nome, usados):
+    """`(julgadas, outras)` do estrato `nome` que ainda nao foram sorteadas."""
+    candidatas = [
+        linha for linha in linhas
+        if nome in classificar(linha["original"]) and linha["id"] not in usados
+    ]
+    julgadas = [c for c in candidatas if c["julgada"]]
+    outras = [c for c in candidatas if not c["julgada"]]
+    return julgadas, outras
 
 
 def contexto_de_leitura(conteudo_pgn, original):
@@ -212,11 +218,7 @@ def contexto_de_leitura(conteudo_pgn, original):
     return move_context(conteudo_pgn, achado.start(), achado.end())
 
 
-def amostrar(args):
-    conn = abrir_banco()
-    linhas = []
-    for row in conn.execute(
-        """
+_CONSULTA_DA_AMOSTRA = """
         SELECT c.id, c.original_comment, c.translated_comment, c.verified,
                (SELECT MIN(created_at) FROM comment_history h WHERE h.comment_id = c.id),
                (SELECT previous_translation FROM comment_history h
@@ -225,27 +227,26 @@ def amostrar(args):
                  WHERE h.comment_id = c.id ORDER BY id LIMIT 1)
         FROM comments c
         WHERE c.source_language = ? AND c.target_language = ?
-        """,
-        (ORIGEM, DESTINO),
-    ):
-        cid, original, atual, verified, primeiro, maquina, acao = row
-        linhas.append({
-            "id": cid,
-            "original": original or "",
-            # O que o gtx produziu: `previous_translation` do evento mais antigo,
-            # ou o texto atual quando ninguem mexeu (`machine_translation_for`).
-            "google": (maquina if maquina is not None else atual) or "",
-            # O que o humano deixou — so vale como referencia quando ele julgou.
-            "humano": atual or "",
-            "julgada": julgada_por_humano(primeiro),
-            "primeira_acao": acao,
-            "verificada": bool(verified),
-        })
-    arquivos = [r[0] for r in conn.execute("SELECT DISTINCT source_file FROM occurrences")]
-    conn.close()
+        """
 
-    amostra = sortear_estratificado(linhas)
 
+def _linha_da_amostra(row):
+    cid, original, atual, verified, primeiro, maquina, acao = row
+    return {
+        "id": cid,
+        "original": original or "",
+        # O que o gtx produziu: `previous_translation` do evento mais antigo,
+        # ou o texto atual quando ninguem mexeu (`machine_translation_for`).
+        "google": (maquina if maquina is not None else atual) or "",
+        # O que o humano deixou — so vale como referencia quando ele julgou.
+        "humano": atual or "",
+        "julgada": julgada_por_humano(primeiro),
+        "primeira_acao": acao,
+        "verificada": bool(verified),
+    }
+
+
+def _conteudo_dos_pgns(arquivos):
     conteudo = ""
     for arquivo in arquivos:
         if os.path.exists(arquivo):
@@ -253,12 +254,10 @@ def amostrar(args):
             conteudo += read_pgn_text(arquivo)[0] + "\n"
         else:
             print(f"[aviso] PGN nao encontrado, sem contexto de lances: {arquivo}")
-    com_contexto = 0
-    for item in amostra:
-        item["lance_anterior"], item["lance_seguinte"] = contexto_de_leitura(conteudo, item["original"])
-        com_contexto += bool(item["lance_anterior"] or item["lance_seguinte"])
+    return conteudo
 
-    caminho = gravar_json("amostra.json", amostra)
+
+def _resumo_da_amostra(amostra, caminho, com_contexto):
     por_estrato = Counter(i["estrato"] for i in amostra)
     julgadas = sum(i["julgada"] for i in amostra)
     aceitas = sum(1 for i in amostra if i["julgada"] and i["primeira_acao"] in ("verify", "verify_exact_match"))
@@ -267,6 +266,24 @@ def amostrar(args):
     print(f"  julgadas por humano: {julgadas} ({aceitas} aceitas sem editar = "
           f"{100 * aceitas / max(1, julgadas):.0f} % — a regua do Google nesta amostra)")
     print(f"  com contexto de lances: {com_contexto}")
+
+
+def amostrar(args):
+    conn = abrir_banco()
+    linhas = [_linha_da_amostra(row) for row in conn.execute(_CONSULTA_DA_AMOSTRA, (ORIGEM, DESTINO))]
+    arquivos = [r[0] for r in conn.execute("SELECT DISTINCT source_file FROM occurrences")]
+    conn.close()
+
+    amostra = sortear_estratificado(linhas)
+
+    conteudo = _conteudo_dos_pgns(arquivos)
+    com_contexto = 0
+    for item in amostra:
+        item["lance_anterior"], item["lance_seguinte"] = contexto_de_leitura(conteudo, item["original"])
+        com_contexto += bool(item["lance_anterior"] or item["lance_seguinte"])
+
+    caminho = gravar_json("amostra.json", amostra)
+    _resumo_da_amostra(amostra, caminho, com_contexto)
 
 
 # ============================================================ 2. traduzir
@@ -353,22 +370,16 @@ def pos_processar(original, cru, tokens, automaticas):
     }
 
 
-def traduzir(args, client=None, amostra=None):
-    """`client` e `amostra` sao injetaveis para o teste rodar o fluxo inteiro
-    sem rede; sem eles, e o SDK com a chave do ambiente e `piloto/amostra.json`."""
-    if client is None:
-        try:
-            import anthropic
-        except ImportError:
-            sys.exit("Falta o SDK: pip install anthropic (ou uv pip install anthropic).")
-        client = anthropic.Anthropic()  # ANTHROPIC_API_KEY do ambiente
-    if amostra is None:
-        amostra = ler_json("amostra.json")
-    modelo = args.modelo
+def _cliente_anthropic():
+    try:
+        import anthropic
+    except ImportError:
+        sys.exit("Falta o SDK: pip install anthropic (ou uv pip install anthropic).")
+    return anthropic.Anthropic()  # ANTHROPIC_API_KEY do ambiente
 
-    automaticas = load_automatic_substitutions(source_language=ORIGEM, target_language=DESTINO)
-    interativas = load_interactive_substitutions(source_language=ORIGEM, target_language=DESTINO)
-    sistema = [
+
+def _blocos_de_sistema(automaticas):
+    return [
         {"type": "text", "text": prompt_de_sistema(), "cache_control": {"type": "ephemeral"}},
         {
             "type": "text",
@@ -376,6 +387,86 @@ def traduzir(args, client=None, amostra=None):
             "cache_control": {"type": "ephemeral"},
         },
     ]
+
+
+def _traduzir_lotes(lotes, chamar):
+    """`(saidas, requisicoes)`: cada lote uma vez, e cada item que faltou nele sozinho."""
+    saidas = {}
+    requisicoes = []
+    for n, lote in enumerate(lotes, start=1):
+        registro, por_id = chamar(lote)
+        requisicoes.append(registro)
+        print(f"lote {n}/{len(lotes)}: {registro['stop_reason']}, "
+              f"{registro['uso']['input_tokens']} in / {registro['uso']['output_tokens']} out, "
+              f"cache lido {registro['uso']['cache_read_input_tokens']}, "
+              f"{registro['segundos']} s, {len(registro['problemas'])} problema(s)")
+        for item in lote:
+            if item["id"] in por_id:
+                saidas[item["id"]] = por_id[item["id"]]
+        # Como B1/B2: o que faltou ou veio torto e reenviado sozinho, uma vez.
+        faltantes = [i for i in lote if i["id"] not in por_id]
+        for item in faltantes:
+            registro, por_id_unico = chamar([item])
+            registro["reenvio"] = True
+            requisicoes.append(registro)
+            if item["id"] in por_id_unico:
+                saidas[item["id"]] = por_id_unico[item["id"]]
+    return saidas, requisicoes
+
+
+def _resultados_da_traducao(amostra, saidas, automaticas, parcial):
+    """Um resultado por item; num ensaio `parcial` o que nao foi enviado fica de fora."""
+    resultados = []
+    for item in amostra:
+        if item["id"] not in saidas:
+            if parcial:
+                continue
+            resultados.append({"id": item["id"], "cru": None, "final": "", "sentinela_ok": False,
+                               "falhou": True})
+            continue
+        cru = saidas[item["id"]]
+        tratado = pos_processar(item["original"], cru, item["_tokens"], automaticas)
+        resultados.append({"id": item["id"], "cru": cru, **tratado})
+    return resultados
+
+
+def _uso_total(requisicoes):
+    total = Counter()
+    for r in requisicoes:
+        total.update(r["uso"])
+    total = dict(total)
+    for chave in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+        total.setdefault(chave, 0)
+    return total
+
+
+def _resumo_da_traducao(modelo, resultados, requisicoes):
+    total = _uso_total(requisicoes)
+    return {
+        "modelo": modelo,
+        "quando": time.strftime("%Y-%m-%d %H:%M"),
+        "itens": len(resultados),
+        "requisicoes": len(requisicoes),
+        "reenvios": sum(1 for r in requisicoes if r.get("reenvio")),
+        "cortados_por_max_tokens": sum(1 for r in requisicoes if r["stop_reason"] == "max_tokens"),
+        "uso_total": total,
+        "custo_usd": custo_em_dolares(modelo, total),
+        "segundos": round(sum(r["segundos"] for r in requisicoes), 1),
+    }
+
+
+def traduzir(args, client=None, amostra=None):
+    """`client` e `amostra` sao injetaveis para o teste rodar o fluxo inteiro
+    sem rede; sem eles, e o SDK com a chave do ambiente e `piloto/amostra.json`."""
+    if client is None:
+        client = _cliente_anthropic()
+    if amostra is None:
+        amostra = ler_json("amostra.json")
+    modelo = args.modelo
+
+    automaticas = load_automatic_substitutions(source_language=ORIGEM, target_language=DESTINO)
+    interativas = load_interactive_substitutions(source_language=ORIGEM, target_language=DESTINO)
+    sistema = _blocos_de_sistema(automaticas)
 
     for item in amostra:
         item["mascarado"], item["_tokens"] = mask_annotations(item["original"])
@@ -401,59 +492,12 @@ def traduzir(args, client=None, amostra=None):
             "problemas": problemas,
         }, por_id
 
-    saidas = {}
-    requisicoes = []
     lotes = [amostra[i:i + args.lote] for i in range(0, len(amostra), args.lote)]
     if args.max_lotes:
         lotes = lotes[:args.max_lotes]
-    for n, lote in enumerate(lotes, start=1):
-        registro, por_id = chamar(lote)
-        requisicoes.append(registro)
-        print(f"lote {n}/{len(lotes)}: {registro['stop_reason']}, "
-              f"{registro['uso']['input_tokens']} in / {registro['uso']['output_tokens']} out, "
-              f"cache lido {registro['uso']['cache_read_input_tokens']}, "
-              f"{registro['segundos']} s, {len(registro['problemas'])} problema(s)")
-        for item in lote:
-            if item["id"] in por_id:
-                saidas[item["id"]] = por_id[item["id"]]
-        # Como B1/B2: o que faltou ou veio torto e reenviado sozinho, uma vez.
-        faltantes = [i for i in lote if i["id"] not in por_id]
-        for item in faltantes:
-            registro, por_id_unico = chamar([item])
-            registro["reenvio"] = True
-            requisicoes.append(registro)
-            if item["id"] in por_id_unico:
-                saidas[item["id"]] = por_id_unico[item["id"]]
-
-    resultados = []
-    for item in amostra:
-        if item["id"] not in saidas:
-            if args.max_lotes:
-                continue
-            resultados.append({"id": item["id"], "cru": None, "final": "", "sentinela_ok": False,
-                               "falhou": True})
-            continue
-        cru = saidas[item["id"]]
-        tratado = pos_processar(item["original"], cru, item["_tokens"], automaticas)
-        resultados.append({"id": item["id"], "cru": cru, **tratado})
-
-    total = Counter()
-    for r in requisicoes:
-        total.update(r["uso"])
-    total = dict(total)
-    for chave in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
-        total.setdefault(chave, 0)
-    resumo = {
-        "modelo": modelo,
-        "quando": time.strftime("%Y-%m-%d %H:%M"),
-        "itens": len(resultados),
-        "requisicoes": len(requisicoes),
-        "reenvios": sum(1 for r in requisicoes if r.get("reenvio")),
-        "cortados_por_max_tokens": sum(1 for r in requisicoes if r["stop_reason"] == "max_tokens"),
-        "uso_total": total,
-        "custo_usd": custo_em_dolares(modelo, total),
-        "segundos": round(sum(r["segundos"] for r in requisicoes), 1),
-    }
+    saidas, requisicoes = _traduzir_lotes(lotes, chamar)
+    resultados = _resultados_da_traducao(amostra, saidas, automaticas, parcial=bool(args.max_lotes))
+    resumo = _resumo_da_traducao(modelo, resultados, requisicoes)
     nome = f"traducoes-{modelo}.json"
     gravar_json(nome, {"resumo": resumo, "requisicoes": requisicoes, "resultados": resultados})
     print(json.dumps(resumo, ensure_ascii=False, indent=1))
@@ -499,47 +543,58 @@ def avaliar_motor(amostra, traducoes):
     itens = [i for i in amostra if i["id"] in traducoes]
     contagem = {"itens": len(itens), "com_aviso_qa": 0, "ancora_divergente": 0, "vazias": 0}
     avisos = Counter()
-    iguais_ao_humano = 0
-    similaridades = []
-    julgadas_editadas = 0
     por_estrato = {nome: {"itens": 0, "com_aviso_qa": 0, "ancora_divergente": 0} for nome, _n in ESTRATOS}
     for item in itens:
-        trad = traducoes[item["id"]] or ""
-        if not trad.strip():
-            contagem["vazias"] += 1
-        lista = evaluate_translation_quality(item["original"], trad, ORIGEM, DESTINO)
-        if lista:
-            contagem["com_aviso_qa"] += 1
-            por_estrato[item["estrato"]]["com_aviso_qa"] += 1
-            for aviso in lista:
-                avisos[aviso.split(":")[0][:60]] += 1
-        if move_anchors(item["original"]) != move_anchors(trad):
-            contagem["ancora_divergente"] += 1
-            por_estrato[item["estrato"]]["ancora_divergente"] += 1
-        por_estrato[item["estrato"]]["itens"] += 1
-        if item["julgada"] and item["primeira_acao"] in ("edit", "edit_verify"):
-            julgadas_editadas += 1
-            similaridades.append(similaridade(trad, item["humano"]))
-            if normalizar_espacos(trad) == normalizar_espacos(item["humano"]):
-                iguais_ao_humano += 1
+        _contar_qualidade(item, traducoes[item["id"]] or "", contagem, por_estrato[item["estrato"]], avisos)
     contagem["avisos_mais_comuns"] = avisos.most_common(8)
-    contagem["julgadas_editadas"] = julgadas_editadas
-    contagem["iguais_ao_texto_do_humano"] = iguais_ao_humano
-    contagem["similaridade_media_com_o_humano"] = (
-        round(sum(similaridades) / len(similaridades), 3) if similaridades else None
-    )
+    contagem.update(_comparacao_com_o_humano(itens, traducoes))
     contagem["por_estrato"] = por_estrato
     return contagem
 
 
-def avaliar(args):
-    amostra = ler_json("amostra.json")
-    motores = motores_disponiveis(amostra)
+def _contar_qualidade(item, trad, contagem, estrato, avisos):
+    """Soma o item vazio, os avisos de QA e a ancora divergente no motor e no estrato."""
+    if not trad.strip():
+        contagem["vazias"] += 1
+    lista = evaluate_translation_quality(item["original"], trad, ORIGEM, DESTINO)
+    if lista:
+        contagem["com_aviso_qa"] += 1
+        estrato["com_aviso_qa"] += 1
+        for aviso in lista:
+            avisos[aviso.split(":")[0][:60]] += 1
+    if move_anchors(item["original"]) != move_anchors(trad):
+        contagem["ancora_divergente"] += 1
+        estrato["ancora_divergente"] += 1
+    estrato["itens"] += 1
+
+
+def _comparacao_com_o_humano(itens, traducoes):
+    """O motor contra o texto que o humano deixou, so nas linhas julgadas e editadas."""
+    iguais_ao_humano = 0
+    similaridades = []
+    julgadas_editadas = 0
+    for item in itens:
+        if item["julgada"] and item["primeira_acao"] in ("edit", "edit_verify"):
+            trad = traducoes[item["id"]] or ""
+            julgadas_editadas += 1
+            similaridades.append(similaridade(trad, item["humano"]))
+            if normalizar_espacos(trad) == normalizar_espacos(item["humano"]):
+                iguais_ao_humano += 1
+    return {
+        "julgadas_editadas": julgadas_editadas,
+        "iguais_ao_texto_do_humano": iguais_ao_humano,
+        "similaridade_media_com_o_humano": (
+            round(sum(similaridades) / len(similaridades), 3) if similaridades else None
+        ),
+    }
+
+
+def _tabela_dos_motores(amostra, motores):
+    """`(linhas, avaliacoes)`: o cabecalho do relatorio e uma linha da tabela por motor."""
+    editadas = sum(1 for i in amostra if i["julgada"] and i["primeira_acao"] in ("edit", "edit_verify"))
     linhas = ["# Piloto do modelo de linguagem — avaliacao automatica", ""]
     linhas.append(f"Amostra: {len(amostra)} comentarios; {sum(i['julgada'] for i in amostra)} "
-                  f"julgados por humano, dos quais "
-                  f"{sum(1 for i in amostra if i['julgada'] and i['primeira_acao'] in ('edit', 'edit_verify'))} "
-                  "editados (a referencia da similaridade).")
+                  f"julgados por humano, dos quais {editadas} editados (a referencia da similaridade).")
     linhas.append("")
     linhas.append("| motor | itens | com aviso QA | ancora divergente | vazias | iguais ao humano (das editadas) | similaridade media |")
     linhas.append("|---|---|---|---|---|---|---|")
@@ -552,51 +607,80 @@ def avaliar(args):
             f"{c['iguais_ao_texto_do_humano']}/{c['julgadas_editadas']} | {c['similaridade_media_com_o_humano']} |"
         )
     linhas.append("")
+    return linhas, avaliacoes
+
+
+def _secao_do_motor(nome, c):
+    linhas = [f"## {nome}", "", "Por estrato (itens / com aviso QA / ancora divergente):"]
+    for estrato, v in c["por_estrato"].items():
+        linhas.append(f"- {estrato}: {v['itens']} / {v['com_aviso_qa']} / {v['ancora_divergente']}")
+    linhas.append("")
+    linhas.append("Avisos mais comuns:")
+    for aviso, quantas in c["avisos_mais_comuns"]:
+        linhas.append(f"- {quantas}x {aviso}")
+    linhas.append("")
+    return linhas
+
+
+def _secao_de_custo(amostra, dados):
+    """Custo e mecanica de uma rodada de `traduzir`, lida de `traducoes-<modelo>.json`."""
+    r = dados["resumo"]
+    resultados = dados["resultados"]
+    linhas = [f"## Custo e mecanica — {r['modelo']} ({r['quando']})", ""]
+    uso = r["uso_total"]
+    entrada_total = uso["input_tokens"] + uso["cache_read_input_tokens"] + uso["cache_creation_input_tokens"]
+    linhas.append(f"- requisicoes: {r['requisicoes']} ({r['reenvios']} reenvios individuais), "
+                  f"{r['segundos']} s no total")
+    linhas.append(f"- tokens: entrada {entrada_total} (cache lido {uso['cache_read_input_tokens']}, "
+                  f"cache escrito {uso['cache_creation_input_tokens']}), saida {uso['output_tokens']}")
+    if r["itens"]:
+        linhas.append(f"- por linha: {entrada_total / r['itens']:.0f} de entrada, "
+                      f"{uso['output_tokens'] / r['itens']:.0f} de saida")
+    linhas.append(f"- cache lido / entrada total: "
+                  f"{100 * uso['cache_read_input_tokens'] / max(1, entrada_total):.0f} %")
+    linhas.append(f"- lotes cortados por max_tokens: {r['cortados_por_max_tokens']}")
+    linhas.append(f"- custo: US$ {r['custo_usd']:.4f}" if r["custo_usd"] is not None else "- custo: modelo sem preco na tabela")
+    linhas += _mecanica_dos_resultados(amostra, resultados)
+    linhas += _problemas_de_lote(dados["requisicoes"])
+    linhas.append("")
+    return linhas
+
+
+def _mecanica_dos_resultados(amostra, resultados):
+    sentinela_falhou = sum(1 for x in resultados if not x.get("sentinela_ok", True))
+    com_mascara = _itens_mascarados(amostra)
+    return [
+        f"- sentinela ⟦n⟧: {sentinela_falhou} falha(s) em {com_mascara} item(ns) mascarados",
+        f"- lances que fix_move_notation ainda corrigiu: "
+        f"{sum(x.get('lances_corrigidos', 0) for x in resultados)}",
+        f"- itens em que normalize_prose mudaria algo (artefatos do gtx?): "
+        f"{sum(1 for x in resultados if x.get('prosa_mudaria'))}",
+        f"- itens sem resposta: {sum(1 for x in resultados if x.get('falhou'))}",
+    ]
+
+
+def _itens_mascarados(amostra):
+    return sum(1 for i in amostra if mask_annotations(i["original"])[1])
+
+
+def _problemas_de_lote(requisicoes):
+    problemas = Counter()
+    for req in requisicoes:
+        for p in req["problemas"]:
+            problemas[re.sub(r"\d+", "N", p)] += 1
+    if not problemas:
+        return []
+    return ["- problemas de lote: " + "; ".join(f"{q}x {p}" for p, q in problemas.most_common(5))]
+
+
+def avaliar(args):
+    amostra = ler_json("amostra.json")
+    motores = motores_disponiveis(amostra)
+    linhas, avaliacoes = _tabela_dos_motores(amostra, motores)
     for nome, c in avaliacoes.items():
-        linhas.append(f"## {nome}")
-        linhas.append("")
-        linhas.append("Por estrato (itens / com aviso QA / ancora divergente):")
-        for estrato, v in c["por_estrato"].items():
-            linhas.append(f"- {estrato}: {v['itens']} / {v['com_aviso_qa']} / {v['ancora_divergente']}")
-        linhas.append("")
-        linhas.append("Avisos mais comuns:")
-        for aviso, quantas in c["avisos_mais_comuns"]:
-            linhas.append(f"- {quantas}x {aviso}")
-        linhas.append("")
+        linhas += _secao_do_motor(nome, c)
     for caminho in sorted(PASTA.glob("traducoes-*.json")):
-        dados = json.loads(caminho.read_text(encoding="utf-8"))
-        r = dados["resumo"]
-        resultados = dados["resultados"]
-        linhas.append(f"## Custo e mecanica — {r['modelo']} ({r['quando']})")
-        linhas.append("")
-        uso = r["uso_total"]
-        entrada_total = uso["input_tokens"] + uso["cache_read_input_tokens"] + uso["cache_creation_input_tokens"]
-        linhas.append(f"- requisicoes: {r['requisicoes']} ({r['reenvios']} reenvios individuais), "
-                      f"{r['segundos']} s no total")
-        linhas.append(f"- tokens: entrada {entrada_total} (cache lido {uso['cache_read_input_tokens']}, "
-                      f"cache escrito {uso['cache_creation_input_tokens']}), saida {uso['output_tokens']}")
-        if r["itens"]:
-            linhas.append(f"- por linha: {entrada_total / r['itens']:.0f} de entrada, "
-                          f"{uso['output_tokens'] / r['itens']:.0f} de saida")
-        linhas.append(f"- cache lido / entrada total: "
-                      f"{100 * uso['cache_read_input_tokens'] / max(1, entrada_total):.0f} %")
-        linhas.append(f"- lotes cortados por max_tokens: {r['cortados_por_max_tokens']}")
-        linhas.append(f"- custo: US$ {r['custo_usd']:.4f}" if r["custo_usd"] is not None else "- custo: modelo sem preco na tabela")
-        sentinela_falhou = sum(1 for x in resultados if not x.get("sentinela_ok", True))
-        com_mascara = sum(1 for i in amostra if mask_annotations(i["original"])[1])
-        linhas.append(f"- sentinela ⟦n⟧: {sentinela_falhou} falha(s) em {com_mascara} item(ns) mascarados")
-        linhas.append(f"- lances que fix_move_notation ainda corrigiu: "
-                      f"{sum(x.get('lances_corrigidos', 0) for x in resultados)}")
-        linhas.append(f"- itens em que normalize_prose mudaria algo (artefatos do gtx?): "
-                      f"{sum(1 for x in resultados if x.get('prosa_mudaria'))}")
-        linhas.append(f"- itens sem resposta: {sum(1 for x in resultados if x.get('falhou'))}")
-        problemas = Counter()
-        for req in dados["requisicoes"]:
-            for p in req["problemas"]:
-                problemas[re.sub(r"\d+", "N", p)] += 1
-        if problemas:
-            linhas.append("- problemas de lote: " + "; ".join(f"{q}x {p}" for p, q in problemas.most_common(5)))
-        linhas.append("")
+        linhas += _secao_de_custo(amostra, json.loads(caminho.read_text(encoding="utf-8")))
     linhas.append("A regua que decide nao esta aqui: e a leitura cega (`folha` e `apurar`). "
                   "Google hoje: 64 % aceitas sem editar no banco de dev; barra do piloto: >= 80 %.")
     PASTA.mkdir(exist_ok=True)
