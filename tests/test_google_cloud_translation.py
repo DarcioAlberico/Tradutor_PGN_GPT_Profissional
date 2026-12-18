@@ -274,6 +274,8 @@ def test_credentials_check_explains_each_failure():
         (raising(requests.Timeout()), "O Google Cloud Translation excedeu o tempo de resposta."),
         (answering(Response(payload=ValueError("json"))),
          "O Google Cloud Translation devolveu uma resposta inválida."),
+        (answering(Response(payload=requests.JSONDecodeError("x", "doc", 0))),
+         "O Google Cloud Translation devolveu uma resposta inválida."),
         (answering(Response(payload={"data": {}})),
          "O Google Cloud Translation devolveu uma lista de idiomas inválida."),
         (answering(Response(payload=None)),
@@ -335,7 +337,9 @@ def test_a_network_error_is_retried_then_the_batch_goes_through(monkeypatch):
 
 
 def test_an_unreadable_200_from_the_library_is_not_retried():
-    """`requests` levanta JSONDecodeError (uma RequestException) num 200 ilegivel."""
+    """`requests` levanta JSONDecodeError num 200 ilegivel. Ele e tambem uma
+    RequestException, e por isso chegava ao log como "respondeu HTTP 200" —
+    uma frase que diz que deu certo. O que houve foi uma resposta invalida."""
     chamadas = []
 
     def post(*_a, **_k):
@@ -345,15 +349,17 @@ def test_an_unreadable_200_from_the_library_is_not_retried():
     logs = []
     client = GoogleCloudTranslator("k", "en", "pt", post=post, wait=lambda *_: pytest.fail("esperou"))
     assert client.translate_batch(["a"], "pt", logs.append, None) is None
-    assert logs == ["[ERRO] Google Cloud Translation respondeu HTTP 200."]
+    assert logs == ["[ERRO] O Google Cloud Translation devolveu uma resposta inválida."]
     assert len(chamadas) == 1
 
 
-def test_null_translations_fail_quietly():
+def test_null_translations_fail_the_batch_saying_why():
+    """Antes o lote falhava sem uma linha no log: o usuario via comentarios
+    sem traducao e nenhum motivo."""
     client = GoogleCloudTranslator("k", "en", "pt", post=lambda *a, **k: Response(payload={"data": {"translations": None}}))
     logs = []
     assert client.translate_batch(["a"], "pt", logs.append, None) is None
-    assert logs == []
+    assert logs == ["[ERRO] O Google Cloud Translation devolveu uma resposta inválida."]
 
 
 @pytest.mark.parametrize(("translations", "mensagem"), [

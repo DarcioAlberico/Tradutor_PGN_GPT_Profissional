@@ -59,6 +59,9 @@ def _network_error(exc):
     return "Não foi possível comunicar com o Google Cloud Translation."
 
 
+INVALID_RESPONSE = "O Google Cloud Translation devolveu uma resposta inválida."
+
+
 def _http_error(status):
     if status == 400:
         return ("Google Cloud Translation respondeu HTTP 400: chave inválida ou "
@@ -116,10 +119,13 @@ def _list_languages(api_key, get):
             return response.json(), None
         finally:
             response.close()
+    except requests.JSONDecodeError:
+        # Antes de RequestException, que tambem e: um 200 ilegivel nao e rede.
+        return None, INVALID_RESPONSE
     except requests.RequestException as exc:
         return None, _network_error(exc)
     except (ValueError, AttributeError):
-        return None, "O Google Cloud Translation devolveu uma resposta inválida."
+        return None, INVALID_RESPONSE
 
 
 def _language_codes(dados):
@@ -232,12 +238,16 @@ class GoogleCloudTranslator:
             estado = _Tentativa()
             try:
                 traducoes = self._post_once(payload, parte, estado)
+            except requests.JSONDecodeError:
+                # Antes de RequestException, que tambem e: o servidor respondeu.
+                log_message("[ERRO] " + INVALID_RESPONSE)
+                return None
             except requests.RequestException as exc:
                 if tentativa == MAX_ATTEMPTS:
                     log_message("[ERRO] " + _network_error(exc))
                     return None
             except (ValueError, KeyError, TypeError, AttributeError):
-                log_message("[ERRO] O Google Cloud Translation devolveu uma resposta inválida.")
+                log_message("[ERRO] " + INVALID_RESPONSE)
                 return None
             else:
                 if estado.status == 200:
@@ -257,7 +267,10 @@ class GoogleCloudTranslator:
         try:
             estado.status = response.status_code
             if estado.status == 200:
-                return response.json()["data"]["translations"]
+                traducoes = response.json()["data"]["translations"]
+                if traducoes is None:
+                    raise ValueError("translations nulo")
+                return traducoes
             headers = getattr(response, "headers", None) or {}
             estado.retry_after = parse_retry_after(headers.get("Retry-After"))
             return None
