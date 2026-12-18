@@ -199,6 +199,36 @@ def test_busy_port_is_skipped_without_sending_health_or_killing_owner(runtime):
         assert occupied.getsockname()[1] == busy
 
 
+@pytest.mark.parametrize("candidates", [[0], [65536], ["8081"], [True], ["busy", "busy", "busy"]])
+def test_invalid_or_exhausted_ports_fail_without_launching(runtime, candidates):
+    make, marker, commands, _children, _root = runtime
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        busy = occupied.getsockname()[1]
+        ports = iter([busy if port == "busy" else port for port in candidates] + [busy])
+        manager = make(port_allocator=lambda: next(ports))
+        with pytest.raises(LanguageToolUnavailable):
+            manager.start()
+    assert commands == [] and not marker.exists()
+    assert manager.status().state == "failed" and manager.status().diagnostic
+    manager.shutdown()
+
+
+def test_child_environment_drops_every_java_injection_variable(runtime, monkeypatch):
+    make, _marker, commands, _children, _root = runtime
+    for name in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"):
+        monkeypatch.setenv(name, "unsafe")
+    monkeypatch.setenv("PGN_TEST_KEPT", "kept")
+    manager = make("exit", startup_timeout=0.35)
+    with pytest.raises(LanguageToolUnavailable):
+        manager.start()
+    env = {key.upper(): value for key, value in commands[0][1]["env"].items()}
+    assert env["PGN_TEST_KEPT"] == "kept"
+    assert not {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"} & set(env)
+    manager.shutdown()
+
+
 @pytest.mark.parametrize("mode", ["hang", "exit", "unhealthy", "version"])
 def test_startup_failure_has_safe_diagnostic_and_no_live_child(runtime, mode):
     make, _marker, _commands, children, _root = runtime

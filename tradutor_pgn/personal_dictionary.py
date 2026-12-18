@@ -17,6 +17,7 @@ from pathlib import Path
 import tempfile
 import sys
 import time
+from typing import TypeGuard
 import unicodedata
 import uuid
 
@@ -40,6 +41,29 @@ def _validate_word(word: str) -> None:
         raise ValueError("personal dictionary words must be non-empty strings")
 
 
+def _valid_word_list(words: object) -> TypeGuard[list[str]]:
+    return isinstance(words, list) and all(isinstance(word, str) and word.strip() for word in words)
+
+
+def _parse_words(raw: bytes) -> dict[str, str] | None:
+    """Words by key, or None when the bytes are not a valid vocabulary."""
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int:
+        return None
+    if data["schema_version"] != 1:
+        raise ValueError("unsupported personal dictionary schema_version")
+    words = data.get("words")
+    if not _valid_word_list(words):
+        return None
+    result: dict[str, str] = {}
+    for word in words:
+        result.setdefault(_key(word), word)
+    return result
+
+
 class PersonalDictionary:
     def __init__(
         self, path: str | os.PathLike[str] | None = None, *, lock_timeout: float = 5.0,
@@ -56,19 +80,9 @@ class PersonalDictionary:
             return {}, None
         # Permission and other I/O failures propagate; treating them as empty
         # would let the next write erase the previous vocabulary.
-        try:
-            data = json.loads(raw.decode("utf-8-sig"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            data = None
-        if isinstance(data, dict) and type(data.get("schema_version")) is int:
-            if data["schema_version"] != 1:
-                raise ValueError("unsupported personal dictionary schema_version")
-            words = data.get("words")
-            if isinstance(words, list) and all(isinstance(word, str) and word.strip() for word in words):
-                result: dict[str, str] = {}
-                for word in words:
-                    result.setdefault(_key(word), word)
-                return result, None
+        result = _parse_words(raw)
+        if result is not None:
+            return result, None
         _LOGGER.warning("Personal dictionary is corrupt: %s; original will be preserved before recovery", self.path)
         return {}, raw
 

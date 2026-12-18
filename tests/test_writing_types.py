@@ -66,6 +66,21 @@ def test_rejects_invalid_issue_values(changes):
         issue(**changes)
 
 
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"category": "STYLE"}, "invalid issue category"),
+    ({"severity": "fatal"}, "invalid issue severity"),
+    ({"state": "hidden"}, "invalid issue state"),
+    ({"suggestions_state": "lost"}, "invalid suggestions state"),
+    ({"start": True}, "integer code-point"),
+    ({"end": 2}, "non-empty and non-negative"),
+    ({"original": None}, "original must match"),
+    ({"category": "STYLE", "start": -1}, "invalid issue category"),
+])
+def test_issue_rejection_names_the_first_invalid_field(changes, message):
+    with pytest.raises(ValueError, match=message):
+        issue(**changes)
+
+
 def test_issue_validation_uses_real_unicode_text_and_version():
     request = WritingRequest("🙂 erro!", 3, "pt")
     issue().validate_for(request)

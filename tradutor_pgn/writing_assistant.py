@@ -61,29 +61,46 @@ def _narrow_replacement_span(issue: WritingIssue) -> WritingIssue:
             or not issue.suggestions or issue.original in issue.suggestions):
         return issue
     original, suggestions = issue.original, issue.suggestions
+    start, end = _widened_to_words(original, *_shared_context(original, suggestions))
+    suffix = len(original) - end
+    replacements = tuple(value[start:len(value) - suffix] for value in suggestions)
+    if not _safe_narrowing(original, start, end, replacements, suggestions):
+        return issue
+    return replace(issue, issue_id="", start=issue.start + start, end=issue.start + end,
+                   original=original[start:end], suggestions=replacements)
+
+
+def _shared_context(original: str, suggestions: tuple[str, ...]) -> tuple[int, int]:
+    """Span of ``original`` left after removing the prefix and suffix every suggestion shares."""
     start, limit = 0, min(len(value) for value in (original, *suggestions))
     while start < limit and all(value[start] == original[start] for value in suggestions):
         start += 1
     suffix = 0
     while suffix < limit - start and all(value[-suffix - 1] == original[-suffix - 1] for value in suggestions):
         suffix += 1
-    end = len(original) - suffix
+    return start, len(original) - suffix
 
-    def word(char: str) -> bool:
-        return char.isalnum() or unicodedata.category(char).startswith("M") or char in "_-'’"
 
-    while start > 0 and word(original[start - 1]):
+def _word_character(char: str) -> bool:
+    return char.isalnum() or unicodedata.category(char).startswith("M") or char in "_-'’"
+
+
+def _widened_to_words(original: str, start: int, end: int) -> tuple[int, int]:
+    while start > 0 and _word_character(original[start - 1]):
         start -= 1
-    while end < len(original) and word(original[end]):
+    while end < len(original) and _word_character(original[end]):
         end += 1
-    suffix = len(original) - end
-    replacements = tuple(value[start:len(value) - suffix] for value in suggestions)
-    if (start >= end or not original[start:end].strip() or any(not value for value in replacements)
-            or any(original[:start] + value + original[end:] != full
-                   for value, full in zip(replacements, suggestions))):
-        return issue
-    return replace(issue, issue_id="", start=issue.start + start, end=issue.start + end,
-                   original=original[start:end], suggestions=replacements)
+    return start, end
+
+
+def _safe_narrowing(
+    original: str, start: int, end: int,
+    replacements: tuple[str, ...], suggestions: tuple[str, ...],
+) -> bool:
+    """Never a zero-width, blank or deletion-only change, nor one that rebuilds another text."""
+    return not (start >= end or not original[start:end].strip() or any(not value for value in replacements)
+                or any(original[:start] + value + original[end:] != full
+                       for value, full in zip(replacements, suggestions)))
 
 
 def _agreement_alternatives(issue: WritingIssue) -> tuple[WritingIssue, int]:
@@ -130,6 +147,30 @@ def _tokens(text: str) -> Iterator[tuple[int, int, str]]:
             else:
                 break
         yield start, index, text[start:index]
+
+
+def _rebound(result: WritingResult, text_version: int) -> WritingResult:
+    return replace(result, text_version=text_version, issues=tuple(
+        replace(issue, text_version=text_version) for issue in result.issues
+    ))
+
+
+def _restart_attempted(grammar_status: AssistantStatus | None) -> bool:
+    return grammar_status.restart_attempted if grammar_status else False
+
+
+def _suggestible(request: WritingRequest, issue: WritingIssue, protected: ProtectedText) -> bool:
+    """Only an active, enabled, unprotected dictionary occurrence may reach the worker."""
+    return not (issue.provider != "spylls" or issue.category != "SPELLING"
+                or issue.state != "active" or issue.rule_id in request.disabled_rule_ids
+                or any(interval.start < issue.end and issue.start < interval.end for interval in protected.ranges))
+
+
+def _dedup_key(issue: WritingIssue) -> tuple[object, ...]:
+    """Collapse repeated spelling spans; keep distinct grammar reasons."""
+    if issue.category == "SPELLING":
+        return (issue.start, issue.end, issue.category, issue.state)
+    return (issue.start, issue.end, issue.category, issue.rule_id, issue.provider, issue.state)
 
 
 class _NfcDictionary:
@@ -180,6 +221,14 @@ class SpyllsAdapter:
         return self._analyze(request, protected, suggestion_limit=0)
 
     def _analyze(self, request: WritingRequest, protected: ProtectedText, *, suggestion_limit: int) -> tuple[WritingIssue, ...]:
+        dictionary = self._checked_dictionary(request, protected)
+        known = self._known_words(request)
+        try:
+            return _spelling_issues(request, protected, dictionary, known, suggestion_limit)
+        except Exception:
+            raise SpellingUnavailable("Ortografia indisponível: falha na consulta ao dicionário pt-BR.") from None
+
+    def _checked_dictionary(self, request: WritingRequest, protected: ProtectedText) -> _NfcDictionary:
         language = _dictionary_language(request.target_language)
         if language not in prose_spellcheck.DICTIONARY_NAMES:
             raise SpellingUnavailable("Ortografia indisponível: idioma sem dicionário local.")
@@ -191,7 +240,9 @@ class SpyllsAdapter:
             raise SpellingUnavailable("Ortografia indisponível: falha ao carregar dicionário pt-BR.") from None
         if dictionary is None:
             raise SpellingUnavailable("Ortografia indisponível: dicionário pt-BR ausente.")
-        dictionary = _NfcDictionary(dictionary)
+        return _NfcDictionary(dictionary)
+
+    def _known_words(self, request: WritingRequest) -> set[str]:
         try:
             known = {_key(word) for word in self._personal_dictionary.list_words()}
         except Exception:
@@ -206,36 +257,40 @@ class SpyllsAdapter:
         known.update(_key(word) for word in prose_spellcheck.glossary_vocabulary(
             ("", unicodedata.normalize("NFC", term)) for term in request.glossary_terms
         ))
-        try:
-            # Masking can split a compound into new words (cor-de-rosa with
-            # rosa protected becomes cor-de). Keep original token boundaries
-            # and discard the whole token on any protected overlap.
-            tokens = (
-                token for token in _tokens(request.text)
-                if _key(token[2]) not in known
-                and not any(interval.start < token[1] and token[0] < interval.end
-                            for interval in protected.ranges)
-            )
-            candidates = prose_spellcheck.spelling_candidates(
-                request.text, dictionary, tokens=tokens,
-            )
-            issues = []
-            replacements: dict[str, tuple[str, ...]] = {}
-            for start, end, original in candidates:
-                if original not in replacements:
-                    replacements[original] = prose_spellcheck.spelling_suggestions(original, dictionary, suggestion_limit)
-                issues.append(WritingIssue(
-                    issue_id="", rule_id="SPELLING_UNKNOWN_WORD", category="SPELLING",
-                    start=start, end=end, original=original,
-                    message="Palavra não reconhecida pelo dicionário pt-BR.",
-                    explanation="Confira a grafia ou adicione a palavra ao vocabulário pessoal.",
-                    suggestions=replacements[original], severity="error", provider="spylls",
-                    text_version=request.text_version,
-                    suggestions_state="complete" if suggestion_limit else "pending",
-                ))
-            return tuple(issues)
-        except Exception:
-            raise SpellingUnavailable("Ortografia indisponível: falha na consulta ao dicionário pt-BR.") from None
+        return known
+
+
+def _spelling_issues(
+    request: WritingRequest, protected: ProtectedText, dictionary: _NfcDictionary,
+    known: set[str], suggestion_limit: int,
+) -> tuple[WritingIssue, ...]:
+    # Masking can split a compound into new words (cor-de-rosa with
+    # rosa protected becomes cor-de). Keep original token boundaries
+    # and discard the whole token on any protected overlap.
+    tokens = (
+        token for token in _tokens(request.text)
+        if _key(token[2]) not in known
+        and not any(interval.start < token[1] and token[0] < interval.end
+                    for interval in protected.ranges)
+    )
+    candidates = prose_spellcheck.spelling_candidates(
+        request.text, dictionary, tokens=tokens,
+    )
+    issues = []
+    replacements: dict[str, tuple[str, ...]] = {}
+    for start, end, original in candidates:
+        if original not in replacements:
+            replacements[original] = prose_spellcheck.spelling_suggestions(original, dictionary, suggestion_limit)
+        issues.append(WritingIssue(
+            issue_id="", rule_id="SPELLING_UNKNOWN_WORD", category="SPELLING",
+            start=start, end=end, original=original,
+            message="Palavra não reconhecida pelo dicionário pt-BR.",
+            explanation="Confira a grafia ou adicione a palavra ao vocabulário pessoal.",
+            suggestions=replacements[original], severity="error", provider="spylls",
+            text_version=request.text_version,
+            suggestions_state="complete" if suggestion_limit else "pending",
+        ))
+    return tuple(issues)
 
 
 class PortugueseWritingAssistant:
@@ -374,39 +429,48 @@ class PortugueseWritingAssistant:
         except Exception:
             revision = None
         key = self._cache_key(request, initial=initial)
-        with self._locked_cache():
-            cached = self._cache.get(key) if key is not None else None
-            if cached is not None and key is not None and not self._closed:
-                grammar_status = self._grammar_status() if request.grammar_enabled else None
-                # A cached full response cannot hide a later sidecar failure.
-                if grammar_status is None or grammar_status.mode == "full":
-                    self._cache.move_to_end(key)
-                    result = replace(cached, text_version=request.text_version, issues=tuple(
-                        replace(issue, text_version=request.text_version) for issue in cached.issues
-                    ))
-                    self._status = AssistantStatus("ready", result.mode, result.diagnostic,
-                                                   grammar_status.restart_attempted if grammar_status else False)
-                    return result.with_revision(revision)
+        cached = self._cached_result(request, key)
+        if cached is not None:
+            return cached.with_revision(revision)
         result = self._analyze_uncached(request, initial=initial).with_revision(revision)
         current_key = self._cache_key(request, initial=initial) if key is not None else None
         with self._locked_cache():
             if self._closed:
                 return WritingResult(request.text_version, (), "unavailable", "Assistente de escrita encerrado.")
-            if (key is not None and key == current_key and key[0] == self._cache_epoch and result.mode != "unavailable"
-                    and not result.diagnostic):
-                self._cache[key] = result
-                self._cache.move_to_end(key)
-                while len(self._cache) > self._cache_capacity:
-                    self._cache.popitem(last=False)
+            if key is not None and key == current_key and self._cacheable(key, result):
+                self._remember(key, result)
         return result
+
+    def _cached_result(self, request: WritingRequest, key: tuple[int, str] | None) -> WritingResult | None:
+        """Rebind a cached analysis to this version and publish its status."""
+        with self._locked_cache():
+            cached = self._cache.get(key) if key is not None else None
+            if cached is None or key is None or self._closed:
+                return None
+            grammar_status = self._grammar_status() if request.grammar_enabled else None
+            # A cached full response cannot hide a later sidecar failure.
+            if grammar_status is not None and grammar_status.mode != "full":
+                return None
+            self._cache.move_to_end(key)
+            result = _rebound(cached, request.text_version)
+            self._status = AssistantStatus("ready", result.mode, result.diagnostic,
+                                           _restart_attempted(grammar_status))
+            return result
+
+    def _cacheable(self, key: tuple[int, str], result: WritingResult) -> bool:
+        return key[0] == self._cache_epoch and result.mode != "unavailable" and not result.diagnostic
+
+    def _remember(self, key: tuple[int, str], result: WritingResult) -> None:
+        self._cache[key] = result
+        self._cache.move_to_end(key)
+        while len(self._cache) > self._cache_capacity:
+            self._cache.popitem(last=False)
 
     def _analyze_uncached(self, request: WritingRequest, *, initial: bool = False) -> WritingResult:
         if self._closed:
             return self._unavailable(request, "Assistente de escrita encerrado.")
         try:
-            protected = self._protect(request)
-            detect = getattr(self._spelling, "analyze_initial", None) if initial else None
-            candidates = detect(request, protected) if callable(detect) else self._spelling.analyze(request, protected)
+            protected, candidates = self._detect(request, initial=initial)
         except SpellingUnavailable as error:
             return self._unavailable(request, str(error))
         except Exception:
@@ -417,54 +481,81 @@ class PortugueseWritingAssistant:
         mode: AssistantMode = "spelling_only"
         diagnostic = ""
         if request.grammar_enabled:
-            with self._grammar_activity_lock:
-                self._active_grammar_checks += 1
-            try:
-                # The spelling adapter alone applies the complete personal,
-                # session and dictionary acceptance policy. Grammar must not
-                # reintroduce typos that that policy already accepted.
-                candidates += tuple(issue for issue in self._grammar.analyze(request, protected)
-                                    if issue.category != "SPELLING")
-                mode = "full"
-            except Exception:
-                # Provider exceptions can contain the complete request/response.
-                # Preserve spelling and use only this fixed local diagnostic.
-                diagnostic = "Concordância indisponível; somente ortografia."
-            finally:
-                with self._grammar_activity_lock:
-                    self._active_grammar_checks -= 1
+            candidates, mode, diagnostic = self._with_grammar(request, protected, candidates)
+        ordered = self._ordered_issues(request, protected, candidates)
+        self._publish_ready(request, mode, diagnostic)
+        return WritingResult(request.text_version, ordered, mode, diagnostic)
+
+    def _detect(
+        self, request: WritingRequest, *, initial: bool,
+    ) -> tuple[ProtectedText, tuple[WritingIssue, ...]]:
+        protected = self._protect(request)
+        detect = getattr(self._spelling, "analyze_initial", None) if initial else None
+        candidates = detect(request, protected) if callable(detect) else self._spelling.analyze(request, protected)
+        return protected, candidates
+
+    def _ordered_issues(
+        self, request: WritingRequest, protected: ProtectedText, candidates: tuple[WritingIssue, ...],
+    ) -> tuple[WritingIssue, ...]:
         issues: dict[tuple[object, ...], WritingIssue] = {}
         for candidate in candidates:
-            if candidate.rule_id in request.disabled_rule_ids:
-                continue
-            issue = restore_issue_offsets(candidate, protected)
-            if issue is None:
-                continue
-            if issue.state == "active":
-                # Reject the provider's complete protected/stale span first;
-                # trimming must never rescue an unsafe diagnostic. Restore
-                # again from projection coordinates after narrowing.
-                candidate, dropped = _agreement_alternatives(candidate)
-                if dropped:
-                    with self._locked_cache():
-                        self._normalization_counts[candidate.category] = self._normalization_counts.get(candidate.category, 0) + dropped
-                issue = restore_issue_offsets(_narrow_replacement_span(candidate), protected)
-                if issue is None:
-                    continue
-            issue.validate_for(request)
-            # Collapse repeated spelling spans; keep distinct grammar reasons.
-            key = ((issue.start, issue.end, issue.category, issue.state) if issue.category == "SPELLING"
-                   else (issue.start, issue.end, issue.category, issue.rule_id, issue.provider, issue.state))
-            issues.setdefault(key, issue)
-        ordered = tuple(sorted(issues.values(), key=lambda issue: (
+            issue = self._normalized_issue(request, protected, candidate)
+            if issue is not None:
+                issues.setdefault(_dedup_key(issue), issue)
+        return tuple(sorted(issues.values(), key=lambda issue: (
             issue.start, issue.end, issue.category, issue.rule_id, issue.provider,
         )))
+
+    def _publish_ready(self, request: WritingRequest, mode: AssistantMode, diagnostic: str) -> None:
         grammar_status = self._grammar_status() if request.grammar_enabled else None
         with self._locked_cache():
             if not self._closed:
-                self._status = AssistantStatus("ready", mode, diagnostic,
-                                               grammar_status.restart_attempted if grammar_status else False)
-        return WritingResult(request.text_version, ordered, mode, diagnostic)
+                self._status = AssistantStatus("ready", mode, diagnostic, _restart_attempted(grammar_status))
+
+    def _with_grammar(
+        self, request: WritingRequest, protected: ProtectedText, candidates: tuple[WritingIssue, ...],
+    ) -> tuple[tuple[WritingIssue, ...], AssistantMode, str]:
+        mode: AssistantMode = "spelling_only"
+        diagnostic = ""
+        with self._grammar_activity_lock:
+            self._active_grammar_checks += 1
+        try:
+            # The spelling adapter alone applies the complete personal,
+            # session and dictionary acceptance policy. Grammar must not
+            # reintroduce typos that that policy already accepted.
+            candidates += tuple(issue for issue in self._grammar.analyze(request, protected)
+                                if issue.category != "SPELLING")
+            mode = "full"
+        except Exception:
+            # Provider exceptions can contain the complete request/response.
+            # Preserve spelling and use only this fixed local diagnostic.
+            diagnostic = "Concordância indisponível; somente ortografia."
+        finally:
+            with self._grammar_activity_lock:
+                self._active_grammar_checks -= 1
+        return candidates, mode, diagnostic
+
+    def _normalized_issue(
+        self, request: WritingRequest, protected: ProtectedText, candidate: WritingIssue,
+    ) -> WritingIssue | None:
+        if candidate.rule_id in request.disabled_rule_ids:
+            return None
+        issue = restore_issue_offsets(candidate, protected)
+        if issue is None:
+            return None
+        if issue.state == "active":
+            # Reject the provider's complete protected/stale span first;
+            # trimming must never rescue an unsafe diagnostic. Restore
+            # again from projection coordinates after narrowing.
+            candidate, dropped = _agreement_alternatives(candidate)
+            if dropped:
+                with self._locked_cache():
+                    self._normalization_counts[candidate.category] = self._normalization_counts.get(candidate.category, 0) + dropped
+            issue = restore_issue_offsets(_narrow_replacement_span(candidate), protected)
+            if issue is None:
+                return None
+        issue.validate_for(request)
+        return issue
 
     def _unavailable(self, request: WritingRequest, diagnostic: str) -> WritingResult:
         with self._locked_cache():
@@ -481,16 +572,22 @@ class PortugueseWritingAssistant:
             with self._grammar_activity_lock:
                 grammar_active = self._active_grammar_checks > 0
             if grammar_active or self._status.mode == "full":
-                grammar_status = self._grammar_status()
-                if grammar_status is not None:
-                    if grammar_active and grammar_status.state in {"starting", "restarting"}:
-                        return AssistantStatus(grammar_status.state, "spelling_only", grammar_status.diagnostic,
-                                               grammar_status.restart_attempted)
-                    if self._status.mode == "full" and grammar_status.mode != "full":
-                        self._status = AssistantStatus(grammar_status.state, "spelling_only",
-                                                       "Concordância indisponível; somente ortografia.",
-                                                       grammar_status.restart_attempted)
+                return self._status_with_grammar(grammar_active)
             return self._status
+
+    def _status_with_grammar(self, grammar_active: bool) -> AssistantStatus:
+        """The cache lock is held; a sidecar transition or failure overrides ``full``."""
+        grammar_status = self._grammar_status()
+        if grammar_status is None:
+            return self._status
+        if grammar_active and grammar_status.state in {"starting", "restarting"}:
+            return AssistantStatus(grammar_status.state, "spelling_only", grammar_status.diagnostic,
+                                   grammar_status.restart_attempted)
+        if self._status.mode == "full" and grammar_status.mode != "full":
+            self._status = AssistantStatus(grammar_status.state, "spelling_only",
+                                           "Concordância indisponível; somente ortografia.",
+                                           grammar_status.restart_attempted)
+        return self._status
 
     def suggestion_revision(self) -> WritingRevision:
         """Opaque content fingerprint, including externally edited vocabulary."""
@@ -524,15 +621,10 @@ class PortugueseWritingAssistant:
         try:
             issue.validate_for(request)
             protected = self._protect(request)
-            if (self._closed or issue.provider != "spylls" or issue.category != "SPELLING"
-                    or issue.state != "active" or issue.rule_id in request.disabled_rule_ids
-                    or any(interval.start < issue.end and issue.start < interval.end for interval in protected.ranges)):
+            if self._closed or not _suggestible(request, issue, protected):
                 return
             revision = self.suggestion_revision()
-            detect = getattr(self._spelling, "analyze_initial", None)
-            if (not callable(detect)
-                    or not any(candidate.issue_id == issue.issue_id for candidate in detect(request, protected))
-                    or revision != self.suggestion_revision()):
+            if not self._still_detected(request, issue, protected, revision):
                 emit(SuggestionSnapshot((), "cancelled"))
                 return
 
@@ -552,6 +644,15 @@ class PortugueseWritingAssistant:
             service.submit(owner, issue.original, receive)
         except Exception:
             emit(SuggestionSnapshot((), "unavailable"))
+
+    def _still_detected(
+        self, request: WritingRequest, issue: WritingIssue, protected: ProtectedText,
+        revision: WritingRevision,
+    ) -> bool:
+        detect = getattr(self._spelling, "analyze_initial", None)
+        return (callable(detect)
+                and any(candidate.issue_id == issue.issue_id for candidate in detect(request, protected))
+                and revision == self.suggestion_revision())
 
     def cancel_suggestions(self, owner: str) -> None:
         service = self._suggestion_service

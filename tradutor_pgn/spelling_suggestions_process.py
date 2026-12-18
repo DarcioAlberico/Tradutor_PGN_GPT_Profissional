@@ -15,9 +15,12 @@ from multiprocessing.reduction import ForkingPickler
 import queue
 import threading
 import time
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 import unicodedata
 import uuid
+
+if TYPE_CHECKING:
+    from .prose_spellcheck import SpellingDictionary
 
 
 SuggestionState = Literal["pending", "loading", "partial", "complete", "timed_out", "unavailable", "cancelled", "busy"]
@@ -54,6 +57,36 @@ def _receive(connection: MessageConnection) -> dict[str, object]:
     return message
 
 
+def _command_token(command: dict[str, object]) -> tuple[str, str] | None:
+    """The (word, request_id) of a well-formed request; None ends the worker."""
+    word, request_id = command.get("word"), command.get("request_id")
+    if (set(command) != {"word", "request_id", "language"}
+            or command.get("language") != "pt" or not isinstance(word, str)
+            or not 0 < len(word) <= MAX_TOKEN_LENGTH
+            or not isinstance(request_id, str) or len(request_id) != 32):
+        return None
+    return word, request_id
+
+
+def _answer(connection: MessageConnection, dictionary: "SpellingDictionary", word: str, request_id: str) -> bool:
+    """Stream up to five distinct suggestions; False ends the worker on an untrusted value.
+
+    Locals end with the call: no completed token/generator is retained as an
+    idle-worker cache.
+    """
+    values: list[str] = []
+    for value in dictionary.suggest(word):
+        if not isinstance(value, str) or not 0 < len(value) <= MAX_SUGGESTION_LENGTH:
+            return False
+        if value not in values:
+            values.append(value)
+            _send(connection, {"kind": "suggestion", "request_id": request_id, "value": value})
+            if len(values) == 5:
+                break
+    _send(connection, {"kind": "complete", "request_id": request_id})
+    return True
+
+
 def _suggestion_worker(connection: MessageConnection) -> None:
     """Spawn entry point. No text, exception, or suggestion is logged/written."""
     from .prose_spellcheck import load_dictionary
@@ -65,26 +98,11 @@ def _suggestion_worker(connection: MessageConnection) -> None:
         _send(connection, {"kind": "ready"})
         while True:
             command = _receive(connection)
-            word, request_id = command.get("word"), command.get("request_id")
-            if (set(command) != {"word", "request_id", "language"}
-                    or command.get("language") != "pt" or not isinstance(word, str)
-                    or not 0 < len(word) <= MAX_TOKEN_LENGTH
-                    or not isinstance(request_id, str) or len(request_id) != 32):
+            token = _command_token(command)
+            if token is None or not _answer(connection, dictionary, *token):
                 return
-            values: list[str] = []
-            iterator = iter(dictionary.suggest(word))
-            for value in iterator:
-                if not isinstance(value, str) or not 0 < len(value) <= MAX_SUGGESTION_LENGTH:
-                    return
-                if value not in values:
-                    values.append(value)
-                    _send(connection, {"kind": "suggestion", "request_id": request_id, "value": value})
-                    if len(values) == 5:
-                        break
-            _send(connection, {"kind": "complete", "request_id": request_id})
-            value = ""
-            # Never retain a completed token/generator as an idle-worker cache.
-            del iterator, values, word, request_id, command
+            # Never retain a completed token as an idle-worker cache.
+            del token, command
     except Exception:
         # Provider exceptions can carry the token; EOF is the sole diagnostic.
         pass
@@ -138,23 +156,27 @@ class SpellingSuggestionService:
         if not word or len(word) > MAX_TOKEN_LENGTH:
             self._deliver(_Task(owner, "", callback), (), "unavailable")
             return
-        rejected: SuggestionState | None = None
         with self._condition:
-            if self._closed:
-                rejected = "unavailable"
-            elif owner not in self._pending and len(self._pending) >= self._max_pending:
-                rejected = "busy"
-            else:
-                if self._active is not None and self._active.owner == owner:
-                    self._active.cancelled.set()
-                previous = self._pending.get(owner)
-                if previous is not None:
-                    previous.cancelled.set()
-                # Assignment preserves an owner's FIFO place during bursts.
-                self._pending[owner] = _Task(owner, word, callback)
-                self._condition.notify()
+            rejected = self._enqueue(owner, word, callback)
         if rejected is not None:
             self._deliver(_Task(owner, "", callback), (), rejected)
+
+    def _enqueue(self, owner: str, word: str,
+                 callback: Callable[[SuggestionSnapshot], None]) -> SuggestionState | None:
+        """Call with the condition held; the state a refused request receives."""
+        if self._closed:
+            return "unavailable"
+        if owner not in self._pending and len(self._pending) >= self._max_pending:
+            return "busy"
+        if self._active is not None and self._active.owner == owner:
+            self._active.cancelled.set()
+        previous = self._pending.get(owner)
+        if previous is not None:
+            previous.cancelled.set()
+        # Assignment preserves an owner's FIFO place during bursts.
+        self._pending[owner] = _Task(owner, word, callback)
+        self._condition.notify()
+        return None
 
     def cancel(self, owner: str) -> None:
         with self._condition:
@@ -342,6 +364,9 @@ class SpellingSuggestionService:
         if connection is None:
             raise RuntimeError("missing spelling connection")
         _send(connection, {"request_id": request_id, "word": task.word, "language": "pt"})
+        self._receive_replies(task, request_id)
+
+    def _receive_replies(self, task: _Task, request_id: str) -> None:
         deadline = time.monotonic() + self._suggestion_timeout
         values: tuple[str, ...] = ()
         while True:
@@ -355,15 +380,20 @@ class SpellingSuggestionService:
             if message == {"kind": "complete", "request_id": request_id}:
                 self._deliver(task, values, "complete")
                 return
-            value = message.get("value")
-            if (set(message) != {"kind", "request_id", "value"} or message.get("kind") != "suggestion"
-                    or not isinstance(value, str) or not 0 < len(value) <= MAX_SUGGESTION_LENGTH):
-                raise ValueError("invalid spelling reply")
+            value = _suggestion_value(message)
             if value not in values:
                 if len(values) >= 5:
                     raise ValueError("too many spelling alternatives")
                 values += (value,)
                 self._deliver(task, values, "partial")
+
+
+def _suggestion_value(message: dict[str, object]) -> str:
+    value = message.get("value")
+    if (set(message) != {"kind", "request_id", "value"} or message.get("kind") != "suggestion"
+            or not isinstance(value, str) or not 0 < len(value) <= MAX_SUGGESTION_LENGTH):
+        raise ValueError("invalid spelling reply")
+    return value
 
 
 _shared_lock = threading.Lock()

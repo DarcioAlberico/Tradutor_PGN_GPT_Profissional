@@ -90,20 +90,8 @@ class WritingIssue:
 
     def __post_init__(self) -> None:
         _version(self.text_version)
-        if self.category not in get_args(IssueCategory):
-            raise ValueError("invalid issue category")
-        if self.severity not in get_args(IssueSeverity):
-            raise ValueError("invalid issue severity")
-        if self.state not in get_args(IssueState):
-            raise ValueError("invalid issue state")
-        if self.suggestions_state not in get_args(SuggestionState):
-            raise ValueError("invalid suggestions state")
-        if type(self.start) is not int or type(self.end) is not int:
-            raise ValueError("issue offsets must be integer code-point indices")
-        if self.start < 0 or self.end <= self.start:
-            raise ValueError("issue span must be non-empty and non-negative")
-        if not isinstance(self.original, str) or len(self.original) != self.end - self.start:
-            raise ValueError("original must match the issue span length")
+        _check_issue_literals(self)
+        _check_issue_span(self)
         suggestions = tuple(self.suggestions)
         if not all(isinstance(item, str) for item in suggestions):
             raise ValueError("suggestions must contain strings")
@@ -120,6 +108,29 @@ class WritingIssue:
             raise ValueError("issue text_version does not match request")
         if self.end > len(request.text) or request.text[self.start:self.end] != self.original:
             raise ValueError("issue span does not match request text")
+
+
+_ISSUE_LITERALS = (
+    ("category", IssueCategory, "invalid issue category"),
+    ("severity", IssueSeverity, "invalid issue severity"),
+    ("state", IssueState, "invalid issue state"),
+    ("suggestions_state", SuggestionState, "invalid suggestions state"),
+)
+
+
+def _check_issue_literals(issue: WritingIssue) -> None:
+    for name, kind, message in _ISSUE_LITERALS:
+        if getattr(issue, name) not in get_args(kind):
+            raise ValueError(message)
+
+
+def _check_issue_span(issue: WritingIssue) -> None:
+    if type(issue.start) is not int or type(issue.end) is not int:
+        raise ValueError("issue offsets must be integer code-point indices")
+    if issue.start < 0 or issue.end <= issue.start:
+        raise ValueError("issue span must be non-empty and non-negative")
+    if not isinstance(issue.original, str) or len(issue.original) != issue.end - issue.start:
+        raise ValueError("original must match the issue span length")
 
 
 @dataclass(frozen=True)

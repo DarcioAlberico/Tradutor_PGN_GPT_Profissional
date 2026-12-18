@@ -459,3 +459,91 @@ def test_new_submit_discards_completed_events_before_the_next_poll():
         assert [event.result.issues[0].original for event in events if event.kind == "result"] == ["seguinte"]
     finally:
         controller.shutdown()
+
+
+def wait_callbacks(service, count):
+    deadline = time.monotonic() + 3
+    while len(service.callbacks) < count and time.monotonic() < deadline:
+        time.sleep(.001)
+    assert len(service.callbacks) == count
+
+
+def latest_issue(controller):
+    return [event for event in controller.poll() if event.kind == "result"][-1].result.issues[0]
+
+
+def test_suggestion_snapshots_only_extend_the_options_already_shown():
+    service = ProgressiveService()
+    controller = WritingController(service)
+    try:
+        controller.submit(WritingRequest("posiçao", 4, "pt"))
+        issue = next(event.result.issues[0] for event in wait_result(controller) if event.kind == "result")
+        controller.request_suggestions(issue)
+        wait_callbacks(service, 1)
+        service.callbacks[-1](SuggestionSnapshot(("posição", "posições"), "partial"))
+        assert latest_issue(controller).suggestions == ("posição", "posições")
+        # A shorter replay keeps the options shown and only advances the state.
+        service.callbacks[-1](SuggestionSnapshot(("posição",), "complete"))
+        replayed = latest_issue(controller)
+        assert (replayed.suggestions, replayed.suggestions_state) == (("posição", "posições"), "complete")
+        # A ranking that would replace a shown option is never published.
+        service.callbacks[-1](SuggestionSnapshot(("oposição",), "complete"))
+        assert controller.poll() == ()
+        assert controller.is_current_issue(replayed)
+    finally:
+        controller.shutdown()
+
+
+def test_current_issue_requires_the_same_occurrence_version_and_offered_options():
+    service = ProgressiveService()
+    controller = WritingController(service)
+    try:
+        assert not controller.is_current_issue(WritingIssue(
+            "", "SPELLING_UNKNOWN_WORD", "SPELLING", 0, 7, "posiçao", "Grafia", "Confira", (),
+            "error", "spylls", 4))
+        controller.submit(WritingRequest("posiçao", 4, "pt"))
+        issue = next(event.result.issues[0] for event in wait_result(controller) if event.kind == "result")
+        assert controller.is_current_issue(issue)
+        assert not controller.is_current_issue(replace(issue, suggestions=("forjada",)))
+        assert not controller.is_current_issue(replace(issue, issue_id="outra-ocorrencia"))
+        assert not controller.is_current_issue(replace(issue, text_version=5))
+        assert not controller.is_current_issue(replace(issue, revision=(9, "outra")))
+        service.revision = (1, "changed")
+        assert not controller.is_current_issue(issue)
+    finally:
+        controller.shutdown()
+
+
+def test_suggestions_are_requested_once_per_selection_and_only_for_pending_dictionary_issues():
+    class Complete(ProgressiveService):
+        def analyze_initial(self, request):
+            result = super().analyze_initial(request)
+            return replace(result, issues=(replace(result.issues[0], suggestions_state=self.state),))
+
+    service = Complete()
+    service.state = "pending"
+    controller = WritingController(service)
+    try:
+        controller.submit(WritingRequest("posiçao", 4, "pt"))
+        issue = next(event.result.issues[0] for event in wait_result(controller) if event.kind == "result")
+        cancelled = len(service.cancelled)
+        controller.request_suggestions(replace(issue, start=1, end=7, original="osiçao", issue_id=issue.issue_id))
+        controller._executor.submit(lambda: None).result(timeout=3)
+        assert (service.callbacks, len(service.cancelled)) == ([], cancelled)
+        controller.request_suggestions(issue)
+        controller.request_suggestions(issue)
+        controller._executor.submit(lambda: None).result(timeout=3)
+        assert len(service.callbacks) == 1
+        cancelled = len(service.cancelled)
+        controller.request_suggestions(issue)
+        assert len(service.cancelled) == cancelled
+        service.state = "complete"
+        controller.submit(WritingRequest("posiçao", 5, "pt"))
+        issue = next(event.result.issues[0] for event in wait_result(controller) if event.kind == "result")
+        cancelled = len(service.cancelled)
+        controller.request_suggestions(issue)
+        controller._executor.submit(lambda: None).result(timeout=3)
+        assert len(service.callbacks) == 1
+        assert len(service.cancelled) == cancelled + 1
+    finally:
+        controller.shutdown()

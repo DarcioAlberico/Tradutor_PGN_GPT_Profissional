@@ -60,7 +60,11 @@ def test_instances_reread_before_mutations_and_reads(tmp_path):
     assert second.list_words() == ["Nimzowitsch"]
 
 
-@pytest.mark.parametrize("raw", [b"{broken", b"\xff", b"[]", b'{"schema_version":1,"words":[3]}'])
+@pytest.mark.parametrize("raw", [
+    b"{broken", b"\xff", b"[]", b'{"schema_version":1,"words":[3]}',
+    b'{"words":["Tal"]}', b'{"schema_version":true,"words":["Tal"]}',
+    b'{"schema_version":1,"words":["  "]}', b'{"schema_version":1,"words":"Tal"}',
+])
 def test_corruption_is_recoverable_and_original_is_preserved(tmp_path, raw, caplog):
     path = tmp_path / "words.json"
     path.write_bytes(raw)

@@ -101,6 +101,12 @@ def test_post_explicit_pt_br_disabled_rules_and_utf16_offsets(caplog):
     ("LIGACAO_ECG_V3", "GRAMMAR", "grammar", "NOMINAL_AGREEMENT"),
     ("LIGACAO_ECG_V30", "GRAMMAR", "grammar", "GRAMMAR"),
     ("LIGACAO_ECG_V2", "GRAMMAR", "grammar", "GRAMMAR"),
+    ("WORD_REPEAT_RULE", "GRAMMAR", "grammar", "REPEATED_WORD"),
+    ("PT_AGREEMENT", "REDUNDANCY", "duplication", "REPEATED_WORD"),
+    ("PT_AGREEMENT", "TYPOS", "grammar", "SPELLING"),
+    ("PT_AGREEMENT", "PUNCTUATION", "grammar", "PUNCTUATION"),
+    ("PT_AGREEMENT_VERB_SUBJECT", "GRAMMAR", "grammar", "VERBAL_AGREEMENT"),
+    ("PT_NOMINAL_AGREEMENT_X", "GRAMMAR", "grammar", "NOMINAL_AGREEMENT"),
 ])
 def test_category_mapping_retains_rule_identity(rule_id, category, issue_type, expected):
     with http_server(response(match(0, 5, rule_id=rule_id, category=category, issue_type=issue_type))) as (url, _):
@@ -306,3 +312,63 @@ def test_terminal_ellipsis_requires_only_the_same_whitespace_edit(rule_id, sugge
     raw["replacements"] = [{"value": value} for value in suggestions]
     with http_server(response(raw)) as (url, _):
         assert len(LanguageToolLocalAdapter(url).analyze(request, protect_text(request))) == 1
+
+
+@pytest.mark.parametrize("bad_match", [
+    "not a match",
+    {**match(0, 5), "replacements": [{"value": 3}]},
+    {**match(0, 5), "replacements": ["torres"]},
+    {**match(0, 5), "rule": {"id": "PT_AGREEMENT", "category": {"id": 7}}},
+    {**match(0, 5), "message": None},
+])
+def test_disabled_rule_never_hides_a_malformed_match(bad_match):
+    with http_server(response(bad_match)) as (url, _):
+        with pytest.raises(LanguageToolUnavailable, match="resposta"):
+            LanguageToolLocalAdapter(url).check("torre", frozenset({"PT_AGREEMENT"}))
+
+
+@pytest.mark.parametrize("short,description,expected", [
+    ("Curta", "Longa", "Curta"),
+    ("", "Longa", "Longa"),
+    (None, "", "Confira a concordância."),
+])
+def test_explanation_falls_back_from_short_message_to_description_to_message(short, description, expected):
+    raw = match(0, 5)
+    raw["shortMessage"] = short
+    raw["rule"]["description"] = description
+    with http_server(response(raw)) as (url, _):
+        issue = LanguageToolLocalAdapter(url).check("torre", frozenset())[0]
+    assert issue.explanation == expected
+
+
+def test_non_text_explanation_is_an_invalid_response():
+    raw = {**match(0, 5), "shortMessage": 7}
+    with http_server(response(raw)) as (url, _):
+        with pytest.raises(LanguageToolUnavailable, match="resposta"):
+            LanguageToolLocalAdapter(url).check("torre", frozenset())
+
+
+def test_canonical_loopback_url_may_end_in_a_slash():
+    with http_server(response()) as (url, received):
+        assert LanguageToolLocalAdapter(url + "/").check("torre", frozenset()) == ()
+    assert received[0][0] == "/v2/check"
+
+
+@pytest.mark.parametrize("url", [
+    "http://127.0.0.1", "http://127.0.0.1:99999", "http://user@127.0.0.1:8081",
+    "http://:pw@127.0.0.1:8081", "ftp://127.0.0.1:8081",
+])
+def test_loopback_url_needs_a_valid_port_and_no_credentials(url):
+    with pytest.raises(ValueError, match="canonical"):
+        LanguageToolLocalAdapter(url)
+
+
+@pytest.mark.parametrize("text", [" ...", "13 ...", "Talvez) ..."])
+def test_terminal_ellipsis_needs_a_word_right_before_the_space(text):
+    request = WritingRequest(text, 3, "pt-BR")
+    punctuation = text.index(".")
+    raw = match(0, punctuation + 1, rule_id="SPACE_BEFORE_PUNCTUATION2")
+    raw["replacements"] = [{"value": text[:punctuation - 1] + "."}]
+    with http_server(response(raw)) as (url, _):
+        issues = LanguageToolLocalAdapter(url).analyze(request, protect_text(request))
+    assert [issue.rule_id for issue in issues] == ["SPACE_BEFORE_PUNCTUATION2"]

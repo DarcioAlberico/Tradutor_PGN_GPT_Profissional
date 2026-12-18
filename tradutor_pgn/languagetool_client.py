@@ -4,7 +4,7 @@ from collections.abc import Callable
 import re
 from typing import TYPE_CHECKING, Any
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -55,18 +55,48 @@ def _owned_transport(verify_owner: Callable[[], bool]) -> HTTPAdapter:
     return adapter
 
 
+def _loopback_origin(parts: SplitResult, port: int | None) -> bool:
+    return (parts.scheme == "http" and parts.hostname == "127.0.0.1"
+            and port is not None and 1 <= port <= 65535)
+
+
+def _bare_origin(parts: SplitResult) -> bool:
+    return (parts.username is None and parts.password is None
+            and parts.path in {"", "/"} and not parts.query and not parts.fragment)
+
+
 def _local_url(url: str) -> str:
     try:
         parts = urlsplit(url)
         port = parts.port
     except ValueError:
         raise ValueError("LanguageTool requires a canonical IPv4 loopback URL") from None
-    if (parts.scheme != "http" or parts.hostname != "127.0.0.1"
-            or port is None or not 1 <= port <= 65535
-            or parts.username is not None or parts.password is not None
-            or parts.path not in {"", "/"} or parts.query or parts.fragment):
+    if not (_loopback_origin(parts, port) and _bare_origin(parts)):
         raise ValueError("LanguageTool requires a canonical IPv4 loopback URL")
     return f"http://127.0.0.1:{port}"
+
+
+_VERBAL_AGREEMENT_PREFIXES = ("PT_VERBAL_AGREEMENT", "PT_AGREEMENT_VERB")
+_VERBAL_AGREEMENT_RULES = frozenset({
+    "LINKING_VERB_PREDICATE_AGREEMENT", "GENERAL_VERB_AGREEMENT_ERRORS",
+    "REFLEXIVE_VERB_SE_AGREEMENT", "CONCORDANCIA_SER_PLURAL", "CONCORDANCIA_QUALQUER",
+})
+_NOMINAL_AGREEMENT_PREFIXES = ("PT_AGREEMENT", "PT_NOMINAL_AGREEMENT")
+_NOMINAL_AGREEMENT_RULES = frozenset({
+    "GENERAL_GENDER_AGREEMENT_ERRORS", "GENERAL_NUMBER_AGREEMENT_ERRORS",
+    "GENERAL_GENDER_NUMBER_AGREEMENT_ERRORS", "SER_ADJECTIVE_AGREEMENT", "TODOS_NUMBER_AGREEMENT",
+    # LT 6.6: one pattern, feminine subject + ser/estar + masculine
+    # adjective; the suggestion changes only the adjective's gender.
+    "LIGACAO_ECG_V3",
+})
+
+
+def _agreement_category(rule_id: str) -> IssueCategory:
+    if rule_id.startswith(_VERBAL_AGREEMENT_PREFIXES) or rule_id in _VERBAL_AGREEMENT_RULES:
+        return "VERBAL_AGREEMENT"
+    if rule_id.startswith(_NOMINAL_AGREEMENT_PREFIXES) or rule_id in _NOMINAL_AGREEMENT_RULES:
+        return "NOMINAL_AGREEMENT"
+    return "GRAMMAR"
 
 
 def _category(rule: dict[str, Any]) -> IssueCategory:
@@ -79,20 +109,34 @@ def _category(rule: dict[str, Any]) -> IssueCategory:
         return "REPEATED_WORD"
     if category_id == "PUNCTUATION":
         return "PUNCTUATION"
-    if rule_id.startswith(("PT_VERBAL_AGREEMENT", "PT_AGREEMENT_VERB")) or rule_id in {
-        "LINKING_VERB_PREDICATE_AGREEMENT", "GENERAL_VERB_AGREEMENT_ERRORS",
-        "REFLEXIVE_VERB_SE_AGREEMENT", "CONCORDANCIA_SER_PLURAL", "CONCORDANCIA_QUALQUER",
-    }:
-        return "VERBAL_AGREEMENT"
-    if rule_id.startswith(("PT_AGREEMENT", "PT_NOMINAL_AGREEMENT")) or rule_id in {
-        "GENERAL_GENDER_AGREEMENT_ERRORS", "GENERAL_NUMBER_AGREEMENT_ERRORS",
-        "GENERAL_GENDER_NUMBER_AGREEMENT_ERRORS", "SER_ADJECTIVE_AGREEMENT", "TODOS_NUMBER_AGREEMENT",
-        # LT 6.6: one pattern, feminine subject + ser/estar + masculine
-        # adjective; the suggestion changes only the adjective's gender.
-        "LIGACAO_ECG_V3",
-    }:
-        return "NOMINAL_AGREEMENT"
-    return "GRAMMAR"
+    return _agreement_category(rule_id)
+
+
+def _only_capitalizes_initial(issue: WritingIssue) -> bool:
+    return (issue.rule_id == "UPPERCASE_SENTENCE_START" and issue.original[0].islower()
+            and bool(issue.suggestions)
+            and all(value == issue.original[0].upper() + issue.original[1:]
+                    for value in issue.suggestions))
+
+
+def _sentence_start(text: str, end: int) -> int:
+    return max((index + 1 for index, char in enumerate(text[:end])
+                if char in ".!?…\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"), default=0)
+
+
+def _only_name_masks(protected: ProtectedText, start: int, end: int) -> bool:
+    ranges = [interval for interval in protected.ranges
+              if interval.start < end and start < interval.end]
+    return bool(ranges) and all(interval.kind in {"source_name", "glossary"} for interval in ranges)
+
+
+def _no_visible_context(projected: str) -> bool:
+    # Quotation marks and emoji can precede an initial word without supplying
+    # lexical context. Combining marks belong to the masked word, except the
+    # explicit emoji variation selector/ZWJ, which may remain visible.
+    return all(char.isspace() or char in "\"'“”‘’«»()[]{}\ufe0f\u200d"
+               or unicodedata.category(char) == "So"
+               for char in projected)
 
 
 def _artificial_sentence_start(issue: WritingIssue, protected: ProtectedText) -> bool:
@@ -103,27 +147,28 @@ def _artificial_sentence_start(issue: WritingIssue, protected: ProtectedText) ->
     Original punctuation/line boundaries take precedence over the projection.
     No original/protected text is sent to the provider to establish this.
     """
-    if (issue.rule_id != "UPPERCASE_SENTENCE_START" or not issue.original[0].islower()
-            or not issue.suggestions
-            or any(value != issue.original[0].upper() + issue.original[1:]
-                   for value in issue.suggestions)):
+    if not _only_capitalizes_initial(issue):
         return False
-    start = max((index + 1 for index, char in enumerate(protected.original_text[:issue.start])
-                 if char in ".!?…\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"), default=0)
+    start = _sentence_start(protected.original_text, issue.start)
+    if not _only_name_masks(protected, start, issue.start):
+        return False
+    if not _no_visible_context(protected.projected_text[start:issue.start]):
+        return False
     prefix = protected.original_text[start:issue.start]
-    ranges = [interval for interval in protected.ranges
-              if interval.start < issue.start and start < interval.end]
-    if not ranges or any(interval.kind not in {"source_name", "glossary"} for interval in ranges):
-        return False
-    # Quotation marks and emoji can precede an initial word without supplying
-    # lexical context. Combining marks belong to the masked word, except the
-    # explicit emoji variation selector/ZWJ, which may remain visible.
-    if any(not (char.isspace() or char in "\"'“”‘’«»()[]{}\ufe0f\u200d"
-                or unicodedata.category(char) == "So")
-           for char in protected.projected_text[start:issue.start]):
-        return False
     first_letter = next((char for char in prefix if char.isalpha()), "")
     return first_letter.isupper()
+
+
+def _terminal_ellipsis_space(text: str) -> tuple[int, int, int] | None:
+    """Span of the space before a terminal ellipsis that follows a word, and the ellipsis end."""
+    match = _TERMINAL_ELLIPSIS.search(text)
+    if match is None or match.start() == 0:
+        return None
+    before = text[match.start() - 1]
+    if not (before.isalpha() or unicodedata.category(before).startswith("M")):
+        return None
+    start, end = match.span("space")
+    return start, end, match.end("dots")
 
 
 def _terminal_editorial_ellipsis(issue: WritingIssue, protected: ProtectedText) -> bool:
@@ -137,14 +182,11 @@ def _terminal_editorial_ellipsis(issue: WritingIssue, protected: ProtectedText) 
     if issue.rule_id != "SPACE_BEFORE_PUNCTUATION2" or not issue.suggestions:
         return False
     text = protected.original_text
-    match = _TERMINAL_ELLIPSIS.search(text)
-    if match is None or match.start() == 0:
+    space = _terminal_ellipsis_space(text)
+    if space is None:
         return False
-    before = text[match.start() - 1]
-    if not (before.isalpha() or unicodedata.category(before).startswith("M")):
-        return False
-    start, end = match.span("space")
-    if not (issue.start <= start < end < issue.end <= match.end("dots")):
+    start, end, dots_end = space
+    if not (issue.start <= start < end < issue.end <= dots_end):
         return False
     if issue.original != text[issue.start:issue.end]:
         return False
@@ -152,55 +194,91 @@ def _terminal_editorial_ellipsis(issue: WritingIssue, protected: ProtectedText) 
     return all(value == joined for value in issue.suggestions)
 
 
-def _issues(payload: Any, text: str, disabled: frozenset[str], version: int) -> tuple[WritingIssue, ...]:
-    """Treat a malformed response as unavailable, never a partial success."""
-    if (not isinstance(payload, dict) or not isinstance(payload.get("software"), dict)
-            or payload["software"].get("name") != "LanguageTool"
-            or payload["software"].get("version") != EXPECTED_VERSION
-            or not isinstance(payload.get("language"), dict)
-            or payload["language"].get("code") != "pt-BR"
-            or not isinstance(payload.get("matches"), list)):
-        raise ValueError("invalid response envelope")
-    # Java offsets count UTF-16 units. Only complete scalar boundaries can be
-    # selected: neither half of an emoji is a valid Python span boundary.
+_ENVELOPE = (("software", "name", "LanguageTool"), ("software", "version", EXPECTED_VERSION),
+             ("language", "code", "pt-BR"))
+
+
+def _valid_envelope(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return (all(isinstance(payload.get(section), dict) and payload[section].get(key) == expected
+                for section, key, expected in _ENVELOPE)
+            and isinstance(payload.get("matches"), list))
+
+
+def _utf16_boundaries(text: str) -> dict[int, int]:
+    """Map each UTF-16 offset that ends a complete scalar to its Python index."""
     boundaries = {0: 0}
     units = 0
     for index, char in enumerate(text, 1):
         units += 2 if ord(char) > 0xFFFF else 1
         boundaries[units] = index
+    return boundaries
+
+
+def _match_span(match: dict[str, Any], boundaries: dict[int, int]) -> tuple[int, int]:
+    offset, length = match.get("offset"), match.get("length")
+    if type(offset) is not int or type(length) is not int or length <= 0:
+        raise ValueError("invalid span")
+    return boundaries[offset], boundaries[offset + length]
+
+
+def _match_rule(match: dict[str, Any]) -> dict[str, Any]:
+    rule = match["rule"]
+    if (not isinstance(rule, dict) or not isinstance(rule.get("id"), str) or not rule["id"]
+            or not isinstance(rule.get("category"), dict)
+            or not isinstance(rule["category"].get("id"), str)
+            or not isinstance(match.get("message"), str)
+            or not isinstance(match.get("replacements"), list)):
+        raise ValueError("invalid rule")
+    return rule
+
+
+def _replacement_values(replacements: list[Any]) -> list[str]:
+    suggestions: list[str] = []
+    for replacement in replacements:
+        if not isinstance(replacement, dict) or not isinstance(replacement.get("value"), str):
+            raise ValueError("invalid replacement")
+        value = replacement["value"]
+        if value not in suggestions:
+            suggestions.append(value)
+    return suggestions
+
+
+def _match_issue(
+    match: Any, text: str, boundaries: dict[int, int], disabled: frozenset[str], version: int,
+) -> WritingIssue | None:
+    """Validate the whole match first: a disabled rule never hides a malformed one."""
+    if not isinstance(match, dict):
+        raise ValueError("invalid match")
+    start, end = _match_span(match, boundaries)
+    rule = _match_rule(match)
+    suggestions = _replacement_values(match["replacements"])
+    if rule["id"] in disabled:
+        return None
+    explanation = match.get("shortMessage") or rule.get("description") or match["message"]
+    if not isinstance(explanation, str):
+        raise ValueError("invalid explanation")
+    return WritingIssue(
+        issue_id="", rule_id=rule["id"], category=_category(rule),
+        start=start, end=end, original=text[start:end], message=match["message"],
+        explanation=explanation, suggestions=tuple(suggestions[:5]), severity="warning",
+        provider="languagetool", text_version=version,
+    )
+
+
+def _issues(payload: Any, text: str, disabled: frozenset[str], version: int) -> tuple[WritingIssue, ...]:
+    """Treat a malformed response as unavailable, never a partial success."""
+    if not _valid_envelope(payload):
+        raise ValueError("invalid response envelope")
+    # Java offsets count UTF-16 units. Only complete scalar boundaries can be
+    # selected: neither half of an emoji is a valid Python span boundary.
+    boundaries = _utf16_boundaries(text)
     issues = []
     for match in payload["matches"]:
-        if not isinstance(match, dict):
-            raise ValueError("invalid match")
-        offset, length = match.get("offset"), match.get("length")
-        if type(offset) is not int or type(length) is not int or length <= 0:
-            raise ValueError("invalid span")
-        start, end = boundaries[offset], boundaries[offset + length]
-        rule = match["rule"]
-        if (not isinstance(rule, dict) or not isinstance(rule.get("id"), str) or not rule["id"]
-                or not isinstance(rule.get("category"), dict)
-                or not isinstance(rule["category"].get("id"), str)
-                or not isinstance(match.get("message"), str)
-                or not isinstance(match.get("replacements"), list)):
-            raise ValueError("invalid rule")
-        suggestions = []
-        for replacement in match["replacements"]:
-            if not isinstance(replacement, dict) or not isinstance(replacement.get("value"), str):
-                raise ValueError("invalid replacement")
-            value = replacement["value"]
-            if value not in suggestions:
-                suggestions.append(value)
-        if rule["id"] in disabled:
-            continue
-        explanation = match.get("shortMessage") or rule.get("description") or match["message"]
-        if not isinstance(explanation, str):
-            raise ValueError("invalid explanation")
-        issues.append(WritingIssue(
-            issue_id="", rule_id=rule["id"], category=_category(rule),
-            start=start, end=end, original=text[start:end], message=match["message"],
-            explanation=explanation, suggestions=tuple(suggestions[:5]), severity="warning",
-            provider="languagetool", text_version=version,
-        ))
+        issue = _match_issue(match, text, boundaries, disabled, version)
+        if issue is not None:
+            issues.append(issue)
     return tuple(issues)
 
 

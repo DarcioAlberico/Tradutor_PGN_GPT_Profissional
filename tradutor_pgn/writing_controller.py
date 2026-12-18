@@ -83,6 +83,46 @@ class _Work:
                             status, result, diagnostic, result.revision if result else None)
 
 
+def _offers(result: WritingResult, issue: WritingIssue) -> bool:
+    """The occurrence is still listed and still offers every option shown with it."""
+    current = next((item for item in result.issues if item.issue_id == issue.issue_id), None)
+    return current is not None and current.suggestions[:len(issue.suggestions)] == issue.suggestions
+
+
+def _same_occurrence(result: WritingResult, issue: WritingIssue) -> WritingIssue | None:
+    return next((item for item in result.issues if item.issue_id == issue.issue_id
+                 and item.text_version == issue.text_version and item.start == issue.start
+                 and item.end == issue.end and item.original == issue.original
+                 and item.revision == issue.revision), None)
+
+
+def _awaits_dictionary_suggestions(issue: WritingIssue) -> bool:
+    return (issue.category == "SPELLING" and issue.provider == "spylls"
+            and issue.suggestions_state != "complete")
+
+
+def _extended_suggestions(shown: tuple[str, ...], values: tuple[str, ...]) -> tuple[str, ...] | None:
+    # A retry replays the same ranked prefix; keep options already shown
+    # until that replay catches up. Never replace a user's chosen option.
+    if shown[:len(values)] == values:
+        return shown
+    if values[:len(shown)] != shown:
+        return None
+    return values
+
+
+def _with_snapshot(result: WritingResult, issue_id: str, snapshot: SuggestionSnapshot) -> WritingResult | None:
+    issue = next((item for item in result.issues if item.issue_id == issue_id), None)
+    if issue is None:
+        return None
+    values = _extended_suggestions(issue.suggestions, snapshot.suggestions)
+    if values is None:
+        return None
+    updated = replace(issue, suggestions=values, suggestions_state=snapshot.state)
+    return replace(result, issues=tuple(updated if item.issue_id == issue_id else item
+                                        for item in result.issues))
+
+
 class WritingController:
     def __init__(self, assistant: AnalysisService | None = None, *, window_id: str | None = None) -> None:
         self._assistant = assistant if assistant is not None else get_shared_writing_assistant()
@@ -158,9 +198,7 @@ class WritingController:
                 issue.validate_for(work.request)
             except ValueError:
                 return False
-            current = next((item for item in result.issues if item.issue_id == issue.issue_id), None)
-            return (current is not None and current.suggestions[:len(issue.suggestions)] == issue.suggestions
-                    and self._revision_current(result))
+            return _offers(result, issue) and self._revision_current(result)
 
     @contextmanager
     def guard_issue(self, issue: WritingIssue) -> Iterator[None]:
@@ -203,19 +241,12 @@ class WritingController:
     def request_suggestions(self, issue: WritingIssue, *, retry: bool = False) -> None:
         """Select one occurrence; preparation and token work stay outside Tk."""
         with self._lock:
-            work, result = self._latest, self._result
             provider = getattr(self._assistant, "request_suggestions", None)
-            if self._closed or work is None or result is None:
+            selected = self._current_occurrence(issue)
+            if selected is None:
                 return
-            current = next((item for item in result.issues if item.issue_id == issue.issue_id
-                            and item.text_version == issue.text_version and item.start == issue.start
-                            and item.end == issue.end and item.original == issue.original
-                            and item.revision == issue.revision), None)
-            if current is None:
-                return
-            issue = current
-            if (issue.category != "SPELLING" or issue.provider != "spylls"
-                    or not callable(provider) or issue.suggestions_state == "complete"):
+            work, issue = selected
+            if not callable(provider) or not _awaits_dictionary_suggestions(issue):
                 if self._selected_issue_id != issue.issue_id:
                     self.cancel_suggestions()
                 return
@@ -223,29 +254,42 @@ class WritingController:
                 return
             self.cancel_suggestions()
             self._selected_issue_id = issue.issue_id
-            generation = self._suggestion_generation
-
-            def receive(snapshot: SuggestionSnapshot) -> None:
-                self._suggestions_received(work, issue.issue_id, generation, snapshot)
-
-            def prepare() -> None:
-                with self._lock:
-                    if self._closed or self._latest is not work or generation != self._suggestion_generation:
-                        return
-                try:
-                    provider(work.request, issue, owner=self._suggestion_owner, emit=receive)
-                except Exception:
-                    receive(SuggestionSnapshot((), "unavailable"))
-                with self._lock:
-                    if self._closed or self._latest is not work or generation != self._suggestion_generation:
-                        cancel = getattr(self._assistant, "cancel_suggestions", None)
-                        if callable(cancel):
-                            cancel(self._suggestion_owner)
-
-            self._suggestion_preparation = prepare
+            self._suggestion_preparation = self._suggestion_job(
+                work, issue, self._suggestion_generation, provider)
             if not self._suggestion_preparing:
                 self._suggestion_preparing = True
                 self._executor.submit(self._prepare_suggestions)
+
+    def _current_occurrence(self, issue: WritingIssue) -> tuple[_Work, WritingIssue] | None:
+        work, result = self._latest, self._result
+        if self._closed or work is None or result is None:
+            return None
+        current = _same_occurrence(result, issue)
+        return None if current is None else (work, current)
+
+    def _suggestion_job(self, work: _Work, issue: WritingIssue, generation: int,
+                        provider: Callable[..., None]) -> Callable[[], None]:
+        def receive(snapshot: SuggestionSnapshot) -> None:
+            self._suggestions_received(work, issue.issue_id, generation, snapshot)
+
+        def prepare() -> None:
+            with self._lock:
+                if not self._selection_current(work, generation):
+                    return
+            try:
+                provider(work.request, issue, owner=self._suggestion_owner, emit=receive)
+            except Exception:
+                receive(SuggestionSnapshot((), "unavailable"))
+            with self._lock:
+                if not self._selection_current(work, generation):
+                    cancel = getattr(self._assistant, "cancel_suggestions", None)
+                    if callable(cancel):
+                        cancel(self._suggestion_owner)
+
+        return prepare
+
+    def _selection_current(self, work: _Work, generation: int) -> bool:
+        return not self._closed and self._latest is work and generation == self._suggestion_generation
 
     def _prepare_suggestions(self) -> None:
         while True:
@@ -260,22 +304,13 @@ class WritingController:
                               snapshot: SuggestionSnapshot) -> None:
         with self._lock:
             result = self._result
-            if (self._closed or self._latest is not work or result is None
-                    or generation != self._suggestion_generation or self._selected_issue_id != issue_id):
+            if (result is None or not self._selection_current(work, generation)
+                    or self._selected_issue_id != issue_id):
                 return
-            issue = next((item for item in result.issues if item.issue_id == issue_id), None)
-            if issue is None:
+            updated = _with_snapshot(result, issue_id, snapshot)
+            if updated is None:
                 return
-            values = snapshot.suggestions
-            # A retry replays the same ranked prefix; keep options already shown
-            # until that replay catches up. Never replace a user's chosen option.
-            if issue.suggestions[:len(values)] == values:
-                values = issue.suggestions
-            elif values[:len(issue.suggestions)] != issue.suggestions:
-                return
-            updated = replace(issue, suggestions=values, suggestions_state=snapshot.state)
-            self._result = replace(result, issues=tuple(updated if item.issue_id == issue_id else item
-                                                       for item in result.issues))
+            self._result = updated
             self._result.validate_for(work.request)
             # Intermediate prefixes coalesce to the latest immutable snapshot.
             self._events = deque(event for event in self._events if event.kind != "result")

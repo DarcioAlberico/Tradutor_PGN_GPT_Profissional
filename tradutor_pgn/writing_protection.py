@@ -78,6 +78,22 @@ def _word_character(char: str) -> bool:
     return char.isalnum() or char == "_" or unicodedata.category(char).startswith("M")
 
 
+def _whole_term(
+    normalized: str, starts: list[int], ends: list[int], position: int, end: int,
+) -> bool:
+    """Do not select a portion of a Unicode expansion or of a word."""
+    complete_clusters = (
+        (position == 0 or starts[position - 1] != starts[position])
+        and (end == len(normalized) or ends[end - 1] != ends[end])
+    )
+    return complete_clusters and _word_boundary(normalized, position) and _word_boundary(normalized, end)
+
+
+def _word_boundary(normalized: str, index: int) -> bool:
+    return index in (0, len(normalized)) or not (_word_character(normalized[index - 1])
+                                                 and _word_character(normalized[index]))
+
+
 def _term_ranges(
     text: str, terms: frozenset[str], kind: ProtectionKind,
 ) -> list[ProtectedRange]:
@@ -90,19 +106,54 @@ def _term_ranges(
         position = 0
         while (position := normalized.find(needle, position)) >= 0:
             end = position + len(needle)
-            # Do not select a portion of a Unicode expansion or of a word.
-            complete_clusters = (
-                (position == 0 or starts[position - 1] != starts[position])
-                and (end == len(normalized) or ends[end - 1] != ends[end])
-            )
-            left = position == 0 or not (_word_character(needle[0])
-                                       and _word_character(normalized[position - 1]))
-            right = end == len(normalized) or not (_word_character(needle[-1])
-                                                 and _word_character(normalized[end]))
-            if complete_clusters and left and right:
+            if _whole_term(normalized, starts, ends, position, end):
                 found.append(ProtectedRange(starts[position], ends[end - 1], kind))
             position += 1
     return found
+
+
+_PATTERNS: tuple[tuple[re.Pattern[str], ProtectionKind], ...] = (
+    (COMMAND_TAG_RE, "annotation"), (_MOVES, "notation"),
+    (_CASTLING, "notation"), (_MOVE_NUMBER, "move_number"), (_NAG, "nag"),
+    (_URL, "url"), (_EMAIL, "email"), (_IDENTIFIER, "identifier"),
+    (PLAYER_PAIR_RE, "source_name"),
+)
+
+
+def _url_end(text: str, match: re.Match[str]) -> int:
+    # IPv6 brackets and internal apostrophes belong to the URL;
+    # surrounding prose punctuation and quotes do not.
+    start = match.start()
+    address = match.group().rstrip(".,;:!?")
+    while address.endswith(")") and address.count(")") > address.count("("):
+        address = address[:-1].rstrip(".,;:!?")
+    if text[start - 1:start] == "'" and address.endswith("'"):
+        address = address[:-1]
+    return start + len(address)
+
+
+def _pattern_ranges(text: str) -> list[ProtectedRange]:
+    ranges = []
+    for pattern, kind in _PATTERNS:
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            if kind == "url":
+                end = _url_end(text, match)
+            ranges.append(ProtectedRange(start, end, kind))
+            if kind == "notation":
+                suffix = re.match(r"[!?]{1,2}", text[end:])
+                if suffix:
+                    ranges.append(ProtectedRange(end, end + suffix.end(), "nag"))
+    return ranges
+
+
+def _masked(text: str, ordered: tuple[ProtectedRange, ...]) -> str:
+    projected = list(text)
+    for interval in ordered:
+        for index in range(interval.start, interval.end):
+            if projected[index] not in "\r\n":
+                projected[index] = " "
+    return "".join(projected)
 
 
 def protect_text(request: WritingRequest) -> ProtectedText:
@@ -115,30 +166,7 @@ def protect_text(request: WritingRequest) -> ProtectedText:
     simultaneous technical protection.
     """
     text = request.text
-    ranges = []
-    patterns: tuple[tuple[re.Pattern[str], ProtectionKind], ...] = (
-        (COMMAND_TAG_RE, "annotation"), (_MOVES, "notation"),
-        (_CASTLING, "notation"), (_MOVE_NUMBER, "move_number"), (_NAG, "nag"),
-        (_URL, "url"), (_EMAIL, "email"), (_IDENTIFIER, "identifier"),
-        (PLAYER_PAIR_RE, "source_name"),
-    )
-    for pattern, kind in patterns:
-        for match in pattern.finditer(text):
-            start, end = match.span()
-            if kind == "url":
-                # IPv6 brackets and internal apostrophes belong to the URL;
-                # surrounding prose punctuation and quotes do not.
-                address = match.group().rstrip(".,;:!?")
-                while address.endswith(")") and address.count(")") > address.count("("):
-                    address = address[:-1].rstrip(".,;:!?")
-                if text[start - 1:start] == "'" and address.endswith("'"):
-                    address = address[:-1]
-                end = start + len(address)
-            ranges.append(ProtectedRange(start, end, kind))
-            if kind == "notation":
-                suffix = re.match(r"[!?]{1,2}", text[end:])
-                if suffix:
-                    ranges.append(ProtectedRange(end, end + suffix.end(), "nag"))
+    ranges = _pattern_ranges(text)
     for match in TOKEN_RE.finditer(text):
         if NOTATION_RE.fullmatch(match.group()):
             ranges.append(ProtectedRange(*match.span(), "notation"))
@@ -147,12 +175,7 @@ def protect_text(request: WritingRequest) -> ProtectedText:
     ranges.extend(_term_ranges(text, vocabulary, "source_name"))
     ranges.extend(_term_ranges(text, request.glossary_terms, "glossary"))
     ordered = tuple(sorted(set(ranges)))
-    projected = list(text)
-    for interval in ordered:
-        for index in range(interval.start, interval.end):
-            if projected[index] not in "\r\n":
-                projected[index] = " "
-    return ProtectedText(text, "".join(projected), tuple(range(len(text) + 1)),
+    return ProtectedText(text, _masked(text, ordered), tuple(range(len(text) + 1)),
                          ordered, request.text_version)
 
 
@@ -163,22 +186,30 @@ def restore_issue_offsets(issue: WritingIssue, protected: ProtectedText) -> Writ
     diagnostic with ``suppressed_by_glossary``. All other protected overlaps,
     including partial/crossing glossary overlaps, are discarded.
     """
-    if issue.text_version != protected.text_version:
-        return None
-    if issue.end > len(protected.projected_text):
-        return None
-    if protected.projected_text[issue.start:issue.end] != issue.original:
+    if not _matches_projection(issue, protected):
         return None
     start, end = protected.index_map[issue.start], protected.index_map[issue.end]
     overlaps = [interval for interval in protected.ranges
                 if interval.start < end and start < interval.end]
     state = issue.state
     if overlaps:
-        if issue.category == "SPELLING" or any(
-            interval.kind != "glossary" or interval.start != start or interval.end != end
-            for interval in overlaps
-        ):
+        if not _exact_glossary_conflict(issue, overlaps, start, end):
             return None
         state = "suppressed_by_glossary"
     return replace(issue, issue_id="", start=start, end=end,
                    original=protected.original_text[start:end], state=state)
+
+
+def _matches_projection(issue: WritingIssue, protected: ProtectedText) -> bool:
+    return (issue.text_version == protected.text_version
+            and issue.end <= len(protected.projected_text)
+            and protected.projected_text[issue.start:issue.end] == issue.original)
+
+
+def _exact_glossary_conflict(
+    issue: WritingIssue, overlaps: list[ProtectedRange], start: int, end: int,
+) -> bool:
+    return issue.category != "SPELLING" and all(
+        interval.kind == "glossary" and interval.start == start and interval.end == end
+        for interval in overlaps
+    )

@@ -339,6 +339,43 @@ def test_grammar_disabled_never_calls_or_starts_provider(tmp_path):
     assert [issue.original for issue in result.issues] == ["posiçao"]
 
 
+@pytest.mark.parametrize(("category", "original", "suggestions", "expected"), [
+    ("GRAMMAR", "os peão", ("os peões",), (6, "peão", ("peões",))),
+    ("GRAMMAR", "as torre forte", ("as torres fortes",), (6, "torre forte", ("torres fortes",))),
+    ("GRAMMAR", "a torre-forte", ("a torres-fortes",), (5, "torre-forte", ("torres-fortes",))),
+    ("GRAMMAR", "torre-forte", ("torres-forte",), (3, "torre-forte", ("torres-forte",))),
+    ("GRAMMAR", "açao boa", ("ações boa",), (3, "açao", ("ações",))),
+    ("GRAMMAR", "o o peão", ("o peão",), (5, "o peão", ("peão",))),
+    ("GRAMMAR", "de o lado", ("do lado",), (3, "de o", ("do",))),
+    ("GRAMMAR", "um, dois", ("um dois",), (3, "um,", ("um",))),
+    ("GRAMMAR", "x  y", ("x y",), (5, " y", ("y",))),
+    ("GRAMMAR", "boa  noite", ("boa noite", "boa, noite"), (3, "boa ", ("boa", "boa,"))),
+    ("NOMINAL_AGREEMENT", "os peão", ("os peões", "o peão"), (3, "os peão", ("os peões", "o peão"))),
+    ("GRAMMAR", "peão", ("peão!",), (3, "peão", ("peão!",))),
+    ("GRAMMAR", "ab", ("abab",), (3, "ab", ("abab",))),
+    ("GRAMMAR", ", ", ("",), (3, ", ", ("",))),
+    ("GRAMMAR", "  ", (" ",), (3, "  ", (" ",))),
+    ("GRAMMAR", "os peão", ("os peão", "os peões"), (3, "os peão", ("os peão", "os peões"))),
+    ("GRAMMAR", "os peão", (), (3, "os peão", ())),
+    ("PUNCTUATION", "os peão", ("os peões",), (3, "os peão", ("os peões",))),
+    ("REPEATED_WORD", "o o", ("o",), (3, "o o", ("o",))),
+    ("SPELLING", "os peão", ("os peões",), (3, "os peão", ("os peões",))),
+])
+def test_replacement_span_narrows_only_to_whole_words_shared_by_every_suggestion(
+        category, original, suggestions, expected):
+    text = "Vi " + original + " ali"
+
+    class Provider:
+        def analyze(self, request, protected):
+            return (WritingIssue("", "RULE", category, 3, 3 + len(original), original, "Mensagem",
+                                 "Explicação", suggestions, "warning", "test", 1),)
+
+    request = WritingRequest(text, 1, "pt")
+    result = PortugueseWritingAssistant(spelling_adapter=Provider(), cache_capacity=0).analyze(request)
+    assert [(issue.start, issue.original, issue.suggestions) for issue in result.issues] == [expected]
+    result.validate_for(request)
+
+
 def test_full_mode_restores_grammar_offsets_deduplicates_spelling_and_filters_rules(tmp_path):
     class Grammar:
         def analyze(self, request, protected):

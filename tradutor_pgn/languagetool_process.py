@@ -43,6 +43,40 @@ def _free_port() -> int:
         return int(reservation.getsockname()[1])
 
 
+def _windows_listener_owned(port: int, pid: int) -> bool:
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+
+    size = wintypes.DWORD(0)
+    query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    # TCP_TABLE_OWNER_PID_LISTENER (3), IPv4 (AF_INET).
+    if query(None, ctypes.byref(size), False, socket.AF_INET, 3, 0) not in (0, 122):
+        return False
+    buffer = ctypes.create_string_buffer(size.value)
+    if query(buffer, ctypes.byref(size), False, socket.AF_INET, 3, 0) != 0:
+        return False
+    raw = buffer.raw
+    count = struct.unpack_from("<I", raw)[0]
+    for index in range(count):
+        state, address, local_port, _remote, _remote_port, owner = struct.unpack_from("<6I", raw, 4 + 24 * index)
+        if (state == 2 and owner == pid
+                and socket.ntohs(local_port & 0xFFFF) == port
+                and struct.pack("<I", address) == socket.inet_aton("127.0.0.1")):
+            return True
+    return False
+
+
+def _linux_listener_owned(port: int, pid: int) -> bool:
+    inodes = set()
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        row = line.split()
+        address, local_port_hex = row[1].split(":")
+        if row[3] == "0A" and address == "0100007F" and int(local_port_hex, 16) == port:
+            inodes.add(f"socket:[{row[9]}]")
+    return any(os.readlink(fd) in inodes for fd in Path(f"/proc/{pid}/fd").iterdir())
+
+
 def _listener_owned(port: int, pid: int) -> bool:
     """Fail closed if ownership is unavailable. No shell or optional package.
 
@@ -51,36 +85,20 @@ def _listener_owned(port: int, pid: int) -> bool:
     """
     try:
         if sys.platform == "win32":
-            from ctypes import wintypes
-
-            size = wintypes.DWORD(0)
-            query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
-            # TCP_TABLE_OWNER_PID_LISTENER (3), IPv4 (AF_INET).
-            if query(None, ctypes.byref(size), False, socket.AF_INET, 3, 0) not in (0, 122):
-                return False
-            buffer = ctypes.create_string_buffer(size.value)
-            if query(buffer, ctypes.byref(size), False, socket.AF_INET, 3, 0) != 0:
-                return False
-            raw = buffer.raw
-            count = struct.unpack_from("<I", raw)[0]
-            for index in range(count):
-                state, address, local_port, _remote, _remote_port, owner = struct.unpack_from("<6I", raw, 4 + 24 * index)
-                if (state == 2 and owner == pid
-                        and socket.ntohs(local_port & 0xFFFF) == port
-                        and struct.pack("<I", address) == socket.inet_aton("127.0.0.1")):
-                    return True
-            return False
+            return _windows_listener_owned(port, pid)
         if sys.platform.startswith("linux"):
-            inodes = set()
-            for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-                row = line.split()
-                address, local_port_hex = row[1].split(":")
-                if row[3] == "0A" and address == "0100007F" and int(local_port_hex, 16) == port:
-                    inodes.add(f"socket:[{row[9]}]")
-            return any(os.readlink(fd) in inodes for fd in Path(f"/proc/{pid}/fd").iterdir())
+            return _linux_listener_owned(port, pid)
     except (OSError, ValueError, struct.error):
         return False
     return False
+
+
+_JAVA_INJECTION_VARIABLES = frozenset({"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"})
+
+
+def _child_environment() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items()
+            if key.upper() not in _JAVA_INJECTION_VARIABLES}
 
 
 class LanguageToolProcess:
@@ -178,63 +196,69 @@ class LanguageToolProcess:
             "--config", str(config), "--port", str(port),
         ], server.parent
 
+    def _reserve_port(self) -> tuple[int, list[str], Path]:
+        # Reserve before launch to skip occupied candidates. Java cannot
+        # inherit this socket: release just before spawn, then verify PID
+        # ownership to close the substitution risk from that bind race.
+        for _ in range(3):
+            port = self._allocate_port()
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise LanguageToolUnavailable(_FALLBACK)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+                if sys.platform == "win32":
+                    reservation.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                try:
+                    reservation.bind(("127.0.0.1", port))
+                except OSError:
+                    continue
+                command, cwd = self._command(port)
+            return port, command, cwd
+        raise LanguageToolUnavailable(_FALLBACK)
+
+    def _spawn(self, command: list[str], cwd: Path) -> subprocess.Popen[bytes]:
+        self._child = child = self._process_factory(
+            command, cwd=str(cwd), env=_child_environment(), stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        )
+        if not self._exit_registered:
+            atexit.register(self.shutdown)
+            self._exit_registered = True
+        return child
+
+    def _await_ready(self, child: subprocess.Popen[bytes], url: str) -> str:
+        deadline = time.monotonic() + self._startup_timeout
+        while time.monotonic() < deadline:
+            if child.poll() is not None:
+                raise LanguageToolUnavailable(_FALLBACK)
+            if self._owned():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # The first pt-BR check initializes its pipeline. Short
+                # read timeouts created repeated server work during that
+                # warmup; give one check time while bounding every retry
+                # by the remaining total startup budget.
+                try:
+                    self._check_health(min(deadline, time.monotonic() + self._health_timeout))
+                    if self._owned() and time.monotonic() <= deadline:
+                        self._status = AssistantStatus("ready", "full", "", self._restarted)
+                        return url
+                except LanguageToolUnavailable:
+                    pass
+            time.sleep(min(self._poll_interval, max(0, deadline - time.monotonic())))
+        raise LanguageToolUnavailable(_FALLBACK)
+
     def _start_new(self) -> str:
         self._started = True
         self._status = AssistantStatus(
             "restarting" if self._restarted else "starting", "spelling_only", "", self._restarted,
         )
         try:
-            # Reserve before launch to skip occupied candidates. Java cannot
-            # inherit this socket: release just before spawn, then verify PID
-            # ownership to close the substitution risk from that bind race.
-            for _ in range(3):
-                port = self._allocate_port()
-                if type(port) is not int or not 1 <= port <= 65535:
-                    raise LanguageToolUnavailable(_FALLBACK)
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-                    if sys.platform == "win32":
-                        reservation.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    try:
-                        reservation.bind(("127.0.0.1", port))
-                    except OSError:
-                        continue
-                    command, cwd = self._command(port)
-                break
-            else:
-                raise LanguageToolUnavailable(_FALLBACK)
-            env = {key: value for key, value in os.environ.items()
-                   if key.upper() not in {"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH"}}
-            self._child = self._process_factory(
-                command, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, shell=False,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-            )
-            if not self._exit_registered:
-                atexit.register(self.shutdown)
-                self._exit_registered = True
+            port, command, cwd = self._reserve_port()
+            child = self._spawn(command, cwd)
             self._port = port
-            url = f"http://127.0.0.1:{port}"
-            deadline = time.monotonic() + self._startup_timeout
-            while time.monotonic() < deadline:
-                if self._child.poll() is not None:
-                    raise LanguageToolUnavailable(_FALLBACK)
-                if self._owned():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    # The first pt-BR check initializes its pipeline. Short
-                    # read timeouts created repeated server work during that
-                    # warmup; give one check time while bounding every retry
-                    # by the remaining total startup budget.
-                    try:
-                        self._check_health(min(deadline, time.monotonic() + self._health_timeout))
-                        if self._owned() and time.monotonic() <= deadline:
-                            self._status = AssistantStatus("ready", "full", "", self._restarted)
-                            return url
-                    except LanguageToolUnavailable:
-                        pass
-                time.sleep(min(self._poll_interval, max(0, deadline - time.monotonic())))
-            raise LanguageToolUnavailable(_FALLBACK)
+            return self._await_ready(child, f"http://127.0.0.1:{port}")
         except Exception:
             self._set_failed()
             self._stop_child()

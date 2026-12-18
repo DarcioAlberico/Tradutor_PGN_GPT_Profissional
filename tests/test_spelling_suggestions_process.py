@@ -15,6 +15,17 @@ def _send(connection, **message):
     connection.send_bytes(json.dumps(message).encode("utf-8"))
 
 
+UNTRUSTED_REPLIES = {
+    "mismatched-id": lambda request_id: [{"kind": "suggestion", "request_id": "0" * 32, "value": "peão"}],
+    "wrong-kind": lambda request_id: [{"kind": "ready", "request_id": request_id, "value": "peão"}],
+    "extra-key": lambda request_id: [{"kind": "suggestion", "request_id": request_id, "value": "peão", "x": 1}],
+    "long-value": lambda request_id: [{"kind": "suggestion", "request_id": request_id, "value": "p" * 513}],
+    "number-value": lambda request_id: [{"kind": "suggestion", "request_id": request_id, "value": 7}],
+    "six-distinct": lambda request_id: [{"kind": "suggestion", "request_id": request_id, "value": value}
+                                        for value in ("b", "c", "d", "e", "f")],
+}
+
+
 def controlled_worker(connection):
     _send(connection, kind="ready")
     while True:
@@ -30,6 +41,11 @@ def controlled_worker(connection):
             continue
         if word == "huge":
             connection.send_bytes(b"x" * 9000)
+            continue
+        if word in UNTRUSTED_REPLIES:
+            _send(connection, kind="suggestion", request_id=request_id, value="posição")
+            for reply in UNTRUSTED_REPLIES[word](request_id):
+                _send(connection, **reply)
             continue
         if word == "no-first":
             time.sleep(30)
@@ -276,3 +292,121 @@ def test_real_spylls_sequences_match_legacy_for_accents_compounds_and_nfd():
             assert updates[-1].suggestions == ranked
     finally:
         close_service(worker)
+
+
+@pytest.mark.parametrize("word", sorted(UNTRUSTED_REPLIES))
+def test_untrusted_reply_keeps_the_received_prefix_and_ends_unavailable(word):
+    worker = service()
+    updates = []
+    try:
+        worker.submit("one", word, updates.append)
+        wait_until(lambda: updates and updates[-1].state == "unavailable")
+        expected = ("posição", "b", "c", "d", "e") if word == "six-distinct" else ("posição",)
+        assert updates[-1].suggestions == expected
+        assert [update.state for update in updates if update.state == "complete"] == []
+    finally:
+        close_service(worker)
+
+
+def test_resubmitting_the_active_owner_cancels_its_running_word():
+    worker = service()
+    first, second = [], []
+    try:
+        worker.submit("one", "tail", first.append)
+        wait_until(lambda: first and first[-1].suggestions)
+        worker.submit("one", "normal", second.append)
+        wait_until(lambda: second and second[-1].state == "complete")
+        assert first[-1].state == "cancelled" and first[-1].suggestions == ("posição",)
+    finally:
+        close_service(worker)
+
+
+def test_submit_after_shutdown_is_refused_on_the_calling_thread():
+    worker = service()
+    close_service(worker)
+    updates = []
+    worker.submit("one", "normal", updates.append)
+    assert [(update.state, update.suggestions) for update in updates] == [("unavailable", ())]
+    assert worker._process is None
+
+
+class FakeConnection:
+    """The worker side of the pipe, fed by a list of requests."""
+
+    def __init__(self, *commands):
+        self.inbound = [json.dumps(command).encode("ascii") for command in commands]
+        self.sent = []
+        self.closed = False
+
+    def send_bytes(self, payload):
+        self.sent.append(json.loads(payload))
+
+    def recv_bytes(self, maxlength):
+        if not self.inbound:
+            raise EOFError
+        return self.inbound.pop(0)
+
+    def poll(self, timeout=0):
+        return bool(self.inbound)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeDictionary:
+    def __init__(self, values):
+        self.values = values
+        self.words = []
+
+    def suggest(self, word):
+        self.words.append(word)
+        yield from self.values
+
+
+def request(word="peao", request_id="a" * 32, **extra):
+    return {"word": word, "request_id": request_id, "language": "pt", **extra}
+
+
+def run_worker(monkeypatch, dictionary, *commands):
+    from tradutor_pgn import prose_spellcheck, spelling_suggestions_process
+    monkeypatch.setattr(prose_spellcheck, "load_dictionary", lambda language: dictionary)
+    connection = FakeConnection(*commands)
+    spelling_suggestions_process._suggestion_worker(connection)
+    assert connection.closed
+    return connection.sent
+
+
+def test_worker_streams_five_distinct_suggestions_per_request_until_eof(monkeypatch):
+    dictionary = FakeDictionary(["peão", "peão", "pião", "pau", "peia", "pena", "sexta"])
+    sent = run_worker(monkeypatch, dictionary, request(), request("piao", "b" * 32))
+    expected = [{"kind": "suggestion", "request_id": "a" * 32, "value": value}
+                for value in ("peão", "pião", "pau", "peia", "pena")]
+    assert sent[0] == {"kind": "ready"}
+    assert sent[1:7] == [*expected, {"kind": "complete", "request_id": "a" * 32}]
+    assert sent[7:] == [{**message, "request_id": "b" * 32} for message in sent[1:7]]
+    assert dictionary.words == ["peao", "piao"]
+
+
+def test_worker_without_dictionary_never_reports_ready(monkeypatch):
+    assert run_worker(monkeypatch, None, request()) == []
+
+
+@pytest.mark.parametrize("command", [
+    request(extra="x"), request(language="en"), request(word=""), request(word="p" * 129),
+    request(word=7), request(request_id="a" * 31), request(request_id=None),
+])
+def test_worker_stops_on_a_malformed_request(monkeypatch, command):
+    dictionary = FakeDictionary(["peão"])
+    assert run_worker(monkeypatch, dictionary, command, request()) == [{"kind": "ready"}]
+    assert dictionary.words == []
+
+
+def test_worker_accepts_the_longest_allowed_word(monkeypatch):
+    sent = run_worker(monkeypatch, FakeDictionary([]), request(word="p" * 128))
+    assert sent == [{"kind": "ready"}, {"kind": "complete", "request_id": "a" * 32}]
+
+
+@pytest.mark.parametrize("bad", [7, "", "p" * 513])
+def test_worker_stops_on_an_untrusted_dictionary_value(monkeypatch, bad):
+    sent = run_worker(monkeypatch, FakeDictionary(["peão", bad, "pião"]), request(), request())
+    assert sent == [{"kind": "ready"}, {"kind": "suggestion", "request_id": "a" * 32, "value": "peão"}]
