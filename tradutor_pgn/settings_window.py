@@ -103,6 +103,25 @@ def apply_appearance(theme):
     ctk.set_appearance_mode(CTK_APPEARANCE_MODES[theme])
 
 
+_WRITING_MODE_LABELS = {"full": "Completo", "spelling_only": "Somente ortografia", "unavailable": "Indisponível"}
+
+
+def _writing_status_text(writing, status, testing):
+    """O rotulo do estado da revisao linguistica, com o diagnostico embaixo."""
+    diagnostic = status.diagnostic
+    if not (writing["spelling_enabled"] or writing["grammar_enabled"]):
+        label, diagnostic = "Não iniciado", "Revisão linguística desativada."
+    elif status.state in {"starting", "restarting"} or testing:
+        label = "Iniciando"
+    elif status.state == "stopped":
+        label = "Não iniciado"
+    elif not writing["grammar_enabled"] and status.mode == "full":
+        label = "Somente ortografia"
+    else:
+        label = _WRITING_MODE_LABELS[status.mode]
+    return f"{label}\n{diagnostic}".rstrip()
+
+
 class SettingsWindow:
     """A janela. Le o arquivo na abertura e grava no Salvar, secao por secao."""
 
@@ -385,51 +404,49 @@ class SettingsWindow:
             self._writing_after = None
         revision = writing_settings_revision()
         if revision != self._writing_revision:
-            current = read_writing_settings(load_settings())
-            # Keep unsaved choices; untouched controls follow other windows.
-            local = self.writing_values()
-            for key, variable in (("spelling_enabled", self.spelling_var), ("grammar_enabled", self.grammar_var)):
-                if local[key] == self.writing[key]:
-                    variable.set(current[key])
-            self._sync_category_controls(current["visible_categories"])
-            self.writing = current
-            self._writing_revision = revision
-            assistant = self._current_writing_assistant()
-            if assistant is not None:
-                assistant.invalidate_cache()
-            self.refresh_vocabulary()
-            self.refresh_disabled_rules()
+            self._follow_saved_writing_settings(revision)
         future = self._writing_future
         if future is not None and future.done():
-            self._writing_future = None
-            success, self._writing_success = self._writing_success, None
-            try:
-                result = future.result()
-            except Exception:
-                self._writing_testing = False
-                self.writing_message_label.configure(text="Não foi possível concluir a operação local. Tente novamente.")
-            else:
-                success(result)
-            self._writing_job_controls("normal")
+            self._finish_writing_job(future)
+        self._start_requested_writing_test()
+        assistant = self._current_writing_assistant()
+        status = assistant.status() if assistant is not None else AssistantStatus("stopped", "unavailable")
+        self.writing_status_label.configure(text=_writing_status_text(self.writing, status, self._writing_testing))
+        self._writing_after = self.win.after(100, self.poll_writing_settings)
+
+    def _follow_saved_writing_settings(self, revision):
+        current = read_writing_settings(load_settings())
+        # Keep unsaved choices; untouched controls follow other windows.
+        local = self.writing_values()
+        for key, variable in (("spelling_enabled", self.spelling_var), ("grammar_enabled", self.grammar_var)):
+            if local[key] == self.writing[key]:
+                variable.set(current[key])
+        self._sync_category_controls(current["visible_categories"])
+        self.writing = current
+        self._writing_revision = revision
+        assistant = self._current_writing_assistant()
+        if assistant is not None:
+            assistant.invalidate_cache()
+        self.refresh_vocabulary()
+        self.refresh_disabled_rules()
+
+    def _start_requested_writing_test(self):
         if self._writing_start_requested and self._writing_future is None:
             self._writing_start_requested = False
             if read_writing_settings(load_settings())["grammar_enabled"]:
                 self._start_writing_test(automatic=True)
-        assistant = self._current_writing_assistant()
-        status = assistant.status() if assistant is not None else AssistantStatus("stopped", "unavailable")
-        diagnostic = status.diagnostic
-        if not (self.writing["spelling_enabled"] or self.writing["grammar_enabled"]):
-            label, diagnostic = "Não iniciado", "Revisão linguística desativada."
-        elif status.state in {"starting", "restarting"} or self._writing_testing:
-            label = "Iniciando"
-        elif status.state == "stopped":
-            label = "Não iniciado"
+
+    def _finish_writing_job(self, future):
+        self._writing_future = None
+        success, self._writing_success = self._writing_success, None
+        try:
+            result = future.result()
+        except Exception:
+            self._writing_testing = False
+            self.writing_message_label.configure(text="Não foi possível concluir a operação local. Tente novamente.")
         else:
-            label = {"full": "Completo", "spelling_only": "Somente ortografia", "unavailable": "Indisponível"}[status.mode]
-            if not self.writing["grammar_enabled"] and status.mode == "full":
-                label = "Somente ortografia"
-        self.writing_status_label.configure(text=f"{label}\n{diagnostic}".rstrip())
-        self._writing_after = self.win.after(100, self.poll_writing_settings)
+            success(result)
+        self._writing_job_controls("normal")
 
     def _destroy_writing_settings(self, event):
         if event.widget is not self.win or self._writing_closed:
@@ -1143,18 +1160,7 @@ class SettingsWindow:
             self.appearance["theme"] = tema
         self.output = dict(secoes[OUTPUT_KEY])
         self.llm = dict(secoes[LLM_KEY])
-        if category_changes:
-            self._writing_category_changes.clear()
-            categories = read_writing_settings(saved)["visible_categories"]
-            self.writing["visible_categories"] = categories
-            self._sync_category_controls(categories)
-        if secoes[WRITING_KEY] or category_changes:
-            # The event is published by the atomic settings update, only on
-            # success. Consume it here too, retaining any concurrent rule IDs.
-            self.poll_writing_settings()
-        if grammar_just_enabled:
-            self._writing_start_requested = True
-            self.poll_writing_settings()
+        self._follow_saved_writing(secoes[WRITING_KEY], saved, category_changes, grammar_just_enabled)
         # A chave digitada sai do campo depois de gravada: o campo volta a
         # dizer o estado, e a chave nao fica na tela.
         for pid in mudancas_de_chave:
@@ -1165,6 +1171,20 @@ class SettingsWindow:
             self.status_label, self.win, "Configurações salvas.", 2500, text_color=OK_TEXT_COLOR
         )
         return True
+
+    def _follow_saved_writing(self, writing_changes, saved, category_changes, grammar_just_enabled):
+        if category_changes:
+            self._writing_category_changes.clear()
+            categories = read_writing_settings(saved)["visible_categories"]
+            self.writing["visible_categories"] = categories
+            self._sync_category_controls(categories)
+        if writing_changes or category_changes:
+            # The event is published by the atomic settings update, only on
+            # success. Consume it here too, retaining any concurrent rule IDs.
+            self.poll_writing_settings()
+        if grammar_just_enabled:
+            self._writing_start_requested = True
+            self.poll_writing_settings()
 
     def open_data_dir(self):
         # Importado aqui para a janela nao depender de `app_actions`, que

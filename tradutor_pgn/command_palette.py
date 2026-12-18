@@ -20,29 +20,54 @@ class Command:
     shortcut: str = ""
 
 
-def commands_for(app):
+def _start_reason(app):
     source = app.source_path.get().strip()
-    reason = ("Há uma tradução em andamento." if app.is_processing else
-              "Selecione um arquivo ou pasta PGN." if not source else
-              "O arquivo ou pasta selecionado não existe." if not os.path.exists(source) else None)
+    if app.is_processing:
+        return "Há uma tradução em andamento."
+    if not source:
+        return "Selecione um arquivo ou pasta PGN."
+    if not os.path.exists(source):
+        return "O arquivo ou pasta selecionado não existe."
+    return None
+
+
+def _review_run_reason(app):
     last_run = getattr(app, "last_run", None)
-    review_reason = (None if isinstance(last_run, dict) and last_run.get("files") else
-                     "Nenhuma execução registrou arquivos para revisão.")
+    if isinstance(last_run, dict) and last_run.get("files"):
+        return None
+    return "Nenhuma execução registrou arquivos para revisão."
+
+
+def _flow_reasons(app):
+    """Motivos de pausar, continuar e cancelar, nessa ordem."""
+    canceled = app.cancel_flag.is_set()
+    paused = app.pause_flag.is_set()
+    if not app.is_processing:
+        return ("Nenhuma tradução está em andamento.",) * 3
+    if canceled:
+        return ("O cancelamento já foi solicitado.",) * 3
+    if paused:
+        return "A tradução já está pausada.", None, None
+    return None, "A tradução não está pausada.", None
+
+
+def _retry_reason(app):
+    if app.is_processing:
+        return "Há uma tradução em andamento."
+    if app.retry_button.cget("state") == "disabled":
+        return "Não há falhas disponíveis para reprocessar."
+    return None
+
+
+def commands_for(app):
+    reason = _start_reason(app)
+    review_reason = _review_run_reason(app)
     verification_reason = ("A verificação de dados já está em andamento."
                            if getattr(app, "_data_verification_active", False) else None)
     metrics_reason = ("Nenhuma execução nesta janela para exportar."
                       if getattr(app, "_translation_metrics", None) is None else None)
-    canceled = app.cancel_flag.is_set()
-    paused = app.pause_flag.is_set()
-    inactive_reason = "Nenhuma tradução está em andamento."
-    stopping_reason = "O cancelamento já foi solicitado."
-    pause_reason = (inactive_reason if not app.is_processing else stopping_reason if canceled else
-                    "A tradução já está pausada." if paused else None)
-    resume_reason = (inactive_reason if not app.is_processing else stopping_reason if canceled else
-                     "A tradução não está pausada." if not paused else None)
-    cancel_reason = inactive_reason if not app.is_processing else stopping_reason if canceled else None
-    retry_reason = ("Há uma tradução em andamento." if app.is_processing else
-                    "Não há falhas disponíveis para reprocessar." if app.retry_button.cget("state") == "disabled" else None)
+    pause_reason, resume_reason, cancel_reason = _flow_reasons(app)
+    retry_reason = _retry_reason(app)
     return (
         Command("file", "Selecionar arquivo PGN", "abrir arquivo escolher", "select_file"),
         Command("directory", "Selecionar pasta de PGNs", "abrir pasta escolher diretorio", "select_directory"),
@@ -81,29 +106,49 @@ def filter_commands(commands, query):
     return [item for item in commands if all(casa(item, term) for term in terms)]
 
 
+def _glossary_save_reason(editor):
+    save_button = getattr(editor, "buttons", {}).get("Salvar")
+    if save_button is not None and save_button.cget("state") == "disabled":
+        return "Salvar está indisponível no estado atual do glossário."
+    return None
+
+
+def _glossary_editor_reasons(editor, state):
+    """Motivos que so existem com um editor aberto: marcacao e ultima importacao."""
+    if editor is None:
+        return {}
+    return {
+        "marked": None if getattr(state, "marked_ids", ()) else "Não há regras marcadas.",
+        "mark_current": "Selecione uma regra para marcar." if getattr(state, "selected_id", None) is None else None,
+        "mark_filtered": None if getattr(state, "filtered_indices", ()) else "Não há regras no filtro atual.",
+        "import": ("Nenhuma importação concluída nesta janela."
+                   if getattr(editor, "last_import_result", None) is None else None),
+    }
+
+
+def _glossary_step_reasons(state):
+    """Motivos de regra anterior e proxima pela posicao da regra aberta no filtro."""
+    if state is None:
+        return None, None
+    visible = state.filtered_indices
+    if not visible:
+        return "Não há regras no filtro atual.", "Não há regras no filtro atual."
+    if state.selected_index not in visible:
+        return None, None
+    index = visible.index(state.selected_index)
+    return ("Esta é a primeira regra do filtro." if index == 0 else None,
+            "Esta é a última regra do filtro." if index == len(visible) - 1 else None)
+
+
 def glossary_commands(editor=None):
-    buttons = getattr(editor, "buttons", {})
-    save_button = buttons.get("Salvar")
-    save_reason = ("Salvar está indisponível no estado atual do glossário."
-                   if save_button is not None and save_button.cget("state") == "disabled" else None)
+    save_reason = _glossary_save_reason(editor)
     state = getattr(editor, "state", None)
-    marked_reason = ("Não há regras marcadas." if editor is not None and
-                     not getattr(state, "marked_ids", ()) else None)
-    mark_current_reason = ("Selecione uma regra para marcar." if editor is not None and
-                           getattr(state, "selected_id", None) is None else None)
-    mark_filtered_reason = ("Não há regras no filtro atual." if editor is not None and
-                            not getattr(state, "filtered_indices", ()) else None)
-    previous_reason = next_reason = None
-    if state is not None:
-        visible = state.filtered_indices
-        if not visible:
-            previous_reason = next_reason = "Não há regras no filtro atual."
-        elif state.selected_index in visible:
-            index = visible.index(state.selected_index)
-            if index == 0:
-                previous_reason = "Esta é a primeira regra do filtro."
-            if index == len(visible) - 1:
-                next_reason = "Esta é a última regra do filtro."
+    editor_reasons = _glossary_editor_reasons(editor, state)
+    marked_reason = editor_reasons.get("marked")
+    mark_current_reason = editor_reasons.get("mark_current")
+    mark_filtered_reason = editor_reasons.get("mark_filtered")
+    import_reason = editor_reasons.get("import")
+    previous_reason, next_reason = _glossary_step_reasons(state)
     return (
         Command("new", "Nova regra", "criar entrada", "new_entry", shortcut="Ctrl+N"),
         Command("save", "Salvar regra", "gravar", "save_current", save_reason, shortcut="Ctrl+S"),
@@ -133,13 +178,9 @@ def glossary_commands(editor=None):
         Command("export", "Exportar glossário CSV", "arquivo regras", "export_csv"),
         Command("import", "Importar glossário CSV", "arquivo regras prévia", "import_csv"),
         Command("copy_import_report", "Copiar relatório da última importação (contém textos)",
-                "relatorio importacao auditoria json", "copy_last_import_report",
-                "Nenhuma importação concluída nesta janela." if editor is not None and
-                getattr(editor, "last_import_result", None) is None else None),
+                "relatorio importacao auditoria json", "copy_last_import_report", import_reason),
         Command("save_import_report", "Salvar relatório da última importação (contém textos)",
-                "exportar relatorio importacao auditoria json", "save_last_import_report",
-                "Nenhuma importação concluída nesta janela." if editor is not None and
-                getattr(editor, "last_import_result", None) is None else None),
+                "exportar relatorio importacao auditoria json", "save_last_import_report", import_reason),
         Command("copy_summary", "Copiar resumo do filtro", "estatísticas tipos escopos prioridades avisos", "copy_filtered_summary"),
     )
 
@@ -159,29 +200,51 @@ def run_glossary_command(editor, command_id):
     return None
 
 
-def review_commands(editor=None):
-    row_reason = ("Selecione uma tradução para usar este comando."
-                  if editor is not None and not editor.current.get("id") else None)
-    history_reason = ("Não há ponto anterior para retornar."
-                      if editor is not None and not getattr(getattr(editor, "state", None), "history_stack", ()) else None)
-    board_reason = ("Não há posição disponível para esta linha."
-                    if editor is not None and not getattr(editor, "board_fen", None) else None)
-    occurrences_reason = ("Esta tradução não possui múltiplas posições disponíveis."
-                          if editor is not None and (row_reason or getattr(editor, "origin_occurrences", 0) <= 1) else None)
-    source_reason = ("Escolha um arquivo no filtro Arquivo."
-                     if editor is not None and not getattr(editor, "selected_source_file", lambda: None)() else None)
-    state = getattr(editor, "state", None)
-    page_reason = ("Não há traduções na página atual." if editor is not None and
-                   not getattr(state, "rows", ()) else None)
-    selection_reason = ("Não há traduções marcadas." if editor is not None and
-                        not getattr(state, "selected_ids", ()) else None)
+def _review_line_reasons(editor):
+    """Motivos ligados a linha aberta no editor de revisao; sem editor, nenhum."""
+    if editor is None:
+        return {}
+    row_reason = None if editor.current.get("id") else "Selecione uma tradução para usar este comando."
+    single_position = row_reason or getattr(editor, "origin_occurrences", 0) <= 1
+    return {
+        "row": row_reason,
+        "history": (None if getattr(getattr(editor, "state", None), "history_stack", ())
+                    else "Não há ponto anterior para retornar."),
+        "board": None if getattr(editor, "board_fen", None) else "Não há posição disponível para esta linha.",
+        "occurrences": "Esta tradução não possui múltiplas posições disponíveis." if single_position else None,
+        "source": (None if getattr(editor, "selected_source_file", lambda: None)()
+                   else "Escolha um arquivo no filtro Arquivo."),
+    }
+
+
+def _review_batch_reasons(editor, state):
+    if editor is None:
+        return None, None
+    return (None if getattr(state, "rows", ()) else "Não há traduções na página atual.",
+            None if getattr(state, "selected_ids", ()) else "Não há traduções marcadas.")
+
+
+def _review_suggestion_reasons(editor, state, row_reason):
+    """Motivos de aplicar a sugestao escolhida e de pre-visualizar todas."""
     suggestions = getattr(editor, "current_suggestions", ())
     suggestion_index = getattr(state, "selected_suggestion", None)
-    one_suggestion_reason = (row_reason or ("Selecione uma sugestão disponível." if editor is not None and
-                             (not isinstance(suggestion_index, int) or
-                              not 0 <= suggestion_index < len(suggestions)) else None))
-    suggestions_reason = (row_reason or ("Não há sugestões disponíveis." if editor is not None and
-                          not suggestions else None))
+    if row_reason or editor is None:
+        return row_reason, row_reason
+    chosen = isinstance(suggestion_index, int) and 0 <= suggestion_index < len(suggestions)
+    return (None if chosen else "Selecione uma sugestão disponível.",
+            None if suggestions else "Não há sugestões disponíveis.")
+
+
+def review_commands(editor=None):
+    line_reasons = _review_line_reasons(editor)
+    row_reason = line_reasons.get("row")
+    history_reason = line_reasons.get("history")
+    board_reason = line_reasons.get("board")
+    occurrences_reason = line_reasons.get("occurrences")
+    source_reason = line_reasons.get("source")
+    state = getattr(editor, "state", None)
+    page_reason, selection_reason = _review_batch_reasons(editor, state)
+    one_suggestion_reason, suggestions_reason = _review_suggestion_reasons(editor, state, row_reason)
     return (
         Command("search_list", "Buscar na lista", "pesquisar comentarios", "focus_search", shortcut="Ctrl+L"),
         Command("search_text", "Buscar na tradução", "procurar texto", "focus_editor_find", shortcut="Ctrl+F"),
@@ -290,19 +353,45 @@ def run_settings_command(window, command_id):
     return None
 
 
-def library_commands(library):
-    waiting = "Aguarde a leitura da biblioteca." if library.loading else None
-    before = waiting or ("Já está na primeira página." if library.page_index <= 0 else None)
-    after = waiting or ("Já está na última página." if library.page_index + 1 >= library.page_count else None)
+def _library_page_reasons(library):
+    """Motivos de atualizar, voltar e avancar pagina, nessa ordem."""
+    if library.loading:
+        return ("Aguarde a leitura da biblioteca.",) * 3
+    return (None,
+            "Já está na primeira página." if library.page_index <= 0 else None,
+            "Já está na última página." if library.page_index + 1 >= library.page_count else None)
+
+
+def _library_busy_reason(library):
     busy = library.loading or library.verifying or library._batch_verifying or library.loading_progress
-    verify = ("Aguarde a operação em andamento." if busy else
-              "Nenhum pacote corresponde aos filtros." if not library._filtered_bundles() else None)
-    cancel_loading_reason = ("Nenhuma leitura ativa para cancelar." if not library.loading else
-                             "O cancelamento da leitura já foi solicitado." if library._load_cancel.is_set() else None)
-    cancel_integrity_reason = ("Nenhuma verificação individual ativa para cancelar." if not library.verifying else
-                               "O cancelamento da verificação já foi solicitado." if library._integrity_cancel.is_set() else None)
-    cancel_progress_reason = ("Nenhuma consulta de progresso ativa para cancelar." if not library.loading_progress else
-                              "O cancelamento da consulta já foi solicitado." if library._progress_cancel.is_set() else None)
+    return "Aguarde a operação em andamento." if busy else None
+
+
+def _cancel_reason(active, cancel_event, idle_message, repeated_message):
+    if not active:
+        return idle_message
+    if cancel_event.is_set():
+        return repeated_message
+    return None
+
+
+def _all_values_reason(variable, everything, message):
+    return message if variable.get() == everything else None
+
+
+def library_commands(library):
+    waiting, before, after = _library_page_reasons(library)
+    busy_reason = _library_busy_reason(library)
+    verify = busy_reason or ("Nenhum pacote corresponde aos filtros." if not library._filtered_bundles() else None)
+    cancel_loading_reason = _cancel_reason(library.loading, library._load_cancel,
+                                           "Nenhuma leitura ativa para cancelar.",
+                                           "O cancelamento da leitura já foi solicitado.")
+    cancel_integrity_reason = _cancel_reason(library.verifying, library._integrity_cancel,
+                                             "Nenhuma verificação individual ativa para cancelar.",
+                                             "O cancelamento da verificação já foi solicitado.")
+    cancel_progress_reason = _cancel_reason(library.loading_progress, library._progress_cancel,
+                                            "Nenhuma consulta de progresso ativa para cancelar.",
+                                            "O cancelamento da consulta já foi solicitado.")
     return (
         Command("search", "Buscar na biblioteca", "pesquisar", "focus_search", shortcut="Ctrl+F"),
         Command("clear", "Limpar filtros", "limpar busca", "clear_filters", shortcut="Ctrl+L"),
@@ -318,20 +407,20 @@ def library_commands(library):
         Command("staging_details_all", "Detalhes dos temporários de qualquer idade", "recentes ativos recuperação", "inspect_recent_staging_details"),
         Command("staging_verify_all", "Verificar temporários de qualquer idade", "recentes ativos hashes recuperação", "verify_recent_staging"),
         Command("staging_recover", "Recuperar temporários antigos verificados", "recuperação publicar manifesto hashes",
-                "recover_staging", "Aguarde a operação em andamento." if busy else None),
+                "recover_staging", busy_reason),
         Command("staging_quarantine", "Mover temporários antigos para quarentena", "limpeza descartar recuperação",
-                "quarantine_staging", "Aguarde a operação em andamento." if busy else None),
+                "quarantine_staging", busy_reason),
         Command("open_library_folder", "Abrir pasta da biblioteca", "explorador temporários arquivos", "open_library_folder"),
         Command("staging", "Inspecionar temporários antigos", "recuperação pastas antigas", "inspect_staging"),
         Command("cancel_loading", "Cancelar leitura da biblioteca", "parar carregamento", "cancel_loading", cancel_loading_reason),
         Command("cancel_integrity", "Cancelar verificação individual", "parar integridade", "cancel_integrity", cancel_integrity_reason),
         Command("cancel_progress", "Cancelar consulta de progresso", "parar revisão", "cancel_review_progress", cancel_progress_reason),
         Command("clear_source", "Limpar filtro de origem", "idioma faceta", "clear_source_filter",
-                "O filtro de origem já inclui todos." if library.source_filter.get() == "Origem: Todos" else None),
+                _all_values_reason(library.source_filter, "Origem: Todos", "O filtro de origem já inclui todos.")),
         Command("clear_target", "Limpar filtro de destino", "idioma faceta", "clear_target_filter",
-                "O filtro de destino já inclui todos." if library.target_filter.get() == "Destino: Todos" else None),
+                _all_values_reason(library.target_filter, "Destino: Todos", "O filtro de destino já inclui todos.")),
         Command("clear_provider", "Limpar filtro de motor", "provedor faceta", "clear_provider_filter",
-                "O filtro de motor já inclui todos." if library.provider_filter.get() == "Motor: Todos" else None),
+                _all_values_reason(library.provider_filter, "Motor: Todos", "O filtro de motor já inclui todos.")),
     )
 
 

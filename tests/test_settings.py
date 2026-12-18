@@ -130,6 +130,24 @@ class WritingSettingsTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(settings.writing_settings_revision(), revision)
 
+    def test_category_changes_create_the_section_and_ignore_unknown_or_non_boolean_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            settings.save_settings({"writing_assistant": "estragado", "output": {"utf8_bom": True}}, path)
+            gravadas = settings.write_settings_sections(
+                {"output": {"wrap_columns": 0}}, path,
+                writing_category_changes={"SPELLING": False, "GRAMMAR": 0, "INVENTADA": False,
+                                          "REPEATED_WORD": False})
+            esperado = [category for category in self.CATEGORIES if category not in ("SPELLING", "REPEATED_WORD")]
+            self.assertEqual(gravadas, {"output": {"utf8_bom": True, "wrap_columns": 0},
+                                        "writing_assistant": {"visible_categories": esperado}})
+            gravadas = settings.write_settings_sections({}, path, writing_category_changes={"REPEATED_WORD": True})
+            self.assertEqual(gravadas["writing_assistant"]["visible_categories"],
+                             [category for category in self.CATEGORIES if category != "SPELLING"])
+            self.assertEqual(settings.load_settings(path)["writing_assistant"],
+                             {"visible_categories": [category for category in self.CATEGORIES if category != "SPELLING"]})
+            self.assertEqual(settings.write_settings_sections({}, path, writing_category_changes={}), {})
+
     def test_rule_mutations_merge_concurrent_updates_and_publish_only_after_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "settings.json"
@@ -495,6 +513,15 @@ class MainWindowSettingsTests(unittest.TestCase):
             read_main_window_settings({MAIN_WINDOW_KEY: "nada"}, self.IDIOMAS),
             MAIN_WINDOW_DEFAULTS,
         )
+
+    def test_only_a_known_translation_provider_is_remembered(self):
+        for motor, esperado in (("anthropic", "anthropic"), ("local_cli", "local_cli"),
+                                ("motor-sumido", "google"), (3, "google")):
+            with self.subTest(motor=motor):
+                guardado = {MAIN_WINDOW_KEY: {"translation_provider": motor, "target_language": "es"}}
+                valores = read_main_window_settings(guardado, self.IDIOMAS)
+                self.assertEqual(valores, {**MAIN_WINDOW_DEFAULTS, "target_language": "es",
+                                           "translation_provider": esperado})
 
     def test_a_path_that_no_longer_exists_is_still_offered(self):
         """Pode ser um pendrive que ainda nao foi plugado.
@@ -1547,6 +1574,34 @@ class FirstRunTests(unittest.TestCase):
     def test_the_data_dir_is_announced(self):
         self.assertIn(str(self.dados), first_run.describe_data_dir())
 
+    def test_the_log_lists_what_was_copied_and_each_folder_left_behind(self):
+        (self.programa / "traducoes.db").write_bytes(b"SQLite format 3\x00")
+        (self.programa / "glossario.db").write_bytes(b"SQLite format 3\x00")
+        (self.programa / "logs").mkdir()
+        (self.programa / "backups").mkdir()
+        logs = []
+
+        copiados = first_run.prepare_data_dir(logs.append)
+
+        self.assertEqual(copiados, ["glossario.db", "traducoes.db", "Substituicoes.txt"])
+        destino = str(self.dados)
+        self.assertEqual(logs, [
+            f"Dados da instalacao anterior copiados para {destino}: glossario.db, traducoes.db.",
+            f"  - A pasta 'backups' NAO foi copiada (pode ter centenas de MB) e continua em {self.programa}.",
+            f"  - A pasta 'logs' NAO foi copiada (pode ter centenas de MB) e continua em {self.programa}.",
+            f"Glossario inicial instalado em {os.path.join(destino, 'Substituicoes.txt')}.",
+        ])
+
+    def test_nothing_is_logged_without_a_copy_or_without_a_logger(self):
+        (self.programa / "logs").mkdir()
+        self.dados.mkdir()
+        (self.dados / "Substituicoes.txt").write_text("substituicoes = []\n", encoding="utf-8")
+        logs = []
+        self.assertEqual(first_run.prepare_data_dir(logs.append), [])
+        self.assertEqual(logs, [])
+        (self.programa / "traducoes.db").write_bytes(b"SQLite format 3\x00")
+        self.assertEqual(first_run.prepare_data_dir(), ["traducoes.db"])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -1558,3 +1613,27 @@ def test_ci_type_check_and_window_tests_are_blocking():
     for step in ('mypy', 'Suite de janelas'):
         section = workflow.split(f'      - name: {step}', 1)[1].split('\n      - name:', 1)[0]
         assert 'continue-on-error: true' not in section
+
+
+def test_writing_status_text_names_each_engine_state():
+    from tradutor_pgn.settings_window import _writing_status_text
+    from tradutor_pgn.writing_types import AssistantStatus
+    both = {"spelling_enabled": True, "grammar_enabled": True}
+    spelling = {"spelling_enabled": True, "grammar_enabled": False}
+    grammar = {"spelling_enabled": False, "grammar_enabled": True}
+    off = {"spelling_enabled": False, "grammar_enabled": False}
+    casos = (
+        (off, AssistantStatus("ready", "full", "detalhe"), False, "Não iniciado\nRevisão linguística desativada."),
+        (both, AssistantStatus("starting", "spelling_only", "Carregando"), False, "Iniciando\nCarregando"),
+        (both, AssistantStatus("restarting", "full"), False, "Iniciando"),
+        (both, AssistantStatus("ready", "full"), True, "Iniciando"),
+        (both, AssistantStatus("stopped", "unavailable", "Parado"), False, "Não iniciado\nParado"),
+        (both, AssistantStatus("ready", "full"), False, "Completo"),
+        (grammar, AssistantStatus("ready", "full"), False, "Completo"),
+        (spelling, AssistantStatus("ready", "full"), False, "Somente ortografia"),
+        (both, AssistantStatus("ready", "spelling_only", "Sem Java"), False, "Somente ortografia\nSem Java"),
+        (spelling, AssistantStatus("failed", "unavailable", "Dicionário ausente"), False,
+         "Indisponível\nDicionário ausente"),
+    )
+    for writing, status, testing, esperado in casos:
+        assert _writing_status_text(writing, status, testing) == esperado, (writing, status, testing)

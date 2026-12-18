@@ -466,13 +466,29 @@ def choose_translation_provider(app):
     escolhido = ask_translation_provider(
         app, configurados, read_llm_settings(settings), lembrado
     )
-    if escolhido is None:
+    if escolhido is None or not _provider_usable(escolhido, configurados):
         return None
+    if escolhido in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP):
+        if not confirm_unofficial_google(app, escolhido):
+            return None
+    elif not _confirm_provider_endpoint(app, escolhido, settings):
+        return None
+    if escolhido != lembrado:
+        app.translation_provider = escolhido
+        try:
+            write_main_window_settings({"translation_provider": escolhido})
+        except OSError:
+            pass
+    return escolhido
+
+
+def _provider_usable(escolhido, configurados):
+    """O motor escolhido pode rodar nesta instalacao? Diz por que, quando nao pode."""
     if not provider_enabled(escolhido):
         messagebox.showerror("Motor de tradução", "Este motor está desabilitado nesta distribuição.")
-        return None
+        return False
     if escolhido not in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_LIBRE) and escolhido not in configurados:
-        return None
+        return False
     spec = PROVIDERS.get(escolhido)
     if spec is not None and spec.kind == "anthropic" and not anthropic_sdk_available():
         messagebox.showerror(
@@ -481,35 +497,30 @@ def choose_translation_provider(app):
             f"não pode ser usado.\n\nInstale com:\n    uv sync --extra llm\n\n"
             f"A tradução não foi iniciada.",
         )
-        return None
-    if escolhido in (GOOGLE_PROVIDER, TRANSLATION_PROVIDER_DEEP):
-        if not confirm_unofficial_google(app, escolhido):
-            return None
+        return False
+    return True
+
+
+def _confirm_provider_endpoint(app, escolhido, settings):
+    """Aviso de privacidade de um motor que nao e o Google; `False` se recusado."""
+    config = settings.get("libretranslate", {})
+    if not isinstance(config, dict):
+        config = {}
+    if escolhido == TRANSLATION_PROVIDER_LOCAL_CLI:
+        # O aviso da IA local nomeia o PROGRAMA que vai receber o texto.
+        endereco = read_llm_settings(settings)["local_cli_command"]
     else:
-        config = settings.get("libretranslate", {})
-        if not isinstance(config, dict):
-            config = {}
-        if escolhido == TRANSLATION_PROVIDER_LOCAL_CLI:
-            # O aviso da IA local nomeia o PROGRAMA que vai receber o texto.
-            endereco = read_llm_settings(settings)["local_cli_command"]
-        else:
-            endereco = config.get("url", DEFAULT_URL)
-        try:
-            notice = notice_for(escolhido, endereco)
-        except (ValueError, TypeError):
-            messagebox.showerror("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")
-            return None
-        if not confirm_provider_privacy(app, notice):
-            return None
-        if escolhido == TRANSLATION_PROVIDER_LIBRE:
-            app._consented_libre_url = notice.endpoint
-    if escolhido != lembrado:
-        app.translation_provider = escolhido
-        try:
-            write_main_window_settings({"translation_provider": escolhido})
-        except OSError:
-            pass
-    return escolhido
+        endereco = config.get("url", DEFAULT_URL)
+    try:
+        notice = notice_for(escolhido, endereco)
+    except (ValueError, TypeError):
+        messagebox.showerror("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")
+        return False
+    if not confirm_provider_privacy(app, notice):
+        return False
+    if escolhido == TRANSLATION_PROVIDER_LIBRE:
+        app._consented_libre_url = notice.endpoint
+    return True
 
 
 def _begin_translation_run(app):
@@ -553,6 +564,40 @@ def _begin_translation_run(app):
     app.cancel_flag.clear()
 
 
+def _offer_to_forget_failed_run(record):
+    """Nenhum arquivo da lista existe mais: oferece apagar a lista."""
+    if messagebox.askyesno(
+        "Reprocessar falhas",
+        describe_failed_run(record) + "\n\nRemover a lista?",
+    ):
+        try:
+            clear_failed_run()
+        except OSError:
+            # O canal das configuracoes (M3) ja avisou; um segundo dialogo
+            # pelo relator de callbacks so repetiria a mensagem.
+            pass
+
+
+def _adopt_failed_run_languages(app, record):
+    """Poe nos seletores o par de idiomas da execucao que falhou; devolve `(destino, origem)`."""
+    idioma = record["target_language"]
+    if idioma != app.target_language.get():
+        app.target_language.set(idioma)
+        app.log_message(f"Idioma ajustado para o da execucao com falhas: {idioma}")
+
+    # O PAR inteiro vem do registro, e nao so o destino. Reprocessar declarando
+    # outra origem gravaria as traducoes que faltam numa gaveta diferente da dos
+    # comentarios que ja deram certo — o arquivo sairia dividido entre dois pares.
+    origem = record["source_language"]
+    if origem != app.source_language.get():
+        app.source_language.set(origem)
+        app.log_message(
+            f"Idioma de origem ajustado para o da execucao com falhas: "
+            f"{origem or 'detectar'}"
+        )
+    return idioma, origem
+
+
 def retry_failed_translation(app):
     """Reprocessa apenas os arquivos que ficaram devendo (ROADMAP 7.3).
 
@@ -575,16 +620,7 @@ def retry_failed_translation(app):
 
     presentes, _ausentes = split_existing_files(record["files"])
     if not presentes:
-        if messagebox.askyesno(
-            "Reprocessar falhas",
-            describe_failed_run(record) + "\n\nRemover a lista?",
-        ):
-            try:
-                clear_failed_run()
-            except OSError:
-                # O canal das configuracoes (M3) ja avisou; um segundo dialogo
-                # pelo relator de callbacks so repetiria a mensagem.
-                pass
+        _offer_to_forget_failed_run(record)
         return
 
     if not messagebox.askyesno(
@@ -593,22 +629,7 @@ def retry_failed_translation(app):
     ):
         return
 
-    idioma = record["target_language"]
-    if idioma != app.target_language.get():
-        app.target_language.set(idioma)
-        app.log_message(f"Idioma ajustado para o da execucao com falhas: {idioma}")
-
-    # O PAR inteiro vem do registro, e nao so o destino. Reprocessar declarando
-    # outra origem gravaria as traducoes que faltam numa gaveta diferente da dos
-    # comentarios que ja deram certo — o arquivo sairia dividido entre dois pares.
-    origem = record["source_language"]
-    if origem != app.source_language.get():
-        app.source_language.set(origem)
-        app.log_message(
-            f"Idioma de origem ajustado para o da execucao com falhas: "
-            f"{origem or 'detectar'}"
-        )
-
+    idioma, origem = _adopt_failed_run_languages(app, record)
     provider = choose_translation_provider(app)
     if provider is None:
         return
@@ -668,6 +689,32 @@ def cancel_translation(app):
         app.log_message("Cancelamento solicitado…")
 
 
+def _close_child_windows(app):
+    # As filhas primeiro, e cada uma pelo SEU fechamento: e ele que grava o que
+    # esta aberto. Uma que falhe nao pode impedir as outras nem o programa de
+    # fechar — o X ja foi clicado, e travar ai deixaria a janela sem saida.
+    #
+    # O `tk.call` executa o comando Tcl que o `protocol` registrou, e uma excecao
+    # DENTRO do fechamento da filha nao volta por aqui: o Tk a entrega ao relator
+    # de callbacks (garantia C3), que a transforma em log e dialogo. O `except`
+    # abaixo cobre o outro caso — o comando ja nao existir, com a filha morrendo
+    # no meio do laco.
+    for filha in list(app.root.winfo_children()):
+        if not isinstance(filha, tk.Toplevel):
+            continue
+        try:
+            fechar = filha.protocol("WM_DELETE_WINDOW")
+        except tk.TclError:
+            continue
+        try:
+            if fechar:
+                filha.tk.call(fechar)
+            else:
+                filha.destroy()
+        except Exception:  # noqa: BLE001 - fechar nao pode falhar por causa de uma filha
+            pass
+
+
 def close_main_window(app):
     """O X da janela principal (ROADMAP 22.12). `True` se o programa vai fechar.
 
@@ -719,29 +766,7 @@ def close_main_window(app):
         # fechar por causa disso, nao.
         pass
 
-    # As filhas primeiro, e cada uma pelo SEU fechamento: e ele que grava o que
-    # esta aberto. Uma que falhe nao pode impedir as outras nem o programa de
-    # fechar — o X ja foi clicado, e travar ai deixaria a janela sem saida.
-    #
-    # O `tk.call` executa o comando Tcl que o `protocol` registrou, e uma excecao
-    # DENTRO do fechamento da filha nao volta por aqui: o Tk a entrega ao relator
-    # de callbacks (garantia C3), que a transforma em log e dialogo. O `except`
-    # abaixo cobre o outro caso — o comando ja nao existir, com a filha morrendo
-    # no meio do laco.
-    for filha in list(app.root.winfo_children()):
-        if not isinstance(filha, tk.Toplevel):
-            continue
-        try:
-            fechar = filha.protocol("WM_DELETE_WINDOW")
-        except tk.TclError:
-            continue
-        try:
-            if fechar:
-                filha.tk.call(fechar)
-            else:
-                filha.destroy()
-        except Exception:  # noqa: BLE001 - fechar nao pode falhar por causa de uma filha
-            pass
+    _close_child_windows(app)
 
     from .writing_controller import shutdown_shared_writing_assistant
     threading.Thread(target=shutdown_shared_writing_assistant,
@@ -892,32 +917,42 @@ def _verify_data(path):
     return verify_data(path)
 
 
-def _format_data_verification(result):
-    labels = {"ok": "íntegro", "missing": "não encontrado",
-              "invalid": "inválido ou incompatível", "inaccessible": "não acessível"}
+_VERIFICATION_LABELS = {"ok": "íntegro", "missing": "não encontrado",
+                        "invalid": "inválido ou incompatível", "inaccessible": "não acessível"}
+_DIRECTORY_STATES = {"missing": "não encontrada.", "inaccessible": "não foi possível concluir a listagem."}
+
+
+def _incomplete_listing(result, key):
+    return " (listagem incompleta)" if result.get(key) == "inaccessible" else ""
+
+
+def _verification_summary_lines(result):
     def status(key):
-        return labels.get(result[key], "resultado desconhecido")
+        return _VERIFICATION_LABELS.get(result[key], "resultado desconhecido")
 
     backups = result["backups"]
-    lines = [
+    return [
         f"Banco de traduções: {status('database')}",
         f"Glossário: {status('glossary')}",
         f"Configurações: {status('settings')}",
         f"Backups de traduções e glossário: {backups['valid']} íntegros, "
         f"{backups['invalid']} inválidos ou incompatíveis, {backups['inaccessible']} inacessíveis"
-        + (" (listagem incompleta)" if result.get("backup_directory") == "inaccessible" else ""),
+        + _incomplete_listing(result, "backup_directory"),
         f"Arquivos PGN encontrados: {result['translations']}"
-        + (" (listagem incompleta)" if result.get("translations_directory") == "inaccessible" else ""),
+        + _incomplete_listing(result, "translations_directory"),
         "",
         "A verificação de integridade não garante restauração completa ou compatibilidade.",
     ]
+
+
+def _verification_detail_lines(result):
+    """Pastas que faltaram, backups por tipo e pacotes, quando houver."""
+    lines = []
     for key, label in (("backup_directory", "Pasta de backups"),
                        ("translations_directory", "Pasta de traduções")):
-        if result.get(key) == "missing":
-            lines.append(f"{label}: não encontrada.")
-        elif result.get(key) == "inaccessible":
-            lines.append(f"{label}: não foi possível concluir a listagem.")
-    by_type = backups.get("by_type")
+        if result.get(key) in _DIRECTORY_STATES:
+            lines.append(f"{label}: {_DIRECTORY_STATES[result.get(key)]}")
+    by_type = result["backups"].get("by_type")
     if by_type:
         for key, label in (("translations", "Backups de traduções"), ("glossary", "Backups de glossário")):
             counts = by_type[key]
@@ -928,6 +963,12 @@ def _format_data_verification(result):
                      f"{packages['incomplete']} incompletos ou inacessíveis e "
                      f"{packages['invalid']} com manifesto inválido ou inacessível.")
         lines.append("A listagem confere metadados e arquivos presentes; não verifica hashes dos PGNs.")
+    return lines
+
+
+def _format_data_verification(result):
+    backups = result["backups"]
+    lines = _verification_summary_lines(result) + _verification_detail_lines(result)
     if backups.get("candidates"):
         lines.extend(["", "Candidatos para restauração (confira em cópia separada):",
                       *backups["candidates"]])

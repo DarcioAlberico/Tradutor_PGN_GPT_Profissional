@@ -122,6 +122,46 @@ class WritingPanelTests(GuiTestCase):
         self.pump()
         self.assertEqual(undone, [True])
 
+    def test_details_follow_status_suggestion_state_and_callbacks(self):
+        self.panel.callbacks["settings"] = lambda: None
+        self.panel.set_snapshot((), AssistantStatus("restarting", "full"))
+        self.assertEqual(self.panel.status_label.cget("text"), "0/0 · Iniciando")
+        self.assertEqual(self.panel.explanation.cget("text"), "Nenhuma ocorrência ativa.")
+        self.assertEqual(self.panel.suggestion_status.cget("text"), "")
+        self.assertEqual(self.panel.suggestions.get(), "Sem sugestões")
+        self.assertEqual(self.panel.retry_button.winfo_manager(), "")
+        states = {name: button.cget("state") for name, button in self.panel.action_buttons.items()}
+        self.assertEqual(states, {"apply": "disabled", "apply_all": "disabled", "ignore_once": "disabled",
+                                  "ignore_session": "disabled", "add_personal": "disabled",
+                                  "disable_rule": "disabled", "undo_bulk": "disabled", "settings": "normal"})
+        second = WritingIssue("b", "R", "GRAMMAR", 10, 15, "errao", "Grafia", "Confira a grafia.",
+                              ("erro",), "error", "test", 1)
+        self.panel.set_snapshot((issue(), second), AssistantStatus("ready", "unavailable"))
+        self.assertEqual(self.panel.status_label.cget("text"), "1/2 · Indisponível")
+        self.assertEqual(self.panel.explanation.cget("text"), "Grafia\nConfira a grafia.")
+        self.assertEqual(self.panel.suggestion_status.cget("text"), "")
+        self.assertEqual([button.cget("border_width") for button in self.panel.issue_buttons], [2, 0])
+        self.assertEqual(self.panel.action_buttons["apply"].cget("state"), "normal")
+        self.assertEqual(self.panel.action_buttons["ignore_once"].cget("state"), "disabled")
+        self.panel.callbacks["ignore_once"] = lambda item: None
+        self.panel.select(1)
+        self.assertEqual(self.panel.status_label.cget("text"), "2/2 · Indisponível")
+        self.assertEqual([button.cget("border_width") for button in self.panel.issue_buttons], [0, 2])
+        self.assertEqual(self.panel.action_buttons["ignore_once"].cget("state"), "normal")
+        self.panel.set_snapshot((issue(), second), AssistantStatus("ready", "spelling_only"))
+        self.assertEqual(self.panel.status_label.cget("text"), "2/2 · Somente ortografia")
+        expected = {"busy": "Busca ocupada. Tente novamente.", "cancelled": "Busca cancelada.",
+                    "unavailable": "Sugestões indisponíveis."}
+        for state, text in expected.items():
+            self.panel.set_snapshot((replace(issue(), suggestions_state=state),))
+            self.assertEqual(self.panel.suggestion_status.cget("text"), text)
+            self.assertEqual(self.panel.retry_button.winfo_manager(), "grid")
+            self.assertEqual(self.panel.retry_button.cget("state"), "disabled")
+        self.panel.set_snapshot((replace(issue(), suggestions=(), suggestions_state="pending"),))
+        self.assertEqual(self.panel.suggestion_status.cget("text"), "Sugestões aguardando seleção.")
+        self.assertEqual(self.panel.retry_button.winfo_manager(), "")
+        self.assertEqual(self.panel.suggestions.cget("state"), "disabled")
+
     def test_keyboard_can_open_automatically_collapsed_panel(self):
         self.root.deiconify()
         self.panel.set_available_width(1360)

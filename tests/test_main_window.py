@@ -619,6 +619,35 @@ class RetryFailedTranslationTests(MainWindowTestCase):
 
         self.assertEqual(chamadas, [])
 
+    def test_canceling_the_engine_choice_starts_nothing(self):
+        chamadas, _pronto = self.worker_falso()
+        self.patch(app_actions, "ask_translation_provider", lambda *_args: None)
+        self.registra([self.escreve_pgn("faltou.pgn")], idioma="fr", origem="")
+        self.app.source_language.set("en")
+
+        app_actions.retry_failed_translation(self.app)
+
+        self.assertEqual(chamadas, [])
+        self.assertFalse(self.app.is_processing)
+        self.assertEqual(self.app.start_button.cget("state"), "normal")
+        self.assertIsNotNone(load_failed_run())
+        self.assertEqual(self.app.source_language.get(), "")
+        self.assertIn("Idioma de origem ajustado para o da execucao com falhas: detectar", self.log())
+
+    def test_a_list_that_cannot_be_removed_is_left_quietly(self):
+        chamadas, _pronto = self.worker_falso()
+        self.registra([str(self.base / "sumiu.pgn")])
+
+        def falha():
+            raise OSError("somente leitura")
+
+        self.patch(app_actions, "clear_failed_run", falha)
+        app_actions.retry_failed_translation(self.app)
+
+        self.assertEqual(chamadas, [])
+        self.assertEqual(self.dialogs.titles("askyesno"), ["Reprocessar falhas"])
+        self.assertIsNotNone(load_failed_run())
+
 
 # ===========================================================================
 # Ferramentas e janelas
@@ -2108,6 +2137,45 @@ class ClosingTheMainWindowTests(MainWindowTestCase):
         # E o erro nao some: ele vira log e dialogo pelo caminho de sempre.
         self.assertEqual(len(relatados), 1, relatados)
 
+    def test_children_without_a_handler_are_destroyed_and_odd_children_are_skipped(self):
+        sem_handler = tk.Toplevel(self.app.root)
+        sem_handler.protocol("WM_DELETE_WINDOW", "")
+        quebrada = tk.Toplevel(self.app.root)
+        self.addCleanup(quebrada.destroy)
+
+        def sem_protocolo(*_args):
+            raise tk.TclError("janela morrendo")
+
+        quebrada.protocol = sem_protocolo
+        chamou = []
+        com_handler = tk.Toplevel(self.app.root)
+        com_handler.protocol("WM_DELETE_WINDOW", lambda: chamou.append(True))
+        self.addCleanup(com_handler.destroy)
+        self.pump()
+
+        self.assertTrue(self.app.close_main_window())
+
+        self.assertFalse(sem_handler.winfo_exists())
+        self.assertTrue(quebrada.winfo_exists())
+        self.assertEqual(chamou, [True])
+        self.assertTrue(self.app.start_button.winfo_exists(), "fechou um widget que nao e janela filha")
+        self.assertEqual(len(self.destruida), 1)
+
+    def test_a_busy_book_blocks_closing_and_a_lost_geometry_does_not(self):
+        self.app.writing_editors = [types.SimpleNamespace(_writing_busy=False),
+                                    types.SimpleNamespace(_writing_busy=True)]
+        self.assertFalse(self.app.close_main_window())
+        self.assertEqual(self.destruida, [])
+        self.assertEqual(self.dialogs.titles("info"), ["Revisão linguística"])
+        self.app.writing_editors = []
+
+        def sem_geometria(*_args):
+            raise tk.TclError("sem janela")
+
+        self.patch(self.app.root, "geometry", sem_geometria)
+        self.assertTrue(self.app.close_main_window())
+        self.assertEqual(len(self.destruida), 1)
+
     def test_the_size_and_position_are_remembered(self):
         """Era a unica janela do programa que nunca lembrava onde estava.
 
@@ -3163,6 +3231,40 @@ class ProviderDialogTests(MainWindowTestCase):
         self.assertIn("lms, modelo hy-mt2-7b", d.radios["local_cli"].cget("text"))
         self.assertEqual(d.choice_var.get(), "local_cli")
 
+    def test_each_language_model_option_names_its_model_and_what_is_missing(self):
+        def ao_lado(dialogo, provider):
+            radio = dialogo.radios[provider]
+            linha = radio.grid_info()["row"]
+            return [w.cget("text") for w in radio.master.winfo_children()
+                    if isinstance(w, provider_dialog.ctk.CTkLabel) and w.grid_info()["row"] == linha]
+
+        local = llm_providers.PROVIDERS["local_cli"].label
+        casos = (
+            ("", "", [], local, ["sem comando — Configurações"]),
+            ('lms "chat', "hy", [], local, ["sem comando — Configurações"]),
+            ("lms chat {modelo}", "", [], f"{local} — lms", ["programa não encontrado"]),
+            ("lms chat {modelo}", "hy", ["local_cli"], f"{local} — lms, modelo hy", []),
+        )
+        for comando, modelo, configurados, texto, falta in casos:
+            with self.subTest(comando=comando, modelo=modelo):
+                modelos = dict(settings.LLM_DEFAULTS, local_cli_command=comando, local_cli_model=modelo)
+                d = provider_dialog.ProviderChoiceDialog(self.app, configurados, modelos, "google")
+                self.addCleanup(d.close)
+                self.assertEqual(d.radios["local_cli"].cget("text"), texto)
+                self.assertEqual(ao_lado(d, "local_cli"), falta)
+        claude = llm_providers.PROVIDERS["anthropic"]
+        d = self.dialogo(["openai"])
+        self.assertEqual(d.radios["anthropic"].cget("text"),
+                         f"{claude.label} — modelo {settings.LLM_DEFAULTS['anthropic_model']}")
+        self.assertEqual(ao_lado(d, "anthropic"), ["sem chave — Configurações"])
+        self.assertEqual(ao_lado(d, "openai"), [])
+        self.assertEqual(ao_lado(d, "google-cloud"), ["sem chave — Configurações"])
+        self.patch(provider_dialog, "provider_enabled", lambda provider: provider != "deep-translator")
+        d = self.dialogo([])
+        self.assertEqual(d.radios["deep-translator"].cget("text"),
+                         "Google via deep-translator (não oficial, experimental) — desabilitado nesta distribuição")
+        self.assertEqual(d.radios["google"].cget("text"), "Google gtx (não oficial, experimental)")
+
     def test_the_remembered_provider_is_preselected_only_with_a_key(self):
         self.assertEqual(self.dialogo(["openai"], "openai").choice_var.get(), "openai")
         self.assertEqual(self.dialogo(["deepseek"], "openai").choice_var.get(), "")
@@ -3254,3 +3356,59 @@ class ProviderDialogTests(MainWindowTestCase):
         self.assertFalse(self.app.is_processing)
         self.assertEqual(chamadas, [])
         self.assertTrue(any("anthropic" in m for m in self.dialogs.messages("error")))
+
+
+def test_data_verification_report_lists_every_part_in_order():
+    rico = {
+        "database": "ok", "glossary": "missing", "settings": "estranho",
+        "backups": {"valid": 2, "invalid": 1, "inaccessible": 0,
+                    "by_type": {"translations": {"valid": 1, "invalid": 1, "inaccessible": 0},
+                                "glossary": {"valid": 1, "invalid": 0, "inaccessible": 0}},
+                    "candidates": ["b1.db", "b2.db"], "candidates_omitted": 3},
+        "backup_directory": "inaccessible", "translations": 4, "translations_directory": "missing",
+        "packages": {"ready": 1, "legacy": 2, "incomplete": 0, "invalid": 1},
+        "warnings": ["Aviso 1"],
+    }
+    assert app_actions._format_data_verification(rico).split("\n") == [
+        "Banco de traduções: íntegro",
+        "Glossário: não encontrado",
+        "Configurações: resultado desconhecido",
+        "Backups de traduções e glossário: 2 íntegros, 1 inválidos ou incompatíveis, 0 inacessíveis"
+        " (listagem incompleta)",
+        "Arquivos PGN encontrados: 4",
+        "",
+        "A verificação de integridade não garante restauração completa ou compatibilidade.",
+        "Pasta de backups: não foi possível concluir a listagem.",
+        "Pasta de traduções: não encontrada.",
+        "Backups de traduções: 1 íntegros, 1 inválidos, 0 inacessíveis.",
+        "Backups de glossário: 1 íntegros, 0 inválidos, 0 inacessíveis.",
+        "Pacotes: 1 com manifesto, 2 antigos, 0 incompletos ou inacessíveis e "
+        "1 com manifesto inválido ou inacessível.",
+        "A listagem confere metadados e arquivos presentes; não verifica hashes dos PGNs.",
+        "",
+        "Candidatos para restauração (confira em cópia separada):",
+        "b1.db",
+        "b2.db",
+        "Mais 3 candidato(s) não exibidos.",
+        "",
+        "Aviso 1",
+    ]
+    magro = {
+        "database": "invalid", "glossary": "inaccessible", "settings": "ok",
+        "backups": {"valid": 0, "invalid": 0, "inaccessible": 0, "candidates": ["x.db"], "candidates_omitted": 0},
+        "backup_directory": "ok", "translations": 0, "translations_directory": "inaccessible",
+        "packages": None, "warnings": [],
+    }
+    assert app_actions._format_data_verification(magro).split("\n") == [
+        "Banco de traduções: inválido ou incompatível",
+        "Glossário: não acessível",
+        "Configurações: íntegro",
+        "Backups de traduções e glossário: 0 íntegros, 0 inválidos ou incompatíveis, 0 inacessíveis",
+        "Arquivos PGN encontrados: 0 (listagem incompleta)",
+        "",
+        "A verificação de integridade não garante restauração completa ou compatibilidade.",
+        "Pasta de traduções: não foi possível concluir a listagem.",
+        "",
+        "Candidatos para restauração (confira em cópia separada):",
+        "x.db",
+    ]

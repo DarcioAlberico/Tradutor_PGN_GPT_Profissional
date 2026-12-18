@@ -59,6 +59,24 @@ def _copiar_se_faltar(origem, destino):
     return True
 
 
+def _migrar_instalacao_anterior(origem, destino, log_message):
+    """Copia os arquivos do usuario que faltam no destino; devolve os nomes copiados."""
+    copiados = [nome for nome in USER_FILES
+                if _copiar_se_faltar(os.path.join(origem, nome), os.path.join(destino, nome))]
+    if copiados and log_message:
+        log_message(
+            f"Dados da instalacao anterior copiados para {destino}: "
+            f"{', '.join(copiados)}."
+        )
+        for pasta in ("backups", "logs"):
+            if os.path.isdir(os.path.join(origem, pasta)):
+                log_message(
+                    f"  - A pasta '{pasta}' NAO foi copiada (pode ter centenas "
+                    f"de MB) e continua em {origem}."
+                )
+    return copiados
+
+
 def prepare_data_dir(log_message=None):
     """Garante a pasta de dados e o que ela precisa ter na primeira execucao.
 
@@ -77,21 +95,7 @@ def prepare_data_dir(log_message=None):
     # quando os dois caminhos coincidem — que e o modo fonte, em que a pasta de
     # dados JA E a do programa e nao ha nada a migrar.
     if os.path.abspath(origem) != os.path.abspath(destino):
-        for nome in USER_FILES:
-            if _copiar_se_faltar(os.path.join(origem, nome), os.path.join(destino, nome)):
-                copiados.append(nome)
-
-        if copiados and log_message:
-            log_message(
-                f"Dados da instalacao anterior copiados para {destino}: "
-                f"{', '.join(copiados)}."
-            )
-            for pasta in ("backups", "logs"):
-                if os.path.isdir(os.path.join(origem, pasta)):
-                    log_message(
-                        f"  - A pasta '{pasta}' NAO foi copiada (pode ter centenas "
-                        f"de MB) e continua em {origem}."
-                    )
+        copiados = _migrar_instalacao_anterior(origem, destino, log_message)
 
     # Sem glossario nenhum: o que vem no pacote. Depois desta copia ele e do
     # usuario, e nunca mais e tocado.

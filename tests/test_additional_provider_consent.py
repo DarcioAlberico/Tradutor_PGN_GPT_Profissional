@@ -133,3 +133,66 @@ def test_missing_generation_row_is_not_silently_recreated(tmp_path):
         store.accept_if_unchanged("privacy-v1:openai", 1, 0)
     with sqlite3.connect(path) as conn:
         assert conn.execute("SELECT count(*) FROM consent_metadata").fetchone()[0] == 0
+
+
+def test_disabled_or_unconfigured_provider_stops_before_any_prompt(chooser, monkeypatch):
+    errors = []
+    prompt = Mock(return_value=True)
+    monkeypatch.setattr(app_actions.messagebox, "showerror", lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(app_actions.messagebox, "askyesno", prompt)
+    monkeypatch.setattr(app_actions, "ask_translation_provider", lambda *_: "openai")
+    monkeypatch.setattr(app_actions, "provider_enabled", lambda provider: provider != "openai")
+    assert app_actions.choose_translation_provider(chooser) is None
+    assert errors == [("Motor de tradução", "Este motor está desabilitado nesta distribuição.")]
+    monkeypatch.setattr(app_actions, "provider_enabled", lambda _provider: True)
+    monkeypatch.setattr(app_actions, "configured_providers", lambda: ["anthropic"])
+    assert app_actions.choose_translation_provider(chooser) is None
+    assert len(errors) == 1
+    monkeypatch.setattr(app_actions, "ask_translation_provider", lambda *_: "anthropic")
+    monkeypatch.setattr(app_actions, "anthropic_sdk_available", lambda: False)
+    assert app_actions.choose_translation_provider(chooser) is None
+    assert errors[1][0] == "Motor de tradução"
+    assert "uv sync --extra llm" in errors[1][1]
+    prompt.assert_not_called()
+    assert chooser.translation_provider == "google"
+
+
+def test_privacy_notice_names_the_endpoint_each_provider_sends_to(chooser, monkeypatch):
+    seen = []
+
+    def notice(provider, endpoint):
+        seen.append((provider, endpoint))
+        return SimpleNamespace(key=provider, message="aviso", endpoint=f"normalizado:{endpoint}")
+
+    monkeypatch.setattr(app_actions, "notice_for", notice)
+    monkeypatch.setattr(app_actions, "confirm_provider_privacy", lambda _app, _notice: True)
+    monkeypatch.setattr(app_actions, "configured_providers", lambda: ["local_cli"])
+    monkeypatch.setattr(app_actions, "provider_enabled", lambda _provider: True)
+    monkeypatch.setattr(app_actions, "load_settings",
+                        lambda: {"libretranslate": "estragado", "llm": {"local_cli_command": "ollama run x"}})
+    for provider in ("libretranslate", "local_cli"):
+        monkeypatch.setattr(app_actions, "ask_translation_provider", lambda *_, chosen=provider: chosen)
+        assert app_actions.choose_translation_provider(chooser) == provider
+    assert seen == [("libretranslate", app_actions.DEFAULT_URL), ("local_cli", "ollama run x")]
+    assert chooser._consented_libre_url == f"normalizado:{app_actions.DEFAULT_URL}"
+    assert chooser.translation_provider == "local_cli"
+
+
+def test_invalid_endpoint_and_unsaved_choice(chooser, monkeypatch):
+    errors = []
+    monkeypatch.setattr(app_actions.messagebox, "showerror", lambda *a, **k: errors.append(a))
+    monkeypatch.setattr(app_actions, "ask_translation_provider", lambda *_: "libretranslate")
+    monkeypatch.setattr(app_actions, "load_settings", lambda: {"libretranslate": {"url": "ftp://user:senha@x"}})
+    prompt = Mock(return_value=True)
+    monkeypatch.setattr(app_actions.messagebox, "askyesno", prompt)
+    assert app_actions.choose_translation_provider(chooser) is None
+    assert errors == [("Privacidade", "O endereço do provedor é inválido. A tradução não foi iniciada.")]
+    prompt.assert_not_called()
+
+    def refuse(_values):
+        raise OSError("disco cheio")
+
+    monkeypatch.setattr(app_actions, "write_main_window_settings", refuse)
+    monkeypatch.setattr(app_actions, "load_settings", lambda: {})
+    assert app_actions.choose_translation_provider(chooser) == "libretranslate"
+    assert chooser.translation_provider == "libretranslate"

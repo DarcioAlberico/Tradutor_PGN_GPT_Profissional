@@ -208,6 +208,49 @@ class SettingsLockCanceled(Exception):
     """A espera por um bloqueio de arquivo foi cancelada."""
 
 
+def _try_lock_byte(handle):
+    """Tenta bloquear o primeiro byte sem esperar; OSError se outro o tem."""
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_byte(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _lock_held_elsewhere(exc):
+    """O erro do bloqueio e so "outro processo tem o byte" (vale esperar)."""
+    return (exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+            or getattr(exc, "winerror", None) in (33, 36))
+
+
+def _wait_for_lock(handle, should_cancel):
+    deadline = time.monotonic() + SETTINGS_LOCK_TIMEOUT_SECONDS
+    while True:
+        if should_cancel is not None and should_cancel():
+            raise SettingsLockCanceled()
+        try:
+            _try_lock_byte(handle)
+            return
+        except OSError as exc:
+            if not _lock_held_elsewhere(exc):
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Configurações em uso por outro processo.") from exc
+            time.sleep(0.01)
+
+
 @contextmanager
 def _settings_lock_handle(path, *, should_cancel=None):
     """Bloqueia o mesmo arquivo lateral enquanto qualquer processo atualiza."""
@@ -217,36 +260,12 @@ def _settings_lock_handle(path, *, should_cancel=None):
     if os.path.islink(lock_path):
         raise OSError("Arquivo de bloqueio não pode ser um link simbólico.")
     with open(lock_path, "a+b") as handle:
-        deadline = time.monotonic() + SETTINGS_LOCK_TIMEOUT_SECONDS
-        while True:
-            if should_cancel is not None and should_cancel():
-                raise SettingsLockCanceled()
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) and getattr(exc, "winerror", None) not in (33, 36):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Configurações em uso por outro processo.") from exc
-                time.sleep(0.01)
+        _wait_for_lock(handle, should_cancel)
         try:
             yield
         finally:
             try:
-                if os.name == "nt":
-                    import msvcrt
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                _unlock_byte(handle)
             except OSError:
                 # Fechar o handle libera o bloqueio; preserve o resultado da
                 # gravação ou a exceção original se a liberação explícita falhar.
@@ -480,6 +499,25 @@ MAIN_WINDOW_DEFAULTS = {
 }
 
 
+def _main_window_languages(guardado, known_languages):
+    """Os idiomas guardados que o programa ainda oferece, e so eles."""
+    valores = {}
+    origem = guardado.get("source_language")
+    # A string vazia e "Detectar", um valor legitimo e nao um campo ausente. O
+    # `origem == ""` e explicito de proposito, e **hoje ele nao muda o
+    # resultado**: o padrao tambem e vazio, entao recusar a string vazia cairia
+    # no mesmo lugar. Vale pelo dia em que o padrao mudar — e porque um leitor
+    # que veja so `origem in known_languages` conclui, errado, que "Detectar"
+    # nao pode ser lembrado.
+    if isinstance(origem, str) and (origem == "" or origem in known_languages):
+        valores["source_language"] = origem
+
+    destino = guardado.get("target_language")
+    if isinstance(destino, str) and destino in known_languages:
+        valores["target_language"] = destino
+    return valores
+
+
 def read_main_window_settings(settings, known_languages):
     """As escolhas da janela principal, validadas contra os idiomas que existem.
 
@@ -495,20 +533,7 @@ def read_main_window_settings(settings, known_languages):
         return dict(MAIN_WINDOW_DEFAULTS)
 
     valores = dict(MAIN_WINDOW_DEFAULTS)
-
-    origem = guardado.get("source_language")
-    # A string vazia e "Detectar", um valor legitimo e nao um campo ausente. O
-    # `origem == ""` e explicito de proposito, e **hoje ele nao muda o
-    # resultado**: o padrao tambem e vazio, entao recusar a string vazia cairia
-    # no mesmo lugar. Vale pelo dia em que o padrao mudar — e porque um leitor
-    # que veja so `origem in known_languages` conclui, errado, que "Detectar"
-    # nao pode ser lembrado.
-    if isinstance(origem, str) and (origem == "" or origem in known_languages):
-        valores["source_language"] = origem
-
-    destino = guardado.get("target_language")
-    if isinstance(destino, str) and destino in known_languages:
-        valores["target_language"] = destino
+    valores.update(_main_window_languages(guardado, known_languages))
 
     subdirs = guardado.get("process_subdirs")
     if isinstance(subdirs, bool):
@@ -556,21 +581,26 @@ def write_settings_sections(sections, path=None, *, writing_category_changes=Non
             guardado.update(values)
             gravadas[key] = guardado
         if writing_category_changes:
-            visible = set(read_writing_settings(settings)["visible_categories"])
-            for category, enabled in writing_category_changes.items():
-                if category in WRITING_CATEGORIES and isinstance(enabled, bool):
-                    if enabled:
-                        visible.add(category)
-                    else:
-                        visible.discard(category)
-            stored = settings.get(WRITING_KEY)
-            if not isinstance(stored, dict):
-                stored = settings[WRITING_KEY] = {}
-            stored["visible_categories"] = [category for category in WRITING_CATEGORIES if category in visible]
-            gravadas[WRITING_KEY] = stored
+            gravadas[WRITING_KEY] = _merge_category_changes(settings, writing_category_changes)
         return gravadas
 
     return update_settings(mutator, path)
+
+
+def _merge_category_changes(settings, changes):
+    """Aplica os deltas por categoria sobre o que esta no disco; devolve a secao gravada."""
+    visible = set(read_writing_settings(settings)["visible_categories"])
+    for category, enabled in changes.items():
+        if category in WRITING_CATEGORIES and isinstance(enabled, bool):
+            if enabled:
+                visible.add(category)
+            else:
+                visible.discard(category)
+    stored = settings.get(WRITING_KEY)
+    if not isinstance(stored, dict):
+        stored = settings[WRITING_KEY] = {}
+    stored["visible_categories"] = [category for category in WRITING_CATEGORIES if category in visible]
+    return stored
 
 
 def write_main_window_settings(values, path=None):
@@ -658,15 +688,21 @@ def read_writing_settings(settings: object) -> WritingSettings:
         values["grammar_enabled"] = grammar
     categories = stored.get("visible_categories")
     if isinstance(categories, list):
-        values["visible_categories"] = [
-            category for category in WRITING_CATEGORIES if category in categories
-        ]
+        values["visible_categories"] = _known_categories(categories)
     rules = stored.get("disabled_rule_ids")
     if isinstance(rules, list):
-        values["disabled_rule_ids"] = sorted({
-            rule.strip() for rule in rules if isinstance(rule, str) and rule.strip()
-        })
+        values["disabled_rule_ids"] = _clean_rule_ids(rules)
     return values
+
+
+def _known_categories(categories: list[object]) -> list[IssueCategory]:
+    """As categorias conhecidas que a lista cita, na ordem publica."""
+    return [category for category in WRITING_CATEGORIES if category in categories]
+
+
+def _clean_rule_ids(rules: list[object]) -> list[str]:
+    """Ids de regra sem espacos nas pontas, sem vazios nem repetidos, em ordem."""
+    return sorted({rule.strip() for rule in rules if isinstance(rule, str) and rule.strip()})
 
 
 def write_writing_settings(

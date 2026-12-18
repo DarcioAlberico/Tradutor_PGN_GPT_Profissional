@@ -43,6 +43,141 @@ def _staging_work(operation, root, **kwargs):
     return work
 
 
+def _facet_values(items, attribute):
+    return {getattr(item, attribute) or "" for item in items}
+
+
+def _facet_options(prefix, values, describe):
+    """Opcoes de um filtro de faceta: Todos, Nao informado (se houver) e os valores em ordem."""
+    result = {f"{prefix}: Todos": None}
+    if "" in values:
+        result[f"{prefix}: Não informado"] = ""
+    for value in sorted(values - {""}, key=str.casefold):
+        result[f"{prefix}: {describe(value)}"] = value
+    return result
+
+
+def _language_label(code):
+    return f"{LANGUAGE_NAMES.get(code, code)} ({code})"
+
+
+def _provider_label(provider):
+    return f"[{provider}]"
+
+
+def _card_metadata(status_text, bundle):
+    metadata = status_text
+    if bundle.target_language:
+        metadata += f"  •  {bundle.source_language or 'auto'} → {bundle.target_language}"
+    if bundle.provider:
+        metadata += f"  •  {bundle.provider}"
+    if bundle.created_at:
+        metadata += f"  •  {bundle.created_at[:10]}"
+    if bundle.failed_comments is not None:
+        metadata += f"  •  Falhas na geração: {bundle.failed_comments}"
+    return metadata
+
+
+def _library_status_message(load_error, ever_loaded, visible_count, total):
+    if load_error:
+        message = "Não foi possível ler a biblioteca. Confira o acesso e atualize."
+        if ever_loaded:
+            message += " A lista anterior pode estar desatualizada."
+        return message
+    if visible_count:
+        return f"{total} pacote(s) encontrado(s)."
+    return "Nenhum pacote encontrado. Traduza um PGN ou ajuste a busca."
+
+
+_PROGRESS_MESSAGES = {
+    "compatible": "sem vínculo confiável neste banco para consultar progresso.",
+    "unlinked": "sem vínculo confiável neste banco para consultar progresso.",
+    "ambiguous": "sem vínculo confiável neste banco para consultar progresso.",
+    "integrity": "integridade do pacote não confirmada.",
+    "no_occurrences": "sem ocorrências registradas para este arquivo e idioma.",
+}
+_PROGRESS_SUBSETS = ("doubt", "rejected", "pending_warnings", "pending_without_warnings")
+
+
+def _progress_detail(result):
+    """Detalhe dos subconjuntos dos pendentes, ou None se algum nao foi contado."""
+    if not all(getattr(result, key, None) is not None for key in _PROGRESS_SUBSETS):
+        return None
+    return (f"Subconjuntos dos pendentes — dúvida: {result.doubt}; rejeitados: {result.rejected}; "
+            f"com alerta QA: {result.pending_warnings}; sem alerta QA: {result.pending_without_warnings}. "
+            "As categorias podem se sobrepor.")
+
+
+def _progress_message(result, canceled):
+    """Mensagem da consulta de progresso e o detalhe dos subconjuntos (None se nao ha)."""
+    status = None if result is None else result.status
+    if canceled or status == "canceled":
+        return "consulta de progresso cancelada.", None
+    if status == "ready":
+        percentage = review_percentage(result.verified, result.total)
+        message = f"{result.verified} de {result.total} comentários distintos verificados ({percentage}%); {result.pending} pendentes."
+        return message, _progress_detail(result)
+    return _PROGRESS_MESSAGES.get(status, "não foi possível consultar o progresso."), None
+
+
+_INTEGRITY_MESSAGES = {
+    "unavailable": "não pôde ser verificado",
+    "changed": "mudou durante a verificação; tente novamente",
+    "verified": "original e traduzido correspondem ao manifesto",
+}
+
+
+def _integrity_message(result, canceled):
+    status = None if result is None else result.status
+    if canceled or status == "canceled":
+        return "verificação cancelada"
+    if status == "mismatch":
+        changed = [name for name, ok in (("original", result.original_ok), ("traduzido", result.translation_ok))
+                   if ok is False]
+        return f"divergência no arquivo {' e '.join(changed)}"
+    return _INTEGRITY_MESSAGES.get(status, "não pôde ser verificado")
+
+
+_REVIEW_FAILURE_MESSAGES = {
+    "integrity": "Não foi possível confirmar a integridade do pacote para revisão.",
+    "unlinked": "Este pacote não possui vínculo de revisão neste banco.",
+    "no_occurrences": "Não há ocorrências registradas para este arquivo e idioma.",
+    "ambiguous": "Há várias obras ou pares compatíveis; não é possível escolher automaticamente.",
+}
+
+
+def _published_message(result):
+    message = f"Novo PGN criado:\n{result.translated_path}\n\nA versão anterior foi preservada."
+    if not result.link_saved:
+        message += "\n\nO vínculo de revisão não pôde ser salvo para o novo pacote."
+    return message
+
+
+def _missing_message(result):
+    examples = "\n".join(f"• {item}" for item in result.missing_examples)
+    message = (f"Não foi possível gerar: {result.missing} comentário(s) distinto(s) não têm tradução salva "
+               "para este par de idiomas. Conclua as traduções e tente novamente.")
+    if examples:
+        message += f"\n\nExemplos:\n{examples}"
+        if result.missing > len(result.missing_examples):
+            message += "\nOutros comentários não foram exibidos."
+    return message
+
+
+def _regeneration_problem(result):
+    """Dialogo e texto de uma regeracao que nao publicou nem pede confirmacao."""
+    if result.status == "missing":
+        return messagebox.showwarning, _missing_message(result)
+    if result.status == "unsupported":
+        return messagebox.showwarning, (f"Não foi possível gerar: o original contém {result.unsupported} "
+                                        "comentário(s) no formato ';', que ainda não é traduzido pelo programa.")
+    if result.status == "failed":
+        return messagebox.showerror, ("Não foi possível gravar o novo pacote. "
+                                      "Confira o espaço disponível e as permissões; a versão anterior foi preservada.")
+    return messagebox.showwarning, ("Não foi possível confirmar a integridade ou o vínculo "
+                                    "deste pacote com o banco de traduções.")
+
+
 def show_selectable_report(parent, title, report):
     """Abre relatório somente leitura, selecionável e copiável."""
     dialog = ctk.CTkToplevel(parent)
@@ -432,22 +567,9 @@ class TranslationLibraryWindow:
         self._render()
 
     def _refresh_facets(self, restore_preferences=False):
-        def languages(prefix, values):
-            result = {f"{prefix}: Todos": None}
-            if "" in values:
-                result[f"{prefix}: Não informado"] = ""
-            for code in sorted(values - {""}, key=str.casefold):
-                result[f"{prefix}: {LANGUAGE_NAMES.get(code, code)} ({code})"] = code
-            return result
-
-        self._source_options = languages("Origem", {item.source_language or "" for item in self.items})
-        self._target_options = languages("Destino", {item.target_language or "" for item in self.items})
-        providers = {item.provider or "" for item in self.items}
-        self._provider_options = {"Motor: Todos": None}
-        if "" in providers:
-            self._provider_options["Motor: Não informado"] = ""
-        for provider in sorted(providers - {""}, key=str.casefold):
-            self._provider_options[f"Motor: [{provider}]"] = provider
+        self._source_options = _facet_options("Origem", _facet_values(self.items, "source_language"), _language_label)
+        self._target_options = _facet_options("Destino", _facet_values(self.items, "target_language"), _language_label)
+        self._provider_options = _facet_options("Motor", _facet_values(self.items, "provider"), _provider_label)
         for menu, variable, options in (
             (self.source_menu, self.source_filter, self._source_options),
             (self.target_menu, self.target_filter, self._target_options),
@@ -565,58 +687,50 @@ class TranslationLibraryWindow:
         self.previous_button.configure(state="normal" if self.page_index else "disabled")
         self.next_button.configure(state="normal" if self.page_index + 1 < self.page_count else "disabled")
         for row, bundle in enumerate(self.visible_bundles):
-            card = ctk.CTkFrame(self.cards, corner_radius=8)
-            card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
-            card.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(card, text=bundle.directory.name, anchor="w",
-                         font=ctk.CTkFont(weight="bold", size=15)).grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
-            metadata = self.card_status(bundle)
-            if bundle.target_language:
-                metadata += f"  •  {bundle.source_language or 'auto'} → {bundle.target_language}"
-            if bundle.provider:
-                metadata += f"  •  {bundle.provider}"
-            if bundle.created_at:
-                metadata += f"  •  {bundle.created_at[:10]}"
-            if bundle.failed_comments is not None:
-                metadata += f"  •  Falhas na geração: {bundle.failed_comments}"
-            ctk.CTkLabel(card, text=metadata, anchor="w", wraplength=650).grid(row=1, column=0, sticky="ew", padx=12)
-            buttons = ctk.CTkFrame(card, fg_color="transparent")
-            buttons.grid(row=2, column=0, sticky="w", padx=12, pady=(4, 10))
-            ctk.CTkButton(buttons, text="Abrir pasta", width=100,
-                          command=lambda item=bundle: self._open(item.directory)).pack(side="left", padx=(0, 6))
-            if bundle.status in ("ready", "legacy"):
-                ctk.CTkButton(buttons, text="Original", width=90,
-                              command=lambda item=bundle: self.open_bundle_file(item, "original")).pack(side="left", padx=(0, 6))
-                ctk.CTkButton(buttons, text="Traduzido", width=100,
-                              command=lambda item=bundle: self.open_bundle_file(item, "translation")).pack(side="left")
-            if bundle.status == "ready":
-                ctk.CTkButton(buttons, text="Verificar integridade", width=145,
-                              command=lambda item=bundle: self.check_integrity(item)).pack(side="left", padx=(6, 0))
-            if bundle.status in ("ready", "legacy"):
-                review_buttons = ctk.CTkFrame(card, fg_color="transparent")
-                review_buttons.grid(row=3, column=0, sticky="w", padx=12, pady=(0, 10))
-                if self.review_resolver is not None and self.on_review is not None:
-                    ctk.CTkButton(review_buttons, text="Revisar pendentes", width=145,
-                                  command=lambda item=bundle: self.review_bundle(item)).pack(side="left")
-                if bundle.status == "ready" and self.progress_resolver is not None:
-                    ctk.CTkButton(review_buttons, text="Consultar progresso", width=145,
-                                  command=lambda item=bundle: self.show_review_progress(item)).pack(side="left", padx=(6, 0))
-                ctk.CTkButton(review_buttons, text="Copiar resumo", width=120,
-                              command=lambda item=bundle: self.copy_summary(item)).pack(side="left", padx=(6, 0))
-            if bundle.status in ("ready", "legacy") and self.regenerator is not None:
-                regenerate_button = ctk.CTkButton(card, text="Regerar PGN", width=145,
-                                                  command=lambda item=bundle: self.regenerate(item))
-                regenerate_button.grid(row=4, column=0, sticky="w", padx=12, pady=(0, 10))
-                attach_tooltip(regenerate_button, "Cria um novo pacote usando apenas correções salvas, sem retraduzir.")
-        if self._load_error:
-            message = "Não foi possível ler a biblioteca. Confira o acesso e atualize."
-            if self._ever_loaded_successfully:
-                message += " A lista anterior pode estar desatualizada."
-            self.status_label.configure(text=message)
-        elif self.visible_bundles:
-            self.status_label.configure(text=f"{len(filtered)} pacote(s) encontrado(s).")
-        else:
-            self.status_label.configure(text="Nenhum pacote encontrado. Traduza um PGN ou ajuste a busca.")
+            self._render_card(row, bundle)
+        self.status_label.configure(text=_library_status_message(
+            self._load_error, self._ever_loaded_successfully, len(self.visible_bundles), len(filtered)))
+
+    def _render_card(self, row, bundle):
+        card = ctk.CTkFrame(self.cards, corner_radius=8)
+        card.grid(row=row, column=0, sticky="ew", pady=(0, 8))
+        card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(card, text=bundle.directory.name, anchor="w",
+                     font=ctk.CTkFont(weight="bold", size=15)).grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
+        ctk.CTkLabel(card, text=_card_metadata(self.card_status(bundle), bundle), anchor="w",
+                     wraplength=650).grid(row=1, column=0, sticky="ew", padx=12)
+        openable = bundle.status in ("ready", "legacy")
+        buttons = ctk.CTkFrame(card, fg_color="transparent")
+        buttons.grid(row=2, column=0, sticky="w", padx=12, pady=(4, 10))
+        ctk.CTkButton(buttons, text="Abrir pasta", width=100,
+                      command=lambda item=bundle: self._open(item.directory)).pack(side="left", padx=(0, 6))
+        if openable:
+            ctk.CTkButton(buttons, text="Original", width=90,
+                          command=lambda item=bundle: self.open_bundle_file(item, "original")).pack(side="left", padx=(0, 6))
+            ctk.CTkButton(buttons, text="Traduzido", width=100,
+                          command=lambda item=bundle: self.open_bundle_file(item, "translation")).pack(side="left")
+        if bundle.status == "ready":
+            ctk.CTkButton(buttons, text="Verificar integridade", width=145,
+                          command=lambda item=bundle: self.check_integrity(item)).pack(side="left", padx=(6, 0))
+        if openable:
+            self._render_review_buttons(card, bundle)
+        if openable and self.regenerator is not None:
+            regenerate_button = ctk.CTkButton(card, text="Regerar PGN", width=145,
+                                              command=lambda item=bundle: self.regenerate(item))
+            regenerate_button.grid(row=4, column=0, sticky="w", padx=12, pady=(0, 10))
+            attach_tooltip(regenerate_button, "Cria um novo pacote usando apenas correções salvas, sem retraduzir.")
+
+    def _render_review_buttons(self, card, bundle):
+        review_buttons = ctk.CTkFrame(card, fg_color="transparent")
+        review_buttons.grid(row=3, column=0, sticky="w", padx=12, pady=(0, 10))
+        if self.review_resolver is not None and self.on_review is not None:
+            ctk.CTkButton(review_buttons, text="Revisar pendentes", width=145,
+                          command=lambda item=bundle: self.review_bundle(item)).pack(side="left")
+        if bundle.status == "ready" and self.progress_resolver is not None:
+            ctk.CTkButton(review_buttons, text="Consultar progresso", width=145,
+                          command=lambda item=bundle: self.show_review_progress(item)).pack(side="left", padx=(6, 0))
+        ctk.CTkButton(review_buttons, text="Copiar resumo", width=120,
+                      command=lambda item=bundle: self.copy_summary(item)).pack(side="left", padx=(6, 0))
 
     def open_bundle_file(self, bundle, kind):
         directory = bundle.directory
@@ -647,44 +761,8 @@ class TranslationLibraryWindow:
                 return self.regenerator(bundle.directory, task)
             return self.regenerator(bundle.directory, task, confirmed_link)
         def done(result):
-            if self.closed:
-                return
-            if result.status == "published":
-                message = f"Novo PGN criado:\n{result.translated_path}\n\nA versão anterior foi preservada."
-                if not result.link_saved:
-                    message += "\n\nO vínculo de revisão não pôde ser salvo para o novo pacote."
-                messagebox.showinfo("Regerar PGN", message, parent=self.win)
-                self.refresh()
-            elif result.status == "missing":
-                examples = "\n".join(f"• {item}" for item in result.missing_examples)
-                message = (f"Não foi possível gerar: {result.missing} comentário(s) distinto(s) não têm tradução salva "
-                           "para este par de idiomas. Conclua as traduções e tente novamente.")
-                if examples:
-                    message += f"\n\nExemplos:\n{examples}"
-                    if result.missing > len(result.missing_examples):
-                        message += "\nOutros comentários não foram exibidos."
-                messagebox.showwarning("Regerar PGN", message, parent=self.win)
-            elif result.status == "unsupported":
-                messagebox.showwarning("Regerar PGN", f"Não foi possível gerar: o original contém {result.unsupported} "
-                                       "comentário(s) no formato ';', que ainda não é traduzido pelo programa.", parent=self.win)
-            elif result.status == "compatible" and result.link is not None:
-                link = result.link
-                accepted = messagebox.askyesno("Regerar PGN", "Foi encontrada uma obra com o mesmo original "
-                                               f"e idiomas {link.source_language or 'não declarado'} → {link.target_language}.\n\n"
-                                               f"Arquivo registrado: {link.source_file}\n\n"
-                                               "Ela pode pertencer a outra execução. Usar as traduções dessa obra?",
-                                               parent=self.win)
-                if accepted:
-                    self.regenerate(bundle, confirmed_link=link)
-            elif result.status == "canceled":
-                self.status_label.configure(text="Geração cancelada.")
-            elif result.status == "failed":
-                messagebox.showerror("Regerar PGN", "Não foi possível gravar o novo pacote. "
-                                     "Confira o espaço disponível e as permissões; a versão anterior foi preservada.",
-                                     parent=self.win)
-            else:
-                messagebox.showwarning("Regerar PGN", "Não foi possível confirmar a integridade ou o vínculo "
-                                       "deste pacote com o banco de traduções.", parent=self.win)
+            if not self.closed:
+                self._show_regeneration(bundle, result)
         def canceled(_unused):
             if not self.closed:
                 self.status_label.configure(text="Cancelamento solicitado. Confira a biblioteca para ver o resultado.")
@@ -692,6 +770,25 @@ class TranslationLibraryWindow:
         run_with_progress(self.win, "Regerar PGN", work, on_success=done, on_cancel=canceled,
                           on_error=lambda _error: messagebox.showerror("Regerar PGN", "Não foi possível regerar o PGN.", parent=self.win),
                           message="Preparando PGN com as traduções salvas…")
+
+    def _show_regeneration(self, bundle, result):
+        if result.status == "published":
+            messagebox.showinfo("Regerar PGN", _published_message(result), parent=self.win)
+            self.refresh()
+        elif result.status == "compatible" and result.link is not None:
+            link = result.link
+            accepted = messagebox.askyesno("Regerar PGN", "Foi encontrada uma obra com o mesmo original "
+                                           f"e idiomas {link.source_language or 'não declarado'} → {link.target_language}.\n\n"
+                                           f"Arquivo registrado: {link.source_file}\n\n"
+                                           "Ela pode pertencer a outra execução. Usar as traduções dessa obra?",
+                                           parent=self.win)
+            if accepted:
+                self.regenerate(bundle, confirmed_link=link)
+        elif result.status == "canceled":
+            self.status_label.configure(text="Geração cancelada.")
+        else:
+            dialog, message = _regeneration_problem(result)
+            dialog("Regerar PGN", message, parent=self.win)
 
     def check_filtered_integrity(self):
         if self.closed:
@@ -838,24 +935,9 @@ class TranslationLibraryWindow:
             return
         self.loading_progress = False
         self.cancel_integrity_button.configure(text="Cancelar verificação", command=self.cancel_integrity, state="disabled")
-        if self._progress_cancel.is_set() or (result is not None and result.status == "canceled"):
-            message = "consulta de progresso cancelada."
-        elif result is not None and result.status == "ready":
-            percentage = review_percentage(result.verified, result.total)
-            message = f"{result.verified} de {result.total} comentários distintos verificados ({percentage}%); {result.pending} pendentes."
-            if all(getattr(result, key, None) is not None for key in ("doubt", "rejected", "pending_warnings", "pending_without_warnings")):
-                self.progress_detail_label.configure(
-                    text=f"Subconjuntos dos pendentes — dúvida: {result.doubt}; rejeitados: {result.rejected}; "
-                         f"com alerta QA: {result.pending_warnings}; sem alerta QA: {result.pending_without_warnings}. "
-                         "As categorias podem se sobrepor.")
-        elif result is not None and result.status in ("compatible", "unlinked", "ambiguous"):
-            message = "sem vínculo confiável neste banco para consultar progresso."
-        elif result is not None and result.status == "integrity":
-            message = "integridade do pacote não confirmada."
-        elif result is not None and result.status == "no_occurrences":
-            message = "sem ocorrências registradas para este arquivo e idioma."
-        else:
-            message = "não foi possível consultar o progresso."
+        message, detail = _progress_message(result, self._progress_cancel.is_set())
+        if detail is not None:
+            self.progress_detail_label.configure(text=detail)
         self.status_label.configure(text=f"{name}: {message}")
 
     def _poll_review(self):
@@ -868,12 +950,18 @@ class TranslationLibraryWindow:
             self._review_poll_id = self.win.after(30, self._poll_review)
             return
         self.resolving_review = False
-        if result is not None and result.status == "ready" and result.link is not None:
-            self.status_label.configure(text="Abrindo revisão dos comentários pendentes.")
-            self.on_review(result.link)
+        if result is not None and result.status in ("ready", "compatible") and result.link is not None:
+            self._open_resolved_review(result)
             return
-        if result is not None and result.status == "compatible" and result.link is not None:
-            link = result.link
+        self.status_label.configure(text=_REVIEW_FAILURE_MESSAGES.get(getattr(result, "status", None),
+                                                                      "Não foi possível localizar a revisão."))
+
+    def _open_resolved_review(self, result):
+        link = result.link
+        if result.status == "ready":
+            self.status_label.configure(text="Abrindo revisão dos comentários pendentes.")
+            self.on_review(link)
+        else:
             accepted = messagebox.askyesno(
                 "Revisão compatível",
                 "Foi encontrada no banco uma obra com o mesmo conteúdo original e os idiomas "
@@ -887,14 +975,6 @@ class TranslationLibraryWindow:
                 self.on_review(link)
             else:
                 self.status_label.configure(text="Revisão compatível não aberta.")
-            return
-        messages = {
-            "integrity": "Não foi possível confirmar a integridade do pacote para revisão.",
-            "unlinked": "Este pacote não possui vínculo de revisão neste banco.",
-            "no_occurrences": "Não há ocorrências registradas para este arquivo e idioma.",
-            "ambiguous": "Há várias obras ou pares compatíveis; não é possível escolher automaticamente.",
-        }
-        self.status_label.configure(text=messages.get(getattr(result, "status", None), "Não foi possível localizar a revisão."))
 
     def _poll_integrity(self):
         self._verify_poll_id = None
@@ -907,23 +987,7 @@ class TranslationLibraryWindow:
             return
         self.verifying = False
         self.cancel_integrity_button.configure(state="disabled")
-        if self._integrity_cancel.is_set() or (result is not None and result.status == "canceled"):
-            message = "verificação cancelada"
-        elif result is None or result.status == "unavailable":
-            message = "não pôde ser verificado"
-        elif result.status == "changed":
-            message = "mudou durante a verificação; tente novamente"
-        elif result.status == "verified":
-            message = "original e traduzido correspondem ao manifesto"
-        elif result.status == "mismatch":
-            changed = []
-            if result.original_ok is False:
-                changed.append("original")
-            if result.translation_ok is False:
-                changed.append("traduzido")
-            message = f"divergência no arquivo {' e '.join(changed)}"
-        else:
-            message = "não pôde ser verificado"
+        message = _integrity_message(result, self._integrity_cancel.is_set())
         self.status_label.configure(text=f"{name}: {message}.")
 
     def open_library_folder(self):
@@ -945,33 +1009,31 @@ class TranslationLibraryWindow:
         if self.closed:
             return
         if self._loaded_successfully and not self.loading:
-            values = parse_preferences({
-                "status": STATUS_OPTIONS.get(self.status_filter.get()),
-                "order": ORDER_OPTIONS.get(self.order_var.get()),
-                "failures": FAILURE_OPTIONS.get(self.failure_filter.get()),
-                "source": self._source_options.get(self.source_filter.get()),
-                "target": self._target_options.get(self.target_filter.get()),
-                "provider": self._provider_options.get(self.provider_filter.get()),
-            })
-            try:
-                save_preferences(values)
-            except (OSError, ValueError):
-                messagebox.showwarning(
-                    "Biblioteca", "Não foi possível salvar os filtros e a ordenação. "
-                    "As configurações existentes foram preservadas.", parent=self.win,
-                )
+            self._save_filter_preferences()
         self.closed = True
         self._load_cancel.set()
         self._integrity_cancel.set()
         self._progress_cancel.set()
         if self._batch_integrity_task is not None:
             self._batch_integrity_task.cancel()
-        if self._poll_id is not None:
-            self.win.after_cancel(self._poll_id)
-        if self._verify_poll_id is not None:
-            self.win.after_cancel(self._verify_poll_id)
-        if self._review_poll_id is not None:
-            self.win.after_cancel(self._review_poll_id)
-        if self._progress_poll_id is not None:
-            self.win.after_cancel(self._progress_poll_id)
+        for poll_id in (self._poll_id, self._verify_poll_id, self._review_poll_id, self._progress_poll_id):
+            if poll_id is not None:
+                self.win.after_cancel(poll_id)
         self.win.destroy()
+
+    def _save_filter_preferences(self):
+        values = parse_preferences({
+            "status": STATUS_OPTIONS.get(self.status_filter.get()),
+            "order": ORDER_OPTIONS.get(self.order_var.get()),
+            "failures": FAILURE_OPTIONS.get(self.failure_filter.get()),
+            "source": self._source_options.get(self.source_filter.get()),
+            "target": self._target_options.get(self.target_filter.get()),
+            "provider": self._provider_options.get(self.provider_filter.get()),
+        })
+        try:
+            save_preferences(values)
+        except (OSError, ValueError):
+            messagebox.showwarning(
+                "Biblioteca", "Não foi possível salvar os filtros e a ordenação. "
+                "As configurações existentes foram preservadas.", parent=self.win,
+            )

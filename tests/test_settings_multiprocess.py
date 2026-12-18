@@ -172,3 +172,49 @@ def test_unlock_failure_does_not_mask_update_outcome(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match='original failure'):
         settings.update_settings(fail, str(path))
+
+
+def test_waiting_for_the_lock_can_be_canceled_and_times_out(tmp_path, monkeypatch):
+    from tradutor_pgn import settings
+    path = tmp_path / 'settings.json'
+    asked = []
+
+    def cancel():
+        asked.append(True)
+        return len(asked) >= 3
+
+    with settings._settings_lock_handle(path):
+        with pytest.raises(settings.SettingsLockCanceled):
+            with settings._settings_lock_handle(path, should_cancel=cancel):
+                pass
+        assert len(asked) == 3
+        monkeypatch.setattr(settings, 'SETTINGS_LOCK_TIMEOUT_SECONDS', 0.05)
+        with pytest.raises(TimeoutError, match='outro processo'):
+            with settings._settings_lock_handle(path):
+                pass
+    entered = []
+    with settings._settings_lock_handle(path, should_cancel=lambda: False):
+        entered.append(True)
+    assert entered == [True]
+
+
+def test_unexpected_lock_error_is_raised_without_retrying(tmp_path, monkeypatch):
+    import errno
+    from tradutor_pgn import settings
+    attempts = []
+
+    def refuse(*args):
+        attempts.append(args)
+        raise OSError(errno.EINVAL, 'falha inesperada')
+
+    if os.name == 'nt':
+        import msvcrt
+        monkeypatch.setattr(msvcrt, 'locking', refuse)
+    else:
+        import fcntl
+        monkeypatch.setattr(fcntl, 'flock', refuse)
+    with pytest.raises(OSError) as raised:
+        with settings._settings_lock_handle(tmp_path / 'settings.json'):
+            pass
+    assert type(raised.value) is OSError and raised.value.errno == errno.EINVAL
+    assert len(attempts) == 1

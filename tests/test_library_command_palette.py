@@ -82,3 +82,46 @@ def test_palette_offers_old_staging_and_individual_filter_resets():
         setattr(library, field, SimpleNamespace(get=lambda: "selecionado"))
         assert command_palette.run_library_command(library, command) is None
     assert calls == ["inspect_staging", "clear_source_filter", "clear_target_filter", "clear_provider_filter"]
+
+
+def test_library_reasons_follow_loading_paging_and_busy_state():
+    library, calls = make_library()
+
+    def reasons():
+        return {item.id: item.reason for item in command_palette.library_commands(library) if item.reason}
+
+    idle = {
+        "cancel_loading": "Nenhuma leitura ativa para cancelar.",
+        "cancel_integrity": "Nenhuma verificação individual ativa para cancelar.",
+        "cancel_progress": "Nenhuma consulta de progresso ativa para cancelar.",
+        "clear_source": "O filtro de origem já inclui todos.",
+        "clear_target": "O filtro de destino já inclui todos.",
+        "clear_provider": "O filtro de motor já inclui todos.",
+    }
+    assert reasons() == idle
+    library.page_index = 2
+    assert reasons() == {**idle, "next": "Já está na última página.", "last": "Já está na última página."}
+    library.page_index, library.page_count = 0, 1
+    edge = {"previous": "Já está na primeira página.", "first": "Já está na primeira página.",
+            "next": "Já está na última página.", "last": "Já está na última página."}
+    assert reasons() == {**idle, **edge}
+    busy = "Aguarde a operação em andamento."
+    for flag in ("verifying", "_batch_verifying", "loading_progress"):
+        setattr(library, flag, True)
+        expected = {**idle, **edge, "verify": busy, "staging_recover": busy, "staging_quarantine": busy}
+        if flag == "verifying":
+            del expected["cancel_integrity"]
+        if flag == "loading_progress":
+            del expected["cancel_progress"]
+        assert reasons() == expected
+        setattr(library, flag, False)
+    library.loading = True
+    waiting = "Aguarde a leitura da biblioteca."
+    expected = {**idle, "refresh": waiting, "previous": waiting, "next": waiting, "first": waiting,
+                "last": waiting, "verify": busy, "staging_recover": busy, "staging_quarantine": busy}
+    del expected["cancel_loading"]
+    assert reasons() == expected
+    library.loading = False
+    library._filtered_bundles = lambda: []
+    assert reasons()["verify"] == "Nenhum pacote corresponde aos filtros."
+    assert calls == []

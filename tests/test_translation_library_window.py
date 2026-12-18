@@ -614,6 +614,7 @@ class LibraryWindowTests(GuiTestCase):
         self.wait_loaded(window)
         self.assertEqual(len(window.visible_bundles), 20)
         self.assertIn("1 de 3", window.page_label.cget("text"))
+        self.assertEqual(window.status_label.cget("text"), "45 pacote(s) encontrado(s).")
         window.next_page()
         self.assertEqual(window.visible_bundles[0].directory.name, "Livro-020")
         window.next_page()
@@ -863,3 +864,240 @@ class LibraryWindowTests(GuiTestCase):
                 self.root.update()
                 time.sleep(0.01)
         self.assertEqual(opened, [link])
+
+    def _card_summary(self, card):
+        import customtkinter as ctk
+        children = card.winfo_children()
+        labels = [child.cget("text") for child in children if isinstance(child, ctk.CTkLabel)]
+        rows = [[button.cget("text") for button in frame.winfo_children()]
+                for frame in children if isinstance(frame, ctk.CTkFrame)]
+        loose = [child.cget("text") for child in children if isinstance(child, ctk.CTkButton)]
+        return labels, rows, loose
+
+    def test_cards_show_metadata_and_only_the_actions_each_status_allows(self):
+        full = LibraryBundle(self.base / "cheio", "ready", target_language="pt", provider="motor",
+                             created_at="2026-11-14T10:00:00+00:00", failed_comments=0)
+        legacy = LibraryBundle(self.base / "legado", "legacy", source_language="en", target_language="pt")
+        bare = LibraryBundle(self.base / "vazio", "invalid", source_language="en", provider="")
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [full, legacy, bare],
+                                          review_resolver=lambda _path: None, on_review=lambda _link: None,
+                                          progress_resolver=lambda _path: None, regenerator=lambda _path, _task: None)
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        cards = window.cards.winfo_children()
+        self.assertEqual(self._card_summary(cards[0]), (
+            ["cheio", "Pacote com manifesto  •  auto → pt  •  motor  •  2026-11-14  •  Falhas na geração: 0"],
+            [["Abrir pasta", "Original", "Traduzido", "Verificar integridade"],
+             ["Revisar pendentes", "Consultar progresso", "Copiar resumo"]],
+            ["Regerar PGN"]))
+        self.assertEqual(self._card_summary(cards[1]), (
+            ["legado", "Pacote anterior, sem manifesto  •  en → pt"],
+            [["Abrir pasta", "Original", "Traduzido"], ["Revisar pendentes", "Copiar resumo"]],
+            ["Regerar PGN"]))
+        self.assertEqual(self._card_summary(cards[2]), (["vazio", "Manifesto inválido"], [["Abrir pasta"]], []))
+        self.assertEqual(window.active_filters_label.cget("text"), "Filtros: 0")
+        self.assertEqual(window.status_label.cget("text"), "3 pacote(s) encontrado(s).")
+        window.query.set("  ")
+        self.assertEqual(window.active_filters_label.cget("text"), "Filtros: 0")
+        window.status_filter.set("Com manifesto")
+        window.query.set("cheio")
+        self.assertEqual(window.active_filters_label.cget("text"), "Filtros: 2")
+        self.assertEqual(window.status_label.cget("text"), "1 pacote(s) encontrado(s).")
+        plain = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [full, legacy],
+                                         review_resolver=lambda _path: None)
+        self.addCleanup(plain.close)
+        self.wait_loaded(plain)
+        cards = plain.cards.winfo_children()
+        self.assertEqual(self._card_summary(cards[0])[1:], (
+            [["Abrir pasta", "Original", "Traduzido", "Verificar integridade"], ["Copiar resumo"]], []))
+        self.assertEqual(self._card_summary(cards[1])[1:], (
+            [["Abrir pasta", "Original", "Traduzido"], ["Copiar resumo"]], []))
+
+    def test_facets_list_unknown_values_once_and_sort_without_case(self):
+        items = [LibraryBundle(self.base / "a", "ready", source_language="xx", target_language="pt", provider="Beta"),
+                 LibraryBundle(self.base / "b", "ready", source_language=None, target_language="pt", provider="alfa"),
+                 LibraryBundle(self.base / "c", "ready", source_language="en", target_language="pt", provider=None)]
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: items)
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        from tradutor_pgn.app_config import LANGUAGE_NAMES
+        self.assertEqual(window._source_options, {
+            "Origem: Todos": None, "Origem: Não informado": "",
+            f"Origem: {LANGUAGE_NAMES['en']} (en)": "en", "Origem: xx (xx)": "xx"})
+        self.assertEqual(window._target_options, {"Destino: Todos": None, f"Destino: {LANGUAGE_NAMES['pt']} (pt)": "pt"})
+        self.assertEqual(window._provider_options, {"Motor: Todos": None, "Motor: Não informado": "",
+                                                    "Motor: [alfa]": "alfa", "Motor: [Beta]": "Beta"})
+        self.assertEqual(list(window._provider_options),
+                         ["Motor: Todos", "Motor: Não informado", "Motor: [alfa]", "Motor: [Beta]"])
+        self.assertEqual(window.provider_menu.cget("values"), list(window._provider_options))
+        window.provider_filter.set("Motor: [Beta]")
+        window.source_filter.set("Origem: xx (xx)")
+        window.items = items[1:]
+        window._refresh_facets()
+        self.assertEqual(window.provider_filter.get(), "Motor: Todos")
+        self.assertEqual(window.source_filter.get(), "Origem: Todos")
+
+    def test_progress_poll_reports_each_result_status(self):
+        from tradutor_pgn.translation_library_links import ReviewProgress
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        cases = (
+            (None, False, "não foi possível consultar o progresso."),
+            (ReviewProgress("ready", 4, 3, 1), False, "3 de 4 comentários distintos verificados (75%); 1 pendentes."),
+            (ReviewProgress("ready", 4, 3, 1), True, "consulta de progresso cancelada."),
+            (ReviewProgress("canceled"), False, "consulta de progresso cancelada."),
+            (ReviewProgress("compatible"), False, "sem vínculo confiável neste banco para consultar progresso."),
+            (ReviewProgress("unlinked"), False, "sem vínculo confiável neste banco para consultar progresso."),
+            (ReviewProgress("ambiguous"), False, "sem vínculo confiável neste banco para consultar progresso."),
+            (ReviewProgress("integrity"), False, "integridade do pacote não confirmada."),
+            (ReviewProgress("no_occurrences"), False, "sem ocorrências registradas para este arquivo e idioma."),
+            (ReviewProgress("outro"), False, "não foi possível consultar o progresso."),
+        )
+        for result, canceled, message in cases:
+            with self.subTest(result=result, canceled=canceled):
+                window.loading_progress = True
+                window.cancel_integrity_button.configure(text="Cancelar consulta", state="normal")
+                window._progress_cancel.clear()
+                if canceled:
+                    window._progress_cancel.set()
+                window._progress_results.put(("livro", result))
+                window._poll_progress()
+                self.assertEqual(window.status_label.cget("text"), f"livro: {message}")
+                self.assertFalse(window.loading_progress)
+                self.assertEqual(window.cancel_integrity_button.cget("text"), "Cancelar verificação")
+                self.assertEqual(window.cancel_integrity_button.cget("state"), "disabled")
+                self.assertEqual(window.progress_detail_label.cget("text"), "")
+        window._progress_results.put(("livro", ReviewProgress("ready", 4, 1, 3, 1, 0, 2)))
+        window._poll_progress()
+        self.assertEqual(window.progress_detail_label.cget("text"),
+                         "Subconjuntos dos pendentes — dúvida: 1; rejeitados: 0; com alerta QA: 2; "
+                         "sem alerta QA: 1. As categorias podem se sobrepor.")
+
+    def test_integrity_poll_reports_each_result_status(self):
+        from tradutor_pgn.translation_library import IntegrityResult
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        cases = (
+            (None, False, "não pôde ser verificado"),
+            (IntegrityResult("verified"), True, "verificação cancelada"),
+            (IntegrityResult("canceled"), False, "verificação cancelada"),
+            (IntegrityResult("unavailable"), False, "não pôde ser verificado"),
+            (IntegrityResult("changed"), False, "mudou durante a verificação; tente novamente"),
+            (IntegrityResult("verified"), False, "original e traduzido correspondem ao manifesto"),
+            (IntegrityResult("mismatch", False, False), False, "divergência no arquivo original e traduzido"),
+            (IntegrityResult("mismatch", True, False), False, "divergência no arquivo traduzido"),
+            (IntegrityResult("mismatch", False, None), False, "divergência no arquivo original"),
+            (IntegrityResult("outro"), False, "não pôde ser verificado"),
+        )
+        for result, canceled, message in cases:
+            with self.subTest(result=result, canceled=canceled):
+                window.verifying = True
+                window.cancel_integrity_button.configure(state="normal")
+                window._integrity_cancel.clear()
+                if canceled:
+                    window._integrity_cancel.set()
+                window._verify_results.put(("livro", result))
+                window._poll_integrity()
+                self.assertEqual(window.status_label.cget("text"), f"livro: {message}.")
+                self.assertFalse(window.verifying)
+                self.assertEqual(window.cancel_integrity_button.cget("state"), "disabled")
+
+    def test_review_poll_reports_each_resolution_status(self):
+        from tradutor_pgn.translation_library_links import ReviewLink, ReviewResolution
+        opened = []
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [],
+                                          review_resolver=lambda _path: None, on_review=opened.append)
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        link = ReviewLink("obra.pgn", "en", "pt")
+        cases = (
+            (None, "Não foi possível localizar a revisão."),
+            (ReviewResolution("ready", None), "Não foi possível localizar a revisão."),
+            (ReviewResolution("compatible", None), "Não foi possível localizar a revisão."),
+            (ReviewResolution("integrity"), "Não foi possível confirmar a integridade do pacote para revisão."),
+            (ReviewResolution("unlinked"), "Este pacote não possui vínculo de revisão neste banco."),
+            (ReviewResolution("no_occurrences"), "Não há ocorrências registradas para este arquivo e idioma."),
+            (ReviewResolution("ambiguous"), "Há várias obras ou pares compatíveis; não é possível escolher automaticamente."),
+            (ReviewResolution("ready", link), "Abrindo revisão dos comentários pendentes."),
+        )
+        for result, message in cases:
+            with self.subTest(result=result):
+                window.resolving_review = True
+                window._review_results.put(result)
+                window._poll_review()
+                self.assertEqual(window.status_label.cget("text"), message)
+                self.assertFalse(window.resolving_review)
+        self.assertEqual(opened, [link])
+        for accepted, message in ((False, "Revisão compatível não aberta."),
+                                  (True, "Abrindo revisão compatível dos comentários pendentes.")):
+            window._review_results.put(ReviewResolution("compatible", link))
+            with patch("tradutor_pgn.translation_library_window.messagebox.askyesno", return_value=accepted) as ask:
+                window._poll_review()
+            self.assertEqual(window.status_label.cget("text"), message)
+            self.assertIn("en → pt", ask.call_args.args[1])
+        self.assertEqual(opened, [link, link])
+
+    def test_regenerate_reports_each_result_status(self):
+        from tradutor_pgn.regenerate_pgn import RegenerationResult
+        bundle = LibraryBundle(self.base / "livro", "ready")
+        outcome = {}
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [bundle],
+                                          regenerator=lambda _path, _task: outcome["result"])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+
+        def run(_parent, _title, work, on_success=None, **_kwargs):
+            on_success(work(SimpleNamespace(cancelado=lambda: False)))
+
+        missing = ("Não foi possível gerar: 3 comentário(s) distinto(s) não têm tradução salva "
+                   "para este par de idiomas. Conclua as traduções e tente novamente.")
+        cases = (
+            (RegenerationResult("published", translated_path="novo.pgn", link_saved=False), "showinfo",
+             "Novo PGN criado:\nnovo.pgn\n\nA versão anterior foi preservada."
+             "\n\nO vínculo de revisão não pôde ser salvo para o novo pacote."),
+            (RegenerationResult("published", translated_path="novo.pgn", link_saved=True), "showinfo",
+             "Novo PGN criado:\nnovo.pgn\n\nA versão anterior foi preservada."),
+            (RegenerationResult("missing", 3), "showwarning", missing),
+            (RegenerationResult("missing", 3, missing_examples=("a", "b", "c")), "showwarning",
+             missing + "\n\nExemplos:\n• a\n• b\n• c"),
+            (RegenerationResult("missing", 3, missing_examples=("a",)), "showwarning",
+             missing + "\n\nExemplos:\n• a\nOutros comentários não foram exibidos."),
+            (RegenerationResult("unsupported", unsupported=2), "showwarning",
+             "Não foi possível gerar: o original contém 2 comentário(s) no formato ';', "
+             "que ainda não é traduzido pelo programa."),
+            (RegenerationResult("failed"), "showerror",
+             "Não foi possível gravar o novo pacote. Confira o espaço disponível e as permissões; "
+             "a versão anterior foi preservada."),
+            (RegenerationResult("compatible"), "showwarning",
+             "Não foi possível confirmar a integridade ou o vínculo deste pacote com o banco de traduções."),
+            (RegenerationResult("integrity"), "showwarning",
+             "Não foi possível confirmar a integridade ou o vínculo deste pacote com o banco de traduções."),
+        )
+        for result, kind, message in cases:
+            with self.subTest(result=result):
+                outcome["result"] = result
+                with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+                     patch("tradutor_pgn.translation_library_window.messagebox") as boxes, \
+                     patch.object(window, "refresh") as refresh:
+                    window.regenerate(bundle)
+                shown = [call for call in boxes.method_calls]
+                self.assertEqual([(name, args) for name, args, _ in shown], [(kind, ("Regerar PGN", message))])
+                self.assertEqual(refresh.call_count, 1 if result.status == "published" else 0)
+        outcome["result"] = RegenerationResult("canceled")
+        with patch("tradutor_pgn.translation_library_window.run_with_progress", side_effect=run), \
+             patch("tradutor_pgn.translation_library_window.messagebox") as boxes:
+            window.regenerate(bundle)
+        self.assertEqual(boxes.method_calls, [])
+        self.assertEqual(window.status_label.cget("text"), "Geração cancelada.")
+    def test_closing_library_cancels_every_pending_poll(self):
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [])
+        self.wait_loaded(window)
+        names = ("_poll_id", "_verify_poll_id", "_review_poll_id", "_progress_poll_id")
+        for name in names:
+            setattr(window, name, window.win.after(60000, lambda: None))
+        pending = [getattr(window, name) for name in names]
+        window.close()
+        scheduled = self.root.tk.splitlist(self.root.tk.call("after", "info"))
+        self.assertEqual([after_id for after_id in pending if after_id in scheduled], [])

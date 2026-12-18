@@ -23,6 +23,21 @@ from .settings import TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE_CLO
 from .window_utils import bring_window_to_front
 
 
+def _model_option_texts(spec: Any, models: dict[str, str]) -> tuple[str, str]:
+    """O texto do radio de um modelo de linguagem e o que falta para usa-lo."""
+    modelo = models.get(model_setting_key(spec.id), spec.default_model)
+    if spec.kind != "cli":
+        return f"{spec.label} — modelo {modelo}", "sem chave — Configurações"
+    try:
+        programa = executable_name(split_command(models.get(COMMAND_SETTING_KEY, ""), "modelo"))
+    except CommandError:
+        programa = ""
+    if not programa:
+        return spec.label, "sem comando — Configurações"
+    detalhe = f" — {programa}, modelo {modelo}" if modelo else f" — {programa}"
+    return f"{spec.label}{detalhe}", "programa não encontrado"
+
+
 class ProviderChoiceDialog:
     """A janela. `result` e o id escolhido, ou `None` se cancelou."""
 
@@ -99,19 +114,7 @@ class ProviderChoiceDialog:
             ).grid(row=linha, column=1, sticky="w", padx=(10, 0))
         for spec in PROVIDERS.values():
             linha += 1
-            modelo = self.models.get(model_setting_key(spec.id), spec.default_model)
-            if spec.kind == "cli":
-                try:
-                    programa = executable_name(split_command(self.models.get(COMMAND_SETTING_KEY, ""), "modelo"))
-                except CommandError:
-                    programa = ""
-                detalhe = f" — {programa}, modelo {modelo}" if programa and modelo else (
-                    f" — {programa}" if programa else "")
-                texto = f"{spec.label}{detalhe}"
-                falta = "sem comando — Configurações" if not programa else "programa não encontrado"
-            else:
-                texto = f"{spec.label} — modelo {modelo}"
-                falta = "sem chave — Configurações"
+            texto, falta = _model_option_texts(spec, self.models)
             radio = ctk.CTkRadioButton(
                 opcoes,
                 text=texto,

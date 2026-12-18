@@ -5,6 +5,50 @@ import customtkinter as ctk
 from .editor_common import MUTED_TEXT_COLOR, ROW_COLOR, ROW_TEXT_COLOR
 from .writing_types import AssistantStatus
 
+_CATEGORY_LABELS = {"SPELLING": "Ortografia", "VERBAL_AGREEMENT": "Concordância verbal"}
+_MODE_LABELS = {"full": "Completo", "spelling_only": "Somente ortografia", "unavailable": "Indisponível"}
+_SUGGESTION_MESSAGES = {
+    "pending": "Sugestões aguardando seleção.",
+    "loading": "Buscando sugestões…",
+    "partial": "Sugestões parciais; buscando mais…",
+    "timed_out": "Busca encerrada no limite de tempo; tente novamente para repetir a busca.",
+    "unavailable": "Sugestões indisponíveis.",
+    "busy": "Busca ocupada. Tente novamente.",
+    "cancelled": "Busca cancelada.",
+}
+_RETRYABLE_STATES = {"timed_out", "unavailable", "busy", "cancelled"}
+_ISSUE_FREE_ACTIONS = {"settings", "undo_bulk"}
+_REPLACING_ACTIONS = {"apply", "apply_all"}
+
+
+def _category_label(category):
+    return _CATEGORY_LABELS.get(category, "Gramática")
+
+
+def _status_text(status, selected_index, issue_count):
+    mode = "Iniciando" if status.state in {"starting", "restarting"} else _MODE_LABELS[status.mode]
+    position = selected_index + 1 if selected_index is not None else 0
+    return f"{position}/{issue_count} · {mode}"
+
+
+def _shown_suggestion(chosen, suggestions):
+    if chosen in suggestions:
+        return chosen
+    return suggestions[0] if suggestions else "Sem sugestões"
+
+
+def _suggestion_message(state, has_suggestions, has_issue):
+    if state == "complete":
+        return "" if has_suggestions or not has_issue else "Sem sugestões."
+    return _SUGGESTION_MESSAGES[state]
+
+
+def _action_enabled(name, has_callback, has_issue, has_suggestions):
+    enabled = has_callback and (name in _ISSUE_FREE_ACTIONS or has_issue)
+    if name in _REPLACING_ACTIONS:
+        enabled = enabled and has_suggestions
+    return enabled
+
 
 class WritingActionButton(ctk.CTkButton):
     def __init__(self, *args, **kwargs):
@@ -96,55 +140,49 @@ class WritingPanel(ctk.CTkFrame):
             button.destroy()
         self.issue_buttons = []
         for index, issue in enumerate(self.issues):
-            category = {"SPELLING": "Ortografia", "VERBAL_AGREEMENT": "Concordância verbal"}.get(issue.category, "Gramática")
-            button = ctk.CTkButton(self.issue_list, text=f"{index + 1}. {category}: {issue.original}",
+            button = ctk.CTkButton(self.issue_list, text=f"{index + 1}. {_category_label(issue.category)}: {issue.original}",
                                  anchor="w", fg_color=ROW_COLOR, text_color=ROW_TEXT_COLOR,
                                  command=lambda i=index: self.select(i))
             button.grid(row=index, column=0, sticky="ew", pady=2)
             self.issue_buttons.append(button)
-        self.selected_index = next((i for i, issue in enumerate(self.issues)
-                                    if selected and issue.issue_id == selected.issue_id),
-                                   0 if self.issues else None)
+        self.selected_index = self._index_of(selected)
         self._refresh_details()
+
+    def _index_of(self, selected):
+        if selected:
+            for index, issue in enumerate(self.issues):
+                if issue.issue_id == selected.issue_id:
+                    return index
+        return 0 if self.issues else None
 
     def _refresh_details(self):
         issue = self.active_issue
-        mode = {"full": "Completo", "spelling_only": "Somente ortografia", "unavailable": "Indisponível"}[self.status.mode]
-        if self.status.state in {"starting", "restarting"}:
-            mode = "Iniciando"
-        position = self.selected_index + 1 if self.selected_index is not None else 0
-        self.status_label.configure(text=f"{position}/{len(self.issues)} · {mode}")
+        self.status_label.configure(text=_status_text(self.status, self.selected_index, len(self.issues)))
         self.diagnostic_label.configure(text=self.status.diagnostic)
         self.explanation.configure(text=f"{issue.message}\n{issue.explanation}" if issue else "Nenhuma ocorrência ativa.")
         suggestions = list(issue.suggestions) if issue else []
+        self._refresh_suggestions(issue, suggestions)
+        state = issue.suggestions_state if issue else "complete"
+        self.suggestion_status.configure(text=_suggestion_message(state, bool(suggestions), issue is not None))
+        self._refresh_retry(issue is not None and state in _RETRYABLE_STATES)
+        for name, button in self.action_buttons.items():
+            enabled = _action_enabled(name, self.callbacks[name] is not None, issue is not None, bool(suggestions))
+            button.configure(state="normal" if enabled else "disabled")
+        for index, button in enumerate(self.issue_buttons):
+            button.configure(border_width=2 if index == self.selected_index else 0)
+
+    def _refresh_suggestions(self, issue, suggestions):
         chosen = self.suggestions.get() if issue and self._choice_issue_id == issue.issue_id else None
         self.suggestions.configure(values=suggestions or ["Sem sugestões"], state="normal" if suggestions else "disabled")
-        self.suggestions.set(chosen if chosen in suggestions else (suggestions[0] if suggestions else "Sem sugestões"))
+        self.suggestions.set(_shown_suggestion(chosen, suggestions))
         self._choice_issue_id = issue.issue_id if issue else None
-        state = issue.suggestions_state if issue else "complete"
-        messages = {
-            "pending": "Sugestões aguardando seleção.",
-            "loading": "Buscando sugestões…",
-            "partial": "Sugestões parciais; buscando mais…",
-            "timed_out": "Busca encerrada no limite de tempo; tente novamente para repetir a busca.",
-            "unavailable": "Sugestões indisponíveis.",
-            "busy": "Busca ocupada. Tente novamente.",
-            "cancelled": "Busca cancelada.",
-            "complete": "" if suggestions or issue is None else "Sem sugestões.",
-        }
-        self.suggestion_status.configure(text=messages[state])
-        if issue and state in {"timed_out", "unavailable", "busy", "cancelled"}:
+
+    def _refresh_retry(self, retryable):
+        if retryable:
             self.retry_button.grid()
             self.retry_button.configure(state="normal" if self.callbacks["retry_suggestions"] else "disabled")
         else:
             self.retry_button.grid_remove()
-        for name, button in self.action_buttons.items():
-            enabled = self.callbacks[name] is not None and (name in {"settings", "undo_bulk"} or issue is not None)
-            if name in {"apply", "apply_all"}:
-                enabled = enabled and bool(suggestions)
-            button.configure(state="normal" if enabled else "disabled")
-        for index, button in enumerate(self.issue_buttons):
-            button.configure(border_width=2 if index == self.selected_index else 0)
 
     def select(self, index):
         if self.closed or not 0 <= index < len(self.issues):
