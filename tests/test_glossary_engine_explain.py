@@ -126,6 +126,47 @@ def test_cancelled_explanation_does_not_read_rules():
         explain_substitutions("rook", UnexpectedRules(), include_suppressed=True, should_cancel=lambda: True)
 
 
+def test_detailed_report_lists_occurrences_and_every_blocked_candidate():
+    result = explain_substitutions("White rook and rook", [("white rook", "torre branca", 0),
+                                                           ("rook", "torre", 2), ("rook", "castelo")],
+                                   include_suppressed=True)
+    assert [(b.pattern, b.configured_replacement, b.start, b.reason) for b in result.suppressed] == [
+        ("white rook", "torre branca", 0, "prioridade"), ("rook", "castelo", 6, "prioridade"),
+        ("rook", "castelo", 15, "prioridade")]
+    assert glossary_engine.format_explanation(result) == (
+        "'rook' → 'torre' · prioridade 2 · 2 ocorrência(s)\n"
+        "\nOcorrências aplicadas no texto original:\n"
+        "Caracteres 7–10: 'rook' → 'torre'.\n"
+        "Caracteres 16–19: 'rook' → 'torre'.\n"
+        "\nCandidatas bloqueadas por sobreposição no texto original:\n"
+        "'white rook' → 'torre branca' (caracteres 1–10) bloqueada por 'rook' → 'torre': prioridade 2 > 0.\n"
+        "'rook' → 'castelo' (caracteres 7–10) bloqueada por 'rook' → 'torre': prioridade 2 > 0.\n"
+        "'rook' → 'castelo' (caracteres 16–19) bloqueada por 'rook' → 'torre': prioridade 2 > 0.\n"
+        "A análise cobre apenas ocorrências identificadas no texto original.")
+
+
+def test_detailed_report_without_matches_says_nothing_was_applied_or_blocked():
+    result = explain_substitutions("pawn", [("rook", "torre")], include_suppressed=True)
+    assert result == glossary_engine.Explanation("pawn", (), (), False, True)
+    assert glossary_engine.format_explanation(result) == (
+        "Nenhuma regra foi aplicada.\n"
+        "\nOcorrências aplicadas no texto original:\n"
+        "\nCandidatas bloqueadas por sobreposição no texto original:\n"
+        "Nenhuma sobreposição bloqueada foi encontrada.\n"
+        "A análise cobre apenas ocorrências identificadas no texto original.")
+
+
+def test_detailed_report_caps_occurrences_and_blocked_lists_at_ten():
+    result = explain_substitutions(" ".join(["rook"] * 12), [("rook", "torre"), ("rook", "castelo")],
+                                   include_suppressed=True)
+    assert (len(result.matches), len(result.suppressed), result.truncated) == (12, 12, False)
+    report = glossary_engine.format_explanation(result)
+    assert report.count("Caracteres ") == 10 and report.count("bloqueada por") == 10
+    assert "limitada às primeiras 10" in report
+    assert "Lista limitada; outras ocorrências podem existir." in report
+    assert "Caracteres 46–49" in report and "Caracteres 51–54" not in report
+
+
 def test_explanation_can_cancel_during_rule_application():
     checks = iter([False, True])
     with patch("tradutor_pgn.glossario.find_glossary_matches", side_effect=AssertionError("não deve casar")):

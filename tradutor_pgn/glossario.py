@@ -11,6 +11,8 @@ import re
 import shutil
 import sqlite3
 import sys
+from operator import itemgetter
+from typing import NamedTuple
 
 from .app_config import LANGUAGE_NAMES
 from . import backup_retention
@@ -280,11 +282,13 @@ def scope_matches(scope, source_language=None, target_language=None):
         return True
     if target_language is None:
         return True
-    if destino_exigido and destino_exigido != (target_language or ""):
-        return False
-    if origem_exigida and origem_exigida != (source_language or ""):
-        return False
-    return True
+    return (_language_satisfies(destino_exigido, target_language)
+            and _language_satisfies(origem_exigida, source_language))
+
+
+def _language_satisfies(required, language):
+    """Sem exigencia, qualquer idioma serve; com ela, so o idioma exigido."""
+    return not required or required == (language or "")
 
 
 def _entry_scope(item):
@@ -816,29 +820,47 @@ def migrate_legacy_glossary(path=None, catalog_path=None, legacy_db_path=None) -
         # Reject their original spelling before it erases that distinction.
         with open(path, "r", encoding="utf-8") as source:
             raw_items = _read_substitution_assignment(source.read(), path)
-        for position, item in enumerate(raw_items, 1):
-            valid_pair = (
-                isinstance(item, (list, tuple)) and 2 <= len(item) <= 5
-            ) or (
-                isinstance(item, dict) and "original" in item and "replacement" in item
-            )
-            if not valid_pair:
-                raise ValueError(f"Invalid legacy entry at position {position}.")
-        unknown = []
-        for item in raw_items:
-            raw_type = _raw_rule_type(item)
-            if isinstance(item, dict) and not raw_type and item.get("type") not in (None, ""):
-                # A legacy parser prefers rule_type when type is falsy; reject
-                # an invalid falsy type only when no usable fallback was chosen.
-                raw_type = item["type"]
-            text = "" if raw_type is None else str(raw_type).strip()
-            if text and _rule_type_alias(raw_type) is None and text not in unknown:
-                unknown.append(text)
+        _require_legacy_pairs(raw_items)
+        unknown = _unknown_legacy_phases(raw_items)
         if unknown:
             raise ValueError(f"Unknown legacy rule types: {', '.join(map(repr, unknown))}")
         return read_glossary_import(path)
 
     return GlossaryCatalog(catalog_path, path).migrate_legacy(load_entries, legacy_db_path)
+
+
+def _is_legacy_pair(item):
+    return (
+        isinstance(item, (list, tuple)) and 2 <= len(item) <= 5
+    ) or (
+        isinstance(item, dict) and "original" in item and "replacement" in item
+    )
+
+
+def _require_legacy_pairs(raw_items):
+    for position, item in enumerate(raw_items, 1):
+        if not _is_legacy_pair(item):
+            raise ValueError(f"Invalid legacy entry at position {position}.")
+
+
+def _declared_legacy_phase(item):
+    raw_type = _raw_rule_type(item)
+    if isinstance(item, dict) and not raw_type and item.get("type") not in (None, ""):
+        # A legacy parser prefers rule_type when type is falsy; reject
+        # an invalid falsy type only when no usable fallback was chosen.
+        raw_type = item["type"]
+    return raw_type
+
+
+def _unknown_legacy_phases(raw_items):
+    """Grafias de fase que o parser permissivo trocaria por sugestao, sem repetir."""
+    unknown = []
+    for item in raw_items:
+        raw_type = _declared_legacy_phase(item)
+        text = "" if raw_type is None else str(raw_type).strip()
+        if text and _rule_type_alias(raw_type) is None and text not in unknown:
+            unknown.append(text)
+    return unknown
 
 
 def initialize_catalog_glossary() -> MigrationReport:
@@ -867,31 +889,52 @@ def load_glossary_entries(path=None, deduplicate=True, prefer_db=True, db_path=N
         path = _default_substitutions_path()
 
     catalog_path = glossary_catalog_path()
-    if prefer_db and (
-        (_is_default_substitutions_path(path) and os.path.exists(catalog_path))
-        or (db_path is not None and os.path.abspath(db_path) == os.path.abspath(catalog_path))
-    ):
+    if _reads_catalog(path, prefer_db, db_path, catalog_path):
         snapshot = GlossaryCatalog(catalog_path).list_entries()
         entries = [(entry.original_text, entry.replacement_text) for entry in snapshot.entries]
         return _deduplicate_entries(entries) if deduplicate else entries
 
+    index_path = _legacy_index_path(path, prefer_db, db_path)
+    if index_path is not None:
+        entries = _load_from_legacy_index(path, index_path, load_glossary_entries_from_db, deduplicate)
+        if entries is not _INDEX_UNUSABLE:
+            return entries
+
+    return _load_glossary_entries_from_file(path, deduplicate=deduplicate)
+
+
+_INDEX_UNUSABLE = object()
+
+
+def _reads_catalog(path, prefer_db, db_path, catalog_path):
+    """O catalogo V2 responde pelo glossario padrao, ou foi pedido pelo caminho."""
+    return prefer_db and (
+        (_is_default_substitutions_path(path) and os.path.exists(catalog_path))
+        or (db_path is not None and os.path.abspath(db_path) == os.path.abspath(catalog_path))
+    )
+
+
+def _legacy_index_path(path, prefer_db, db_path):
+    """O glossario.db a consultar, ou `None` quando o indice fica de fora."""
     use_db = prefer_db and (
         db_path is not None or _is_default_substitutions_path(path)
     )
-    if use_db and db_path is None:
-        db_path = _default_glossary_db_path()
+    if not use_db:
+        return None
+    return _default_glossary_db_path() if db_path is None else db_path
 
-    if use_db:
-        try:
-            if _glossary_database_needs_sync(path, db_path):
-                rebuild_glossary_database(path, db_path)
-            return load_glossary_entries_from_db(db_path, deduplicate=deduplicate)
-        except Exception as exc:
-            # O indice e derivado: da para seguir pelo arquivo texto. Mas o
-            # usuario precisa saber que o glossario.db esta corrompido.
-            report_glossary_error(f"Erro ao usar glossario.db: {exc}")
 
-    return _load_glossary_entries_from_file(path, deduplicate=deduplicate)
+def _load_from_legacy_index(path, db_path, loader, deduplicate):
+    """O que `loader` le do indice (sincronizado antes); `_INDEX_UNUSABLE` se falhar."""
+    try:
+        if _glossary_database_needs_sync(path, db_path):
+            rebuild_glossary_database(path, db_path)
+        return loader(db_path, deduplicate=deduplicate)
+    except Exception as exc:
+        # O indice e derivado: da para seguir pelo arquivo texto. Mas o
+        # usuario precisa saber que o glossario.db esta corrompido.
+        report_glossary_error(f"Erro ao usar glossario.db: {exc}")
+        return _INDEX_UNUSABLE
 
 
 def load_glossary_entry_details(path=None, deduplicate=True, prefer_db=True, db_path=None):
@@ -904,10 +947,7 @@ def load_glossary_entry_details(path=None, deduplicate=True, prefer_db=True, db_
         path = _default_substitutions_path()
 
     catalog_path = glossary_catalog_path()
-    if prefer_db and (
-        (_is_default_substitutions_path(path) and os.path.exists(catalog_path))
-        or (db_path is not None and os.path.abspath(db_path) == os.path.abspath(catalog_path))
-    ):
+    if _reads_catalog(path, prefer_db, db_path, catalog_path):
         snapshot = GlossaryCatalog(catalog_path).list_entries()
         entries = [
             (entry.original_text, entry.replacement_text, entry.rule_type,
@@ -916,21 +956,11 @@ def load_glossary_entry_details(path=None, deduplicate=True, prefer_db=True, db_
         ]
         return _deduplicate_entries(entries) if deduplicate else entries
 
-    use_db = prefer_db and (
-        db_path is not None or _is_default_substitutions_path(path)
-    )
-    if use_db and db_path is None:
-        db_path = _default_glossary_db_path()
-
-    if use_db:
-        try:
-            if _glossary_database_needs_sync(path, db_path):
-                rebuild_glossary_database(path, db_path)
-            return load_glossary_entry_details_from_db(db_path, deduplicate=deduplicate)
-        except Exception as exc:
-            # O indice e derivado: da para seguir pelo arquivo texto. Mas o
-            # usuario precisa saber que o glossario.db esta corrompido.
-            report_glossary_error(f"Erro ao usar glossario.db: {exc}")
+    index_path = _legacy_index_path(path, prefer_db, db_path)
+    if index_path is not None:
+        entries = _load_from_legacy_index(path, index_path, load_glossary_entry_details_from_db, deduplicate)
+        if entries is not _INDEX_UNUSABLE:
+            return entries
 
     return _load_glossary_entry_details_from_file(path, deduplicate=deduplicate)
 
@@ -942,16 +972,7 @@ def create_glossary_backup(path=None, backup_dir=None, timestamp=None, prune=Tru
 
     catalog = _catalog_for_path(path)
     if catalog is not None:
-        backup_dir = backup_dir or os.path.join(os.path.dirname(catalog.db_path), "backups")
-        os.makedirs(backup_dir, exist_ok=True)
-        timestamp = timestamp or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        target = _unique_path(os.path.join(backup_dir, f"glossario-v2-{timestamp}.db"))
-        result = catalog.backup(target)
-        if prune:
-            backup_retention.prune_backups(
-                backup_dir, "glossario-v2-", ".db", protected=(result.path,) + tuple(protect),
-            )
-        return result.path
+        return _create_catalog_backup(catalog, backup_dir, timestamp, prune, protect)
 
     if not os.path.exists(path):
         return None
@@ -979,6 +1000,19 @@ def create_glossary_backup(path=None, backup_dir=None, timestamp=None, prune=Tru
         )
 
     return backup_path
+
+
+def _create_catalog_backup(catalog, backup_dir, timestamp, prune, protect):
+    backup_dir = backup_dir or os.path.join(os.path.dirname(catalog.db_path), "backups")
+    os.makedirs(backup_dir, exist_ok=True)
+    timestamp = timestamp or datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    target = _unique_path(os.path.join(backup_dir, f"glossario-v2-{timestamp}.db"))
+    result = catalog.backup(target)
+    if prune:
+        backup_retention.prune_backups(
+            backup_dir, "glossario-v2-", ".db", protected=(result.path,) + tuple(protect),
+        )
+    return result.path
 
 
 def save_glossary_entries(
@@ -1059,46 +1093,64 @@ def validate_glossary_entry(
     valida repetidamente sobre o mesmo glossario deve monta-lo uma vez e
     reaproveitar. Sem ele, o indice e montado a partir de `existing_entries`.
     """
-    warnings = []
     orig = "" if orig is None else str(orig)
     new = "" if new is None else str(new)
     rule_type = _normalize_rule_type(rule_type)
 
+    warnings = _text_warnings(orig, new, rule_type) + _scope_warnings(scope)
+
+    if existing_lookup is None and existing_entries is not None:
+        existing_lookup = build_glossary_lookup(existing_entries)
+
+    if existing_lookup is not None:
+        rival = _lookup_rival_warning(existing_lookup, orig, new, rule_type, scope, current_index)
+        if rival is not None:
+            warnings.append(rival)
+
+    return warnings
+
+
+def _has_line_break(*texts):
+    return any("\n" in text or "\r" in text for text in texts)
+
+
+def _text_warnings(orig, new, rule_type):
+    warnings = []
     if not orig.strip():
         warnings.append("Texto original vazio.")
     if not new.strip() and rule_type != GLOSSARY_RULE_CLEANUP:
         warnings.append("Texto de substituição vazio.")
     if orig == new and orig:
         warnings.append("Texto original igual à substituição.")
-    if "\n" in orig or "\r" in orig or "\n" in new or "\r" in new:
+    if _has_line_break(orig, new):
         warnings.append("Entradas não podem conter quebras de linha.")
+    return warnings
 
+
+def _scope_warnings(scope):
     # Um escopo com idioma desconhecido nao casa par nenhum: a regra fica muda.
     # E o pior tipo de erro para uma regra de glossario, porque ela continua na
     # lista com cara de valida.
-    for codigo in scope_languages(scope):
-        if codigo and codigo not in LANGUAGE_NAMES:
-            warnings.append(f"Idioma de escopo desconhecido: {codigo!r}.")
+    return [
+        f"Idioma de escopo desconhecido: {codigo!r}."
+        for codigo in scope_languages(scope)
+        if codigo and codigo not in LANGUAGE_NAMES
+    ]
 
-    if existing_lookup is None and existing_entries is not None:
-        existing_lookup = build_glossary_lookup(existing_entries)
 
-    if existing_lookup is not None:
-        # Mesma ordem do laço original: vence a primeira entrada de mesmo
-        # `orig`, seja ela duplicata exata ou conflito.
-        original, replacement, phase, canonical_scope = canonical_identity((orig, new, rule_type, 0, scope))
-        for existing_new, index in existing_lookup.get((original, phase, canonical_scope), ()):
-            if current_index is not None and index == current_index:
-                continue
-            if replacement == existing_new:
-                warnings.append("Entrada duplicada.")
-            elif orig:
-                warnings.append("Mesmo original com substituição diferente.")
-            else:
-                continue
-            break
-
-    return warnings
+def _lookup_rival_warning(existing_lookup, orig, new, rule_type, scope, current_index):
+    """Aviso da primeira entrada de mesma identidade, fora a propria; ou `None`."""
+    # Mesma ordem do laço original: vence a primeira entrada de mesmo
+    # `orig`, seja ela duplicata exata ou conflito.
+    original, replacement, phase, canonical_scope = canonical_identity((orig, new, rule_type, 0, scope))
+    for existing_new, index in existing_lookup.get((original, phase, canonical_scope), ()):
+        if current_index is not None and index == current_index:
+            continue
+        if replacement == existing_new:
+            return "Entrada duplicada."
+        if orig:
+            return "Mesmo original com substituição diferente."
+    return None
 
 
 # Os conjuntos de regras que o programa de fato carrega juntos. Duas regras de
@@ -1213,131 +1265,152 @@ def glossary_conflicts(entries):
 
     Os indices sao posicoes na lista recebida, para casarem com as do editor.
     """
-    indices_by_key = {}
-    rule_types = []
-    replacements = []
-    patterns = []
-    scopes = []
-    rules = []
-    for index, entry in enumerate(entries):
-        orig, new = glossary_entry_pair(entry)
-        patterns.append(orig)
-        rule_types.append(glossary_entry_type(entry))
-        replacements.append(new)
-        scopes.append(glossary_entry_scope(entry))
-        rules.append(_as_rule(entry))
-        if orig:
-            indices_by_key.setdefault(orig.casefold(), []).append(index)
-
-    def ordem_de_disputa(members):
-        """Os membros na ordem em que disputam o texto — perguntando a producao.
-
-        Os dois passos sao os mesmos dela, e nao uma imitacao: `_as_rule` e a
-        conversao que `filter_glossary_entries_by_type` faz ao carregar o
-        glossario, e `_specificity_order` e o criterio que
-        `order_rules_by_specificity` usa para aplicar. Aqui nao ha uma segunda
-        leitura do que "prioridade e ordem do arquivo" significam — se houvesse,
-        ela poderia divergir e a janela anunciaria um vencedor que o texto nunca
-        recebe.
-
-        As posicoes passadas sao as **do contexto**, ja filtrado por tipo, que e
-        a forma como a lista chega na aplicacao. Filtrar preserva a ordem
-        relativa, entao a ordem entre estes membros e a mesma que sairia da
-        lista inteira.
-        """
-        return [
-            members[position]
-            for position in _specificity_order([rules[index] for index in members])
-        ]
-
-    def perdedores_do_contexto(ordenados):
-        """`{indice: vencedora}` para os membros que perdem ALGO neste contexto.
-
-        Uma regra sombreada cuja vencedora produz exatamente o que ela queria e
-        redundancia, nao conflito — ver o docstring da funcao.
-        """
-        perdas = {}
-        for posicao, index in enumerate(ordenados):
-            for anterior in ordenados[:posicao]:
-                if not scopes_overlap(scopes[anterior], scopes[index]):
-                    continue
-                if not _rule_subsumes(patterns[anterior], patterns[index]):
-                    continue
-                produzido = case_adjusted_replacement(
-                    patterns[index], replacements[anterior]
-                )
-                if produzido != replacements[index]:
-                    perdas[index] = anterior
-                break
-        return perdas
-
+    columns, indices_by_key = _rule_columns(entries)
     conflicts = {}
     for indices in indices_by_key.values():
         if len(indices) < 2:
             continue
-
-        avaliados = []
-        disputing = set()
-        for key, label, context_types in GLOSSARY_RULE_CONTEXTS:
-            members = [index for index in indices if rule_types[index] in context_types]
-            if not members:
-                continue
-            ordenados = ordem_de_disputa(members)
-            perdas = perdedores_do_contexto(ordenados)
-            avaliados.append((key, label, members, perdas))
-            for perdedor, vencedora in perdas.items():
-                disputing.add(perdedor)
-                disputing.add(vencedora)
-
-        if not disputing:
-            continue
-
+        avaliados, disputing = _evaluate_rule_contexts(indices, columns)
         for index in sorted(disputing):
-            contextos = [
-                {
-                    "key": key,
-                    "label": label,
-                    "members": members,
-                    "winner": perdas.get(index, index),
-                    "disputed": bool(perdas),
-                }
-                for key, label, members, perdas in avaliados
-                if index in members
-            ]
-            # `group` e o que "Manter esta" remove, e ele NAO e o conjunto dos
-            # que estao em disputa: e o dos que casam o mesmo texto nos
-            # contextos onde ha disputa. A diferenca aparece com uma duplicata
-            # exata ao lado — ela nao e conflito (a vencedora produz o mesmo que
-            # ela queria), mas continua engolindo quem vem depois. Deixando-a
-            # fora, "Manter esta" removeria a concorrente anunciada e a regra
-            # escolhida continuaria morta, agora sem nada na tela explicando.
-            #
-            # Segue restrito aos contextos em disputa: uma regra de limpeza com
-            # o mesmo padrao nunca competiu com uma de sugestao, e apaga-la
-            # seria levar junto quem nao estava na briga.
-            group = sorted(
-                {
-                    membro
-                    for context in contextos
-                    if context["disputed"]
-                    for membro in context["members"]
-                    # So quem de fato cruza com esta regra: remover uma de outro
-                    # destino nao a faria vencer, e apagaria a decisao que valia
-                    # numa execucao que nem estava em disputa.
-                    if scopes_overlap(scopes[membro], scopes[index])
-                }
-                or {index}
-            )
-            conflicts[index] = {
-                "pattern": patterns[index],
-                "group": group,
-                "contexts": contextos,
-            }
+            conflicts[index] = _group_conflict_info(index, avaliados, columns)
 
     _add_contained_pattern_conflicts(
-        conflicts, patterns, replacements, rule_types, scopes, rules
+        conflicts, columns.patterns, columns.replacements, columns.rule_types,
+        columns.scopes, columns.rules,
     )
     return conflicts
+
+
+class _RuleColumns(NamedTuple):
+    """Uma lista por atributo das entradas, alinhadas pelo indice da entrada."""
+
+    patterns: list
+    replacements: list
+    rule_types: list
+    scopes: list
+    rules: list
+
+
+def _rule_columns(entries):
+    """As colunas das entradas e os indices agrupados pelo padrao em `casefold`."""
+    indices_by_key = {}
+    columns = _RuleColumns([], [], [], [], [])
+    for index, entry in enumerate(entries):
+        orig, new = glossary_entry_pair(entry)
+        columns.patterns.append(orig)
+        columns.rule_types.append(glossary_entry_type(entry))
+        columns.replacements.append(new)
+        columns.scopes.append(glossary_entry_scope(entry))
+        columns.rules.append(_as_rule(entry))
+        if orig:
+            indices_by_key.setdefault(orig.casefold(), []).append(index)
+    return columns, indices_by_key
+
+
+def _dispute_order(members, rules):
+    """Os membros na ordem em que disputam o texto — perguntando a producao.
+
+    Os dois passos sao os mesmos dela, e nao uma imitacao: `_as_rule` e a
+    conversao que `filter_glossary_entries_by_type` faz ao carregar o
+    glossario, e `_specificity_order` e o criterio que
+    `order_rules_by_specificity` usa para aplicar. Aqui nao ha uma segunda
+    leitura do que "prioridade e ordem do arquivo" significam — se houvesse,
+    ela poderia divergir e a janela anunciaria um vencedor que o texto nunca
+    recebe.
+
+    As posicoes passadas sao as **do contexto**, ja filtrado por tipo, que e
+    a forma como a lista chega na aplicacao. Filtrar preserva a ordem
+    relativa, entao a ordem entre estes membros e a mesma que sairia da
+    lista inteira.
+    """
+    return [
+        members[position]
+        for position in _specificity_order([rules[index] for index in members])
+    ]
+
+
+def _context_losers(ordenados, columns):
+    """`{indice: vencedora}` para os membros que perdem ALGO neste contexto.
+
+    Uma regra sombreada cuja vencedora produz exatamente o que ela queria e
+    redundancia, nao conflito — ver o docstring de `glossary_conflicts`.
+    """
+    patterns, replacements, scopes = columns.patterns, columns.replacements, columns.scopes
+    perdas = {}
+    for posicao, index in enumerate(ordenados):
+        for anterior in ordenados[:posicao]:
+            if not scopes_overlap(scopes[anterior], scopes[index]):
+                continue
+            if not _rule_subsumes(patterns[anterior], patterns[index]):
+                continue
+            produzido = case_adjusted_replacement(
+                patterns[index], replacements[anterior]
+            )
+            if produzido != replacements[index]:
+                perdas[index] = anterior
+            break
+    return perdas
+
+
+def _evaluate_rule_contexts(indices, columns):
+    """`(contexto, rotulo, membros, perdas)` de cada contexto que carrega o grupo,
+    e o conjunto de indices que disputam algo em algum deles."""
+    avaliados = []
+    disputing = set()
+    for key, label, context_types in GLOSSARY_RULE_CONTEXTS:
+        members = [index for index in indices if columns.rule_types[index] in context_types]
+        if not members:
+            continue
+        perdas = _context_losers(_dispute_order(members, columns.rules), columns)
+        avaliados.append((key, label, members, perdas))
+        for perdedor, vencedora in perdas.items():
+            disputing.add(perdedor)
+            disputing.add(vencedora)
+    return avaliados, disputing
+
+
+def _group_conflict_info(index, avaliados, columns):
+    scopes = columns.scopes
+    contextos = [
+        {
+            "key": key,
+            "label": label,
+            "members": members,
+            "winner": perdas.get(index, index),
+            "disputed": bool(perdas),
+        }
+        for key, label, members, perdas in avaliados
+        if index in members
+    ]
+    # `group` e o que "Manter esta" remove, e ele NAO e o conjunto dos
+    # que estao em disputa: e o dos que casam o mesmo texto nos
+    # contextos onde ha disputa. A diferenca aparece com uma duplicata
+    # exata ao lado — ela nao e conflito (a vencedora produz o mesmo que
+    # ela queria), mas continua engolindo quem vem depois. Deixando-a
+    # fora, "Manter esta" removeria a concorrente anunciada e a regra
+    # escolhida continuaria morta, agora sem nada na tela explicando.
+    #
+    # Segue restrito aos contextos em disputa: uma regra de limpeza com
+    # o mesmo padrao nunca competiu com uma de sugestao, e apaga-la
+    # seria levar junto quem nao estava na briga.
+    group = sorted(
+        {
+            membro
+            for context in contextos
+            if context["disputed"]
+            for membro in context["members"]
+            # So quem de fato cruza com esta regra: remover uma de outro
+            # destino nao a faria vencer, e apagaria a decisao que valia
+            # numa execucao que nem estava em disputa.
+            if scopes_overlap(scopes[membro], scopes[index])
+        }
+        or {index}
+    )
+    return {
+        "pattern": columns.patterns[index],
+        "group": group,
+        "contexts": contextos,
+    }
 
 
 def _add_contained_pattern_conflicts(conflicts, patterns, replacements, rule_types, scopes, rules):
@@ -1357,57 +1430,18 @@ def _add_contained_pattern_conflicts(conflicts, patterns, replacements, rule_typ
     para todos os outros textos. A saida e "Priorizar esta", que poe a longa
     acima dela. Tambem so a perdedora e marcada — a curta continua valendo.
     """
-    levels = {}
-    for index, pattern in enumerate(patterns):
-        if pattern:
-            levels.setdefault(rule_priority(rules[index]), []).append(index)
+    levels = _indices_by_priority(patterns, rules)
     if len(levels) < 2:
         return
 
-    folded = [pattern.casefold() for pattern in patterns]
-    shadowers = {}
-    ordered_levels = sorted(levels)
-    for low_position, low in enumerate(ordered_levels):
-        higher = [index for level in ordered_levels[low_position + 1:] for index in levels[level]]
-        for long_index in levels[low]:
-            for short_index in higher:
-                if (len(patterns[short_index]) >= len(patterns[long_index])
-                        or folded[short_index] not in folded[long_index]
-                        or not scopes_overlap(scopes[short_index], scopes[long_index])):
-                    continue
-                if find_glossary_matches(patterns[long_index], patterns[short_index]):
-                    shadowers.setdefault(long_index, []).append(short_index)
-
+    shadowers = _contained_shadowers(levels, patterns, scopes)
     for long_index, candidates in shadowers.items():
         own = case_adjusted_replacement(patterns[long_index], replacements[long_index])
         info = conflicts.get(long_index)
         existing = {context["key"]: context for context in info["contexts"]} if info else {}
-        contexts = []
-        lost = False
-        for key, label, context_types in GLOSSARY_RULE_CONTEXTS:
-            if rule_types[long_index] not in context_types:
-                continue
-            context = dict(existing.get(key) or {
-                "key": key, "label": label, "members": [long_index],
-                "winner": long_index, "disputed": False,
-            })
-            rivals = [index for index in candidates if rule_types[index] in context_types]
-            if rivals and context["winner"] == long_index:
-                members = sorted(rivals + [long_index])
-                order = [members[position]
-                         for position in _specificity_order([rules[index] for index in members])]
-                produced = apply_all_substitutions(
-                    patterns[long_index], [rules[index] for index in order],
-                    order_by_specificity=False,
-                )
-                if produced != own:
-                    winner = next(index for index in order
-                                  if find_glossary_matches(patterns[long_index], patterns[index]))
-                    context["members"] = sorted(set(context["members"]) | {winner})
-                    context["winner"] = winner
-                    context["disputed"] = True
-                    lost = True
-            contexts.append(context)
+        contexts, lost = _contained_contexts(
+            long_index, candidates, own, existing, patterns, rule_types, rules
+        )
         if not lost:
             continue
         conflicts[long_index] = {
@@ -1415,6 +1449,72 @@ def _add_contained_pattern_conflicts(conflicts, patterns, replacements, rule_typ
             "group": info["group"] if info else [long_index],
             "contexts": contexts,
         }
+
+
+def _indices_by_priority(patterns, rules):
+    levels = {}
+    for index, pattern in enumerate(patterns):
+        if pattern:
+            levels.setdefault(rule_priority(rules[index]), []).append(index)
+    return levels
+
+
+def _may_contain(patterns, folded, scopes, short_index, long_index):
+    """A curta cabe dentro da longa e as duas valem em algum par em comum."""
+    return (len(patterns[short_index]) < len(patterns[long_index])
+            and folded[short_index] in folded[long_index]
+            and scopes_overlap(scopes[short_index], scopes[long_index]))
+
+
+def _contained_shadowers(levels, patterns, scopes):
+    """`{longa: [curtas]}`: regras de prioridade maior que casam dentro da longa."""
+    folded = [pattern.casefold() for pattern in patterns]
+    shadowers = {}
+    ordered_levels = sorted(levels)
+    for low_position, low in enumerate(ordered_levels):
+        higher = [index for level in ordered_levels[low_position + 1:] for index in levels[level]]
+        for long_index in levels[low]:
+            for short_index in higher:
+                if (_may_contain(patterns, folded, scopes, short_index, long_index)
+                        and find_glossary_matches(patterns[long_index], patterns[short_index])):
+                    shadowers.setdefault(long_index, []).append(short_index)
+    return shadowers
+
+
+def _contained_winner(long_index, rivals, own, patterns, rules):
+    """A curta que consome a longa neste contexto, ou `None` se a longa nao perde nada."""
+    order = _dispute_order(sorted(rivals + [long_index]), rules)
+    produced = apply_all_substitutions(
+        patterns[long_index], [rules[index] for index in order],
+        order_by_specificity=False,
+    )
+    if produced == own:
+        return None
+    return next(index for index in order
+                if find_glossary_matches(patterns[long_index], patterns[index]))
+
+
+def _contained_contexts(long_index, candidates, own, existing, patterns, rule_types, rules):
+    """Os contextos que carregam a regra longa, e se ela perde em algum deles."""
+    contexts = []
+    lost = False
+    for key, label, context_types in GLOSSARY_RULE_CONTEXTS:
+        if rule_types[long_index] not in context_types:
+            continue
+        context = dict(existing.get(key) or {
+            "key": key, "label": label, "members": [long_index],
+            "winner": long_index, "disputed": False,
+        })
+        rivals = [index for index in candidates if rule_types[index] in context_types]
+        winner = (_contained_winner(long_index, rivals, own, patterns, rules)
+                  if rivals and context["winner"] == long_index else None)
+        if winner is not None:
+            context["members"] = sorted(set(context["members"]) | {winner})
+            context["winner"] = winner
+            context["disputed"] = True
+            lost = True
+        contexts.append(context)
+    return contexts, lost
 
 
 def describe_glossary_conflict(entries, index, conflicts=None):
@@ -1800,52 +1900,15 @@ def read_glossary_csv(csv_path, *, strict=False):
         if reader.fieldnames is None:
             return []
 
-        normalized_fields = {
-            (field or "").strip().lower(): field
-            for field in reader.fieldnames
-        }
+        normalized_fields = _normalized_csv_headers(reader.fieldnames)
         # O CSV de REVISAO de um livro traduzido (`Livro.pt.revisao.csv`):
         # `errado,certo,original,vezes,pares,motivo`. A regra e `errado ->
         # certo`, as duas em portugues; `original` ali e o trecho em INGLES
         # de onde o erro veio, e nao o lado "de" da regra — por isso as duas
         # colunas da revisao ganham de `original` quando aparecem juntas.
         revisao = "errado" in normalized_fields and "certo" in normalized_fields
-        original_field = (
-            (normalized_fields["errado"] if revisao else None)
-            or normalized_fields.get("original")
-            or normalized_fields.get("orig")
-            or normalized_fields.get("texto encontrado")
-        )
-        replacement_field = (
-            (normalized_fields["certo"] if revisao else None)
-            or normalized_fields.get("replacement")
-            or normalized_fields.get("new")
-            or normalized_fields.get("substituicao")
-            or normalized_fields.get("substituição")
-            or normalized_fields.get("substituir por")
-        )
-        type_field = (
-            normalized_fields.get("type")
-            or normalized_fields.get("rule_type")
-            or normalized_fields.get("tipo")
-        )
-        # Sem coluna de prioridade toda regra entra com a padrao. Um CSV de
-        # antes desta versao — ou montado a mao numa planilha com tres colunas —
-        # continua importavel, que e o que o formato tem de garantir.
-        priority_field = (
-            normalized_fields.get("priority")
-            or normalized_fields.get("prioridade")
-        )
-        # Idem para o escopo: um CSV de antes desta versao importa com escopo
-        # vazio, isto e, valendo para todo par — como as regras dele sempre
-        # valeram.
-        scope_field = (
-            normalized_fields.get("lang")
-            or normalized_fields.get("scope")
-            or normalized_fields.get("idioma")
-            or normalized_fields.get("escopo")
-        )
-        if not original_field or not replacement_field:
+        columns = _csv_rule_columns(normalized_fields, revisao)
+        if not columns.original or not columns.replacement:
             raise ValueError(
                 "CSV precisa conter colunas original e replacement "
                 "(ou errado e certo, do CSV de revisão)."
@@ -1854,28 +1917,84 @@ def read_glossary_csv(csv_path, *, strict=False):
         # (`.pt.revisao.csv`). Sem ele a regra valeria para todo par, e um
         # `e Ganha -> e ganham` nao tem o que fazer numa traducao para o italiano.
         escopo_padrao = None
-        if revisao and not scope_field:
-            nome = os.path.basename(csv_path).lower()
-            achado = re.search(r"\.([a-z]{2,3}(?:-[a-z]{2})?)\.revis[aã]o\.csv$", nome)
-            escopo_padrao = achado.group(1) if achado else None
+        if revisao and not columns.scope:
+            escopo_padrao = _review_csv_scope(csv_path)
 
-        rows = []
-        for row in reader:
-            rows.append(
-                (
-                    (row.get(original_field) or "").strip(),
-                    (row.get(replacement_field) or "").strip(),
-                    (row.get(type_field) if type_field else None) if strict else
-                    _normalize_rule_type(row.get(type_field) if type_field else None),
-                    (row.get(priority_field) if priority_field else None) if strict else normalize_glossary_priority(
-                        row.get(priority_field) if priority_field else None
-                    ),
-                    normalize_glossary_scope(
-                        row.get(scope_field) if scope_field else escopo_padrao
-                    ),
-                )
-            )
-        return rows
+        return [_csv_row_entry(row, columns, strict, escopo_padrao) for row in reader]
+
+
+_CSV_ORIGINAL_HEADERS = ("original", "orig", "texto encontrado")
+_CSV_REPLACEMENT_HEADERS = ("replacement", "new", "substituicao", "substituição", "substituir por")
+_CSV_TYPE_HEADERS = ("type", "rule_type", "tipo")
+# Sem coluna de prioridade toda regra entra com a padrao. Um CSV de
+# antes desta versao — ou montado a mao numa planilha com tres colunas —
+# continua importavel, que e o que o formato tem de garantir.
+_CSV_PRIORITY_HEADERS = ("priority", "prioridade")
+# Idem para o escopo: um CSV de antes desta versao importa com escopo
+# vazio, isto e, valendo para todo par — como as regras dele sempre
+# valeram.
+_CSV_SCOPE_HEADERS = ("lang", "scope", "idioma", "escopo")
+
+
+class _CsvRuleColumns(NamedTuple):
+    """O nome real de cada coluna no CSV, ou um valor falso se ela falta."""
+
+    original: object
+    replacement: object
+    rule_type: object
+    priority: object
+    scope: object
+
+
+def _normalized_csv_headers(fieldnames):
+    """Cabecalho em minusculas e sem espacos nas pontas -> nome real da coluna."""
+    return {
+        (field or "").strip().lower(): field
+        for field in fieldnames
+    }
+
+
+def _first_csv_header(normalized_fields, headers):
+    """A primeira coluna presente, na ordem de preferencia de `headers`."""
+    found = None
+    for header in headers:
+        found = normalized_fields.get(header)
+        if found:
+            break
+    return found
+
+
+def _csv_rule_columns(normalized_fields, revisao):
+    return _CsvRuleColumns(
+        (normalized_fields["errado"] if revisao else None)
+        or _first_csv_header(normalized_fields, _CSV_ORIGINAL_HEADERS),
+        (normalized_fields["certo"] if revisao else None)
+        or _first_csv_header(normalized_fields, _CSV_REPLACEMENT_HEADERS),
+        _first_csv_header(normalized_fields, _CSV_TYPE_HEADERS),
+        _first_csv_header(normalized_fields, _CSV_PRIORITY_HEADERS),
+        _first_csv_header(normalized_fields, _CSV_SCOPE_HEADERS),
+    )
+
+
+def _review_csv_scope(csv_path):
+    """O idioma escrito no nome do CSV de revisao (`Livro.pt.revisao.csv`), ou `None`."""
+    nome = os.path.basename(csv_path).lower()
+    achado = re.search(r"\.([a-z]{2,3}(?:-[a-z]{2})?)\.revis[aã]o\.csv$", nome)
+    return achado.group(1) if achado else None
+
+
+def _csv_row_entry(row, columns, strict, escopo_padrao):
+    rule_type = row.get(columns.rule_type) if columns.rule_type else None
+    priority = row.get(columns.priority) if columns.priority else None
+    return (
+        (row.get(columns.original) or "").strip(),
+        (row.get(columns.replacement) or "").strip(),
+        rule_type if strict else _normalize_rule_type(rule_type),
+        priority if strict else normalize_glossary_priority(priority),
+        normalize_glossary_scope(
+            row.get(columns.scope) if columns.scope else escopo_padrao
+        ),
+    )
 
 
 def read_glossary_import(path):
@@ -1924,6 +2043,27 @@ def _catalog_import_analysis(catalog, source_entries):
     }
 
 
+def _replacements_by_group(identities):
+    """`(original, fase, escopo) -> {substituicoes}` das identidades dadas."""
+    grouped = {}
+    for orig, new, phase, scope in identities:
+        grouped.setdefault((orig, phase, scope), set()).add(new)
+    return grouped
+
+
+def _csv_row_rejection(orig, new, rule_type, pair, existing_pairs, inserted_pairs):
+    """A contagem onde a linha cai quando nao entra (`invalid`, `duplicates`), ou `None`."""
+    if not orig or (not new and rule_type != GLOSSARY_RULE_CLEANUP):
+        return "invalid"
+    if pair in existing_pairs or pair in inserted_pairs:
+        return "duplicates"
+    return None
+
+
+def _conflicts_with_group(replacements_by_original, group, new):
+    return group in replacements_by_original and new not in replacements_by_original[group]
+
+
 def analyze_glossary_csv_import(path, csv_path, allow_conflicts=False):
     """Analisa um CSV antes de importar para o glossário persistente."""
     catalog = _catalog_for_path(path)
@@ -1931,9 +2071,7 @@ def analyze_glossary_csv_import(path, csv_path, allow_conflicts=False):
         return _catalog_import_analysis(catalog, read_glossary_import(csv_path))
     existing = load_glossary_entry_details(path, deduplicate=False)
     existing_pairs = {canonical_identity(entry) for entry in existing}
-    replacements_by_original = {}
-    for orig, new, phase, scope in existing_pairs:
-        replacements_by_original.setdefault((orig, phase, scope), set()).add(new)
+    replacements_by_original = _replacements_by_group(existing_pairs)
 
     stats = {
         "total_rows": 0,
@@ -1960,20 +2098,15 @@ def analyze_glossary_csv_import(path, csv_path, allow_conflicts=False):
         # `validate_glossary_entry`, e ate agora os dois discordavam: exportar o
         # glossario e reimporta-lo **descartava as regras de delecao**, em
         # silencio, porque aqui elas caiam em `invalid` (garantia S14).
-        if not orig or (not new and rule_type != GLOSSARY_RULE_CLEANUP):
-            stats["invalid"] += 1
-            stats["skipped"] += 1
-            continue
-
         pair = canonical_identity(row_entry)
-        if pair in existing_pairs or pair in inserted_pairs:
-            stats["duplicates"] += 1
+        rejection = _csv_row_rejection(orig, new, rule_type, pair, existing_pairs, inserted_pairs)
+        if rejection is not None:
+            stats[rejection] += 1
             stats["skipped"] += 1
             continue
 
         group = (orig, rule_type, glossary_entry_scope(row_entry))
-        has_conflict = group in replacements_by_original and new not in replacements_by_original[group]
-        if has_conflict:
+        if _conflicts_with_group(replacements_by_original, group, new):
             stats["conflicts"] += 1
             if not allow_conflicts:
                 stats["skipped"] += 1
@@ -2155,6 +2288,11 @@ def find_glossary_matches(text, orig):
         if orig not in search_text:
             return []
 
+    return _scan_glossary_matches(text, orig)
+
+
+def _scan_glossary_matches(text, orig):
+    """Os casamentos de fato, pela regex, depois que o pre-filtro deixou passar."""
     pattern = _compiled_glossary_pattern(orig)
     matches = []
     position = 0
@@ -2181,9 +2319,11 @@ def case_adjusted_replacement(matched_text, replacement):
         return replacement
 
     letters = [char for char in matched_text if char.isalpha()]
-    if letters and all(char.isupper() for char in letters):
+    if not letters:
+        return replacement
+    if all(char.isupper() for char in letters):
         return replacement.upper()
-    if letters and letters[0].isupper():
+    if letters[0].isupper():
         return replacement[:1].upper() + replacement[1:]
     return replacement
 
@@ -2782,41 +2922,70 @@ def apply_all_substitutions(
         return text
 
     if _on_match is None:
-        # O caminho de produção não precisa conservar offsets da explicação.
-        # Evitar metadados por trecho mantém a passagem de corpus volumosos leve.
-        segments = [(text or "", False)]
-        for rule_index, rule in enumerate(rules):
-            if _check_cancel is not None and rule_index % 128 == 0:
-                _check_cancel()
-            orig, new = rule[0], rule[1]
-            if not orig:
-                continue
-            updated = []
-            for chunk, frozen in segments:
-                if frozen or not chunk:
-                    updated.append((chunk, frozen))
-                    continue
-                matches = find_glossary_matches(chunk, orig)
-                if not matches:
-                    updated.append((chunk, frozen))
-                    continue
-                last = 0
-                for start, end in matches:
-                    if start > last:
-                        updated.append((chunk[last:start], False))
-                    updated.append((case_adjusted_replacement(chunk[start:end], new), True))
-                    last = end
-                if last < len(chunk):
-                    updated.append((chunk[last:], False))
-            segments = updated
-        return "".join(chunk for chunk, _ in segments)
+        return _apply_freezing(text or "", rules, _check_cancel)
+    return _apply_freezing_with_offsets(text or "", rules, _check_cancel, _on_match)
 
+
+def _freeze_matches(updated, chunk, matches, new):
+    """Acrescenta a `updated` o trecho com cada ocorrencia trocada e congelada."""
+    last = 0
+    for start, end in matches:
+        if start > last:
+            updated.append((chunk[last:start], False))
+        updated.append((case_adjusted_replacement(chunk[start:end], new), True))
+        last = end
+    if last < len(chunk):
+        updated.append((chunk[last:], False))
+
+
+def _apply_freezing(text, rules, check_cancel):
+    # O caminho de produção não precisa conservar offsets da explicação.
+    # Evitar metadados por trecho mantém a passagem de corpus volumosos leve.
+    segments = [(text, False)]
+    for rule_index, rule in enumerate(rules):
+        if check_cancel is not None and rule_index % 128 == 0:
+            check_cancel()
+        orig, new = rule[0], rule[1]
+        if not orig:
+            continue
+        updated = []
+        for chunk, frozen in segments:
+            if frozen or not chunk:
+                updated.append((chunk, frozen))
+                continue
+            matches = find_glossary_matches(chunk, orig)
+            if not matches:
+                updated.append((chunk, frozen))
+                continue
+            _freeze_matches(updated, chunk, matches, new)
+        segments = updated
+    return "".join(map(itemgetter(0), segments))
+
+
+def _freeze_matches_with_offsets(updated, chunk, offset, matches, rule, new, rule_index, on_match):
+    """Como `_freeze_matches`, guardando o deslocamento no texto original e
+    avisando `on_match` de cada troca."""
+    last = 0
+    for start, end in matches:
+        if start > last:
+            updated.append((chunk[last:start], False, offset + last))
+        matched = chunk[start:end]
+        replacement = case_adjusted_replacement(matched, new)
+        if on_match is not None:
+            on_match(rule, matched, replacement, offset + start, offset + end, rule_index)
+        updated.append((replacement, True, offset + start))
+        last = end
+    if last < len(chunk):
+        updated.append((chunk[last:], False, offset + last))
+
+
+def _apply_freezing_with_offsets(text, rules, check_cancel, on_match):
     # O caminho de explicação conserva o deslocamento no texto original.
-    segments = [(text or "", False, 0)]
+    segments = [(text, False, 0)]
 
     for rule_index, rule in enumerate(rules):
-        if _check_cancel is not None and rule_index % 128 == 0:
-            _check_cancel()
+        if check_cancel is not None and rule_index % 128 == 0:
+            check_cancel()
         # Indexado: uma regra priorizada tem tres elementos (ver `_as_rule`).
         orig, new = rule[0], rule[1]
         if not orig:
@@ -2833,22 +3002,11 @@ def apply_all_substitutions(
                 updated.append((chunk, frozen, offset))
                 continue
 
-            last = 0
-            for start, end in matches:
-                if start > last:
-                    updated.append((chunk[last:start], False, offset + last))
-                matched = chunk[start:end]
-                replacement = case_adjusted_replacement(matched, new)
-                if _on_match is not None:
-                    _on_match(rule, matched, replacement, offset + start, offset + end, rule_index)
-                updated.append((replacement, True, offset + start))
-                last = end
-            if last < len(chunk):
-                updated.append((chunk[last:], False, offset + last))
+            _freeze_matches_with_offsets(updated, chunk, offset, matches, rule, new, rule_index, on_match)
 
         segments = updated
 
-    return "".join(chunk for chunk, _, _ in segments)
+    return "".join(map(itemgetter(0), segments))
 
 
 def clean_comment_for_translation(text, cleanup_rules):

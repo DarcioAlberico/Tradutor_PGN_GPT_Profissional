@@ -15,6 +15,8 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+import pytest
+
 from tradutor_pgn import app_paths, glossario, glossary_types
 from tradutor_pgn import glossary_catalog
 from tradutor_pgn.glossary_catalog import (
@@ -1402,3 +1404,172 @@ class GlossaryMirrorResolutionTests(GlossaryCatalogMirrorTests):
         with self.assertRaises(ValueError):
             self.catalog.accept_external_mirror('0' * 64, self.catalog.list_entries().catalog_revision)
         self.assertEqual(self.path.read_text(encoding='utf-8'), 'other')
+
+
+Draft = glossary_catalog.GlossaryEntryDraft
+
+
+@pytest.mark.parametrize(("draft", "expected"), [
+    (Draft(" rook ", " torre "), Draft("rook", "torre", "suggestion", "", 0)),
+    (Draft("rook", "", "LIMPEZA", " en > pt ", " 7 "), Draft("rook", "", "cleanup", "en>pt", 7)),
+    (Draft("rook", "torre", None, "*", None), Draft("rook", "torre", "suggestion", "", 0)),
+    (Draft("rook", "torre", "  ", "pt", ""), Draft("rook", "torre", "suggestion", "pt", 0)),
+    (Draft("rook", "torre", "auto", "", -(2**63)), Draft("rook", "torre", "automatic", "", -(2**63))),
+    (Draft("rook", "torre", "auto", "", 2**63 - 1), Draft("rook", "torre", "automatic", "", 2**63 - 1)),
+])
+def test_entry_draft_validation_normalizes_accepted_values(draft, expected):
+    assert glossary_catalog.validate_entry_draft(draft) == expected
+
+
+@pytest.mark.parametrize(("draft", "message"), [
+    (Draft(1, "torre"), "precisam ser textos"),
+    (Draft("rook", None), "precisam ser textos"),
+    (Draft("rook", "torre", "outra"), "Fase de regra desconhecida: 'outra'"),
+    (Draft("rook", "torre", 3), "Fase de regra desconhecida: 3"),
+    (Draft("  ", "torre", "outra"), "Fase de regra"),
+    (Draft("  ", "torre"), "Texto original vazio"),
+    (Draft("rook", " ", "automatic"), "substituição vazio"),
+    (Draft("rook", " ", "automatic", "xx"), "substituição vazio"),
+    (Draft("rook", "torre", "automatic", "xx"), "Idioma de escopo desconhecido"),
+    (Draft("rook", "torre", "automatic", "en>pt>es"), "Idioma de escopo desconhecido"),
+    (Draft("rook", "torre", "automatic", "xx", "abc"), "Idioma de escopo"),
+    (Draft("rook", "torre", "automatic", "", True), "precisa ser um número inteiro"),
+    (Draft("rook", "torre", "automatic", "", 1.0), "precisa ser um número inteiro"),
+    (Draft("rook", "torre", "automatic", "", "abc"), "precisa ser um número inteiro"),
+    (Draft("rook", "torre", "automatic", "", 2**63), "64 bits"),
+    (Draft("rook", "torre", "automatic", "", -(2**63) - 1), "64 bits"),
+])
+def test_entry_draft_validation_reports_the_first_problem(draft, message):
+    with pytest.raises(ValueError, match=message.replace("(", r"\(")):
+        glossary_catalog.validate_entry_draft(draft)
+
+
+@pytest.fixture
+def bulk_catalog(tmp_path):
+    catalog = glossary_catalog.GlossaryCatalog(str(tmp_path / "catalog.db"))
+    catalog.initialize()
+    for original, replacement in (("rook", "torre"), ("bishop", "bispo"), ("king", "rei")):
+        catalog.add(Draft(original, replacement), catalog.list_entries().catalog_revision)
+    return catalog
+
+
+@pytest.mark.parametrize(("ids", "changes", "message"), [
+    (lambda e: [e[0], e[0]], glossary_catalog.GlossaryEntryChanges(priority=1), "repetidos"),
+    (lambda e: [e[0]], glossary_catalog.GlossaryEntryChanges(original_text="x"), "só permite"),
+    (lambda e: [e[0]], glossary_catalog.GlossaryEntryChanges(replacement_text="x"), "só permite"),
+    (lambda e: [e[0]], glossary_catalog.GlossaryEntryChanges(), "Nenhuma alteração"),
+])
+def test_bulk_update_rejects_bad_requests_before_touching_the_catalog(bulk_catalog, ids, changes, message):
+    before = bulk_catalog.list_entries()
+    with pytest.raises(ValueError, match=message):
+        bulk_catalog.update_many(ids([e.stable_id for e in before.entries]), before.catalog_revision, changes)
+    assert bulk_catalog.list_entries() == before
+
+
+def test_bulk_update_bumps_only_entries_that_really_change(bulk_catalog):
+    before = bulk_catalog.list_entries()
+    rook, bishop, king = before.entries
+    bulk_catalog.update(bishop.stable_id, bishop.revision, glossary_catalog.GlossaryEntryChanges(priority=4))
+    before = bulk_catalog.list_entries()
+    result = bulk_catalog.update_many([rook.stable_id, bishop.stable_id], before.catalog_revision,
+                                      glossary_catalog.GlossaryEntryChanges(priority=4))
+    assert [(e.original_text, e.priority, e.revision) for e in result.snapshot.entries] == [
+        ("rook", 4, 2), ("bishop", 4, 2), ("king", 0, 1)]
+    assert result.snapshot.catalog_revision == before.catalog_revision + 1
+    again = bulk_catalog.update_many([rook.stable_id, bishop.stable_id], result.snapshot.catalog_revision,
+                                     glossary_catalog.GlossaryEntryChanges(priority=4, scope="*"))
+    assert again.snapshot == result.snapshot
+
+
+def test_bulk_update_keeps_unselected_entries_in_the_identity_check(bulk_catalog):
+    before = bulk_catalog.list_entries()
+    rook = before.entries[0]
+    bulk_catalog.add(Draft("rook", "torre", scope="pt"), before.catalog_revision)
+    before = bulk_catalog.list_entries()
+    with pytest.raises(glossary_catalog.GlossaryDuplicateError):
+        bulk_catalog.update_many([rook.stable_id], before.catalog_revision,
+                                 glossary_catalog.GlossaryEntryChanges(scope="pt"))
+    assert bulk_catalog.list_entries() == before
+    result = bulk_catalog.update_many([rook.stable_id], before.catalog_revision,
+                                      glossary_catalog.GlossaryEntryChanges(scope="es"))
+    assert [e.scope for e in result.snapshot.entries] == ["es", "", "", "pt"]
+
+
+@pytest.fixture
+def backed_up(tmp_path):
+    catalog = glossary_catalog.GlossaryCatalog(str(tmp_path / "catalog.db"))
+    catalog.initialize()
+    for original, replacement in (("rook", "torre"), ("bishop", "bispo")):
+        catalog.add(Draft(original, replacement), catalog.list_entries().catalog_revision)
+    backup = tmp_path / "backup.db"
+    catalog.backup(str(backup))
+    return catalog, backup
+
+
+@pytest.mark.parametrize("scope", ["en>pt>es", " pt", ">"])
+def test_backup_with_a_stored_scope_out_of_canonical_form_is_rejected_as_such(backed_up, scope):
+    catalog, backup = backed_up
+    with closing(sqlite3.connect(backup)) as conn, conn:
+        conn.execute("UPDATE glossary_entries SET scope = ? WHERE original_text = 'rook'", (scope,))
+    with pytest.raises(ValueError, match="invalid scope"):
+        catalog.inspect_backup(str(backup))
+
+
+def test_backup_with_a_partial_identity_index_is_rejected(backed_up):
+    catalog, backup = backed_up
+    with closing(sqlite3.connect(backup)) as conn, conn:
+        conn.execute("DROP INDEX idx_glossary_canonical_identity")
+        conn.execute("""CREATE UNIQUE INDEX idx_glossary_canonical_identity
+                        ON glossary_entries(original_text, replacement_text, rule_type, scope)
+                        WHERE priority > 0""")
+    with pytest.raises(ValueError, match="identity indexes"):
+        catalog.inspect_backup(str(backup))
+
+
+def test_restore_preview_reports_an_entry_that_only_moved(backed_up):
+    catalog, backup = backed_up
+    rook, bishop = catalog.list_entries().entries
+    catalog.delete(rook.stable_id, rook.revision)
+    preview = catalog.preview_restore(str(backup))
+    assert [e.stable_id for e in preview.added] == [rook.stable_id]
+    assert preview.removed == ()
+    assert [(old.position, new.position, old.stable_id) for old, new in preview.changed] == [
+        (0, 1, bishop.stable_id)]
+
+
+class GlossaryCatalogMirrorPublicationTests(unittest.TestCase):
+    setUp = GlossaryCatalogMirrorTests.setUp
+    metadata = GlossaryCatalogMirrorTests.metadata
+
+    def migrate(self):
+        self.path.write_text("substituicoes = [('old', 'antigo')]\n", encoding="utf-8")
+        self.catalog.migrate_legacy(lambda: glossario._load_glossary_entry_details_from_file(str(self.path)))
+
+    def test_mirror_bytes_of_our_own_interrupted_publication_are_not_divergent(self):
+        self.migrate()
+        interrupted = b"substituicoes = [('meio', 'caminho')]\n"
+        self.path.write_bytes(interrupted)
+        with closing(self.catalog._connect()) as conn, conn:
+            self.catalog._set_metadata(conn, "mirror_publish_hash", hashlib.sha256(interrupted).hexdigest())
+        result = self.catalog.export_legacy()
+        self.assertFalse(result.mirror_pending)
+        self.assertIsNone(result.warning)
+        self.assertIn("old", self.path.read_text(encoding="utf-8"))
+        self.assertNotIn("mirror_publish_hash", self.metadata())
+
+    def test_edit_made_while_staging_the_mirror_is_preserved(self):
+        self.migrate()
+        real_serialize = glossario._serialize_entries
+        edited = "substituicoes = [('durante', 'preparo')]\n"
+
+        def serialize_while_user_edits(*args, **kwargs):
+            self.path.write_text(edited, encoding="utf-8")
+            return real_serialize(*args, **kwargs)
+
+        with patch.object(glossario, "_serialize_entries", side_effect=serialize_while_user_edits):
+            result = self.catalog.export_legacy()
+        self.assertTrue(result.mirror_pending)
+        self.assertIn("diverg", result.warning.lower())
+        self.assertEqual(self.path.read_text(encoding="utf-8"), edited)
+        self.assertEqual(self.metadata()["mirror_pending"], "1")
+        self.assertEqual(list(self.root.glob(".Substituicoes.txt.*")), [])

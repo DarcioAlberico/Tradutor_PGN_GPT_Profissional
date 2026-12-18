@@ -1,4 +1,6 @@
-﻿from tradutor_pgn.glossary_catalog import GlossaryEntry, ImportReference, ImportRow
+﻿import pytest
+
+from tradutor_pgn.glossary_catalog import GlossaryEntry, ImportReference, ImportRow
 from tradutor_pgn.glossary_import_view import (
     filter_import_rows, format_import_row, page_import_rows, format_import_comparison,
 )
@@ -69,3 +71,14 @@ def test_comparison_shows_prior_row_and_omissions():
     imported, existing = format_import_comparison(row)
     assert "duplicada" in imported
     assert "Entrada anterior 2" in existing and "3 referência(s) não exibidas" in existing
+
+
+def test_import_filter_requires_every_term_and_rejects_unknown_status():
+    rows = make_rows()
+    assert filter_import_rows(rows, query="rook torre") == [rows[1]]
+    assert filter_import_rows(rows, query="rook bispo") == []
+    assert filter_import_rows(rows, query="estranha") == [rows[2]]
+    assert filter_import_rows(rows, query="en>pt") == [rows[0]]
+    assert filter_import_rows(rows) == rows
+    with pytest.raises(ValueError):
+        filter_import_rows(rows, status="todas")

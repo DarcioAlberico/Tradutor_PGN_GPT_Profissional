@@ -23,25 +23,26 @@ def restore_changes(preview):
             [RestoreChange("added", None, entry) for entry in preview.added])
 
 
+def _change_search_fields(change):
+    fields = [STATUS_NAMES[change.kind]]
+    for entry in (change.current, change.backup):
+        if entry is not None:
+            fields.extend((entry.original_text, entry.replacement_text, entry.rule_type,
+                           entry.scope, str(entry.priority), entry.stable_id))
+    return [normalize_search_text(field) for field in fields]
+
+
+def _has_every_term(fields, terms):
+    return all(any(term in field for field in fields) for term in terms)
+
+
 def filter_restore_changes(changes, *, kind="all", query=""):
     if kind not in STATUS_LABELS:
         raise ValueError("Filtro de restauração inválido")
     terms = normalize_search_text(query or "").split()
-    result = []
-    for change in changes:
-        if kind != "all" and change.kind != kind:
-            continue
-        if terms:
-            fields = [STATUS_NAMES[change.kind]]
-            for entry in (change.current, change.backup):
-                if entry is not None:
-                    fields.extend((entry.original_text, entry.replacement_text, entry.rule_type,
-                                   entry.scope, str(entry.priority), entry.stable_id))
-            normalized = [normalize_search_text(field) for field in fields]
-            if not all(any(term in field for field in normalized) for term in terms):
-                continue
-        result.append(change)
-    return result
+    return [change for change in changes
+            if (kind == "all" or change.kind == kind)
+            and (not terms or _has_every_term(_change_search_fields(change), terms))]
 
 
 def page_restore_changes(changes, page, *, page_size=RESTORE_PAGE_SIZE):

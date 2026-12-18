@@ -233,12 +233,51 @@ def canonical_identity(entry: GlossaryEntry | tuple) -> tuple[str, str, str, str
     )
 
 
+def _is_stored_scope(scope: str, known: set) -> bool:
+    """A stored scope is already canonical and names at most two known codes."""
+    codes = scope.split(">") if scope else []
+    return scope == normalize_glossary_scope(scope) and len(codes) <= 2 and all(
+        not code or code in known for code in codes
+    )
+
+
+def _require_stored_phases_and_scopes(rows: Sequence) -> None:
+    """Rows are (original, replacement, phase, scope, ...) as read from the table."""
+    known = set(LANGUAGE_NAMES)
+    for row in rows:
+        if _rule_type_alias(row[2]) != row[2]:
+            raise ValueError("Migrated glossary contains an invalid rule type.")
+        if not _is_stored_scope(row[3], known):
+            raise ValueError("Migrated glossary contains an invalid scope.")
+
+
 def _validated_scope(value) -> str:
     scope = normalize_glossary_scope(value)
     codes = scope.split(">") if scope else []
     if len(codes) > 2 or any(code and code not in LANGUAGE_NAMES for code in codes):
         raise ValueError(f"Idioma de escopo desconhecido: {scope!r}.")
     return scope
+
+
+def _validated_phase(phase) -> str:
+    if phase is not None and (not isinstance(phase, str) or
+                              (phase.strip() and _rule_type_alias(phase) is None)):
+        raise ValueError(f"Fase de regra desconhecida: {phase!r}.")
+    return _normalize_rule_type(phase)
+
+
+def _validated_priority(priority) -> int:
+    if priority is None or priority == "":
+        priority = GLOSSARY_PRIORITY_DEFAULT
+    if isinstance(priority, bool) or not isinstance(priority, (int, str)):
+        raise ValueError("Prioridade precisa ser um número inteiro.")
+    try:
+        priority = int(priority)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("Prioridade precisa ser um número inteiro.") from exc
+    if not -(2**63) <= priority < 2**63:
+        raise ValueError("Prioridade fora do intervalo inteiro de 64 bits.")
+    return priority
 
 
 def validate_entry_draft(draft: GlossaryEntryDraft) -> GlossaryEntryDraft:
@@ -251,28 +290,104 @@ def validate_entry_draft(draft: GlossaryEntryDraft) -> GlossaryEntryDraft:
         raise ValueError("Original e substituição precisam ser textos.")
     original = normalize_glossary_text(draft.original_text)
     replacement = normalize_glossary_text(draft.replacement_text)
-    phase = draft.rule_type
-    if phase is not None and (not isinstance(phase, str) or
-                              (phase.strip() and _rule_type_alias(phase) is None)):
-        raise ValueError(f"Fase de regra desconhecida: {phase!r}.")
-    phase = _normalize_rule_type(phase)
+    phase = _validated_phase(draft.rule_type)
     if not original:
         raise ValueError("Texto original vazio.")
     if not replacement and phase != GLOSSARY_RULE_CLEANUP:
         raise ValueError("Texto de substituição vazio.")
     scope = _validated_scope(draft.scope)
-    priority = draft.priority
-    if priority is None or priority == "":
-        priority = GLOSSARY_PRIORITY_DEFAULT
-    if isinstance(priority, bool) or not isinstance(priority, (int, str)):
-        raise ValueError("Prioridade precisa ser um número inteiro.")
-    try:
-        priority = int(priority)
-    except (ValueError, OverflowError) as exc:
-        raise ValueError("Prioridade precisa ser um número inteiro.") from exc
-    if not -(2**63) <= priority < 2**63:
-        raise ValueError("Prioridade fora do intervalo inteiro de 64 bits.")
+    priority = _validated_priority(draft.priority)
     return GlossaryEntryDraft(original, replacement, phase, scope, priority)
+
+
+_BULK_FIELDS = ("rule_type", "scope", "priority")
+
+
+def _bulk_fields(entry) -> tuple:
+    return (entry.rule_type, entry.scope, entry.priority)
+
+
+def _require_bulk_request(ids: tuple, changes: GlossaryEntryChanges) -> None:
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("Seleção vazia ou com IDs repetidos.")
+    if changes.original_text is not None or changes.replacement_text is not None:
+        raise ValueError("O lote só permite alterar tipo, escopo e prioridade.")
+    if all(getattr(changes, name) is None for name in _BULK_FIELDS):
+        raise ValueError("Nenhuma alteração informada.")
+
+
+def _bulk_candidate(old: GlossaryEntry, changes: GlossaryEntryChanges) -> GlossaryEntryDraft:
+    values = {name: getattr(changes, name) if getattr(changes, name) is not None
+              else getattr(old, name) for name in _BULK_FIELDS}
+    candidate = validate_entry_draft(GlossaryEntryDraft(
+        old.original_text, old.replacement_text, **values))
+    if (old.rule_type == "automatic" or candidate.rule_type == "automatic") and (
+            _bulk_fields(old) != _bulk_fields(candidate)):
+        raise ValueError("Regra automática exige análise individual de impacto.")
+    return candidate
+
+
+def _catalog_import_index(snapshot: CatalogSnapshot) -> tuple[set, dict, dict, dict]:
+    """Identities, replacements per (original, phase, scope) and catalog references."""
+    identities = {canonical_identity(entry) for entry in snapshot.entries}
+    replacements: dict = {}
+    by_group: dict = {}
+    by_identity: dict = {}
+    for entry in snapshot.entries:
+        original, replacement, phase, scope = canonical_identity(entry)
+        reference = ImportReference(entry, "catalog")
+        by_group.setdefault((original, phase, scope), []).append(reference)
+        by_identity.setdefault((original, replacement, phase, scope), []).append(reference)
+    for original, replacement, phase, scope in identities:
+        replacements.setdefault((original, phase, scope), set()).add(replacement)
+    return identities, replacements, by_group, by_identity
+
+
+_RESTORE_COMPARED_FIELDS = ("original_text", "replacement_text", "rule_type", "scope", "priority", "position")
+
+
+def _entries_by_id(snapshot: CatalogSnapshot) -> dict[str, GlossaryEntry]:
+    return {entry.stable_id: entry for entry in snapshot.entries}
+
+
+def _entry_differs(entry: GlossaryEntry, other: GlossaryEntry) -> bool:
+    return any(getattr(entry, field) != getattr(other, field) for field in _RESTORE_COMPARED_FIELDS)
+
+
+def _restore_differences(current: CatalogSnapshot, backup: CatalogSnapshot) -> tuple[tuple, tuple, tuple]:
+    """Added, removed and changed (current, backup) entries, matched by stable_id."""
+    current_by_id = _entries_by_id(current)
+    backup_by_id = _entries_by_id(backup)
+    added = tuple(entry for entry in backup.entries if entry.stable_id not in current_by_id)
+    removed = tuple(entry for entry in current.entries if entry.stable_id not in backup_by_id)
+    changed = tuple((entry, backup_by_id[entry.stable_id]) for entry in current.entries
+                    if entry.stable_id in backup_by_id and _entry_differs(entry, backup_by_id[entry.stable_id]))
+    return added, removed, changed
+
+
+def _restored_revision(snapshot: CatalogSnapshot, backup_snapshot: CatalogSnapshot) -> int:
+    """One past every catalog and entry revision either side has ever handed out."""
+    return max(
+        snapshot.catalog_revision, backup_snapshot.catalog_revision,
+        *(entry.revision for entry in snapshot.entries),
+        *(entry.revision for entry in backup_snapshot.entries),
+    ) + 1
+
+
+def _remove_stage_files(stage: Path, suffixes: tuple[str, ...]) -> None:
+    for suffix in suffixes:
+        Path(str(stage) + suffix).unlink(missing_ok=True)
+
+
+def _require_unique_identities(entries: Sequence[GlossaryEntry], candidates: dict) -> None:
+    identities = set()
+    for entry in entries:
+        candidate = candidates.get(entry.stable_id, entry)
+        identity = (candidate.original_text, candidate.replacement_text,
+                    candidate.rule_type, candidate.scope)
+        if identity in identities:
+            raise GlossaryDuplicateError(identity)
+        identities.add(identity)
 
 
 CATALOG_SCHEMA_VERSION = 1
@@ -300,9 +415,66 @@ _METADATA_SCHEMA = """
     )
 """
 
+_DIVERGENT_MIRROR = "Espelho legado divergente; revisão externa preservada."
+
+
+def _file_sha256(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
 _access_locks: dict[str, threading.RLock] = {}
 _access_guard = threading.Lock()
 _access_depth = threading.local()
+
+
+def _lock_first_byte(handle) -> None:
+    """Try once to lock the sidecar's first byte; OSError while another holds it."""
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_first_byte(handle) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_lockable_byte(handle) -> None:
+    if os.fstat(handle.fileno()).st_size == 0:
+        handle.write(b"\0")
+        handle.flush()
+
+
+def _wait_for_file_lock(handle) -> None:
+    deadline = time.monotonic() + CATALOG_BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            _lock_first_byte(handle)
+            return
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("Glossary catalog is busy.") from exc
+            time.sleep(0.01)
+
+
+def _thread_access_depths() -> dict[str, int]:
+    depths = getattr(_access_depth, "paths", None)
+    if depths is None:
+        depths = _access_depth.paths = {}
+    return depths
 
 
 @contextmanager
@@ -320,36 +492,16 @@ def _catalog_access(db_path: str):
         lock = _access_locks.setdefault(key, threading.RLock())
     if not lock.acquire(timeout=CATALOG_BUSY_TIMEOUT_MS / 1000):
         raise sqlite3.OperationalError("Glossary catalog is busy.")
-    depths = getattr(_access_depth, "paths", None)
-    if depths is None:
-        depths = _access_depth.paths = {}
+    depths = _thread_access_depths()
     depth = depths.get(key, 0)
     handle = None
     locked = False
     try:
         if not depth:
             handle = open(key + ".lock", "a+b")
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            deadline = time.monotonic() + CATALOG_BUSY_TIMEOUT_MS / 1000
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        handle.seek(0)
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise sqlite3.OperationalError("Glossary catalog is busy.") from exc
-                    time.sleep(0.01)
+            _ensure_lockable_byte(handle)
+            _wait_for_file_lock(handle)
+            locked = True
         depths[key] = depth + 1
         yield
     finally:
@@ -360,15 +512,7 @@ def _catalog_access(db_path: str):
         if handle is not None:
             try:
                 if locked:
-                    if os.name == "nt":
-                        import msvcrt
-
-                        handle.seek(0)
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    _unlock_first_byte(handle)
             finally:
                 handle.close()
         lock.release()
@@ -511,15 +655,73 @@ class GlossaryCatalog:
             scope = self._scope_inferred_from_entries(conn)
         self._set_metadata(conn, "default_scope", scope)
 
-    def export_legacy(self, path: str | None = None) -> ExportResult:
-        """Publish the newest committed snapshot without replacing external edits."""
+    def _legacy_export_target(self, path: str | None) -> Path:
         target = Path(path or self.mirror_path or "")
         if not str(target) or target == Path("."):
             raise ValueError("Legacy mirror path is required.")
         # Read, compare and replace the same file.  In particular, following a
         # symlink only for comparison and then replacing the link itself would
         # leave the mirror stale while recording the new contents' hash.
-        target = self._require_separate_file(str(target), allow_mirror=True)
+        return self._require_separate_file(str(target), allow_mirror=True)
+
+    def _pending_mirror_export(
+        self, conn: sqlite3.Connection, target: Path, snapshot: CatalogSnapshot,
+        warning: str, canonical: bool,
+    ) -> ExportResult:
+        if canonical:
+            self._set_metadata(conn, "mirror_pending", "1")
+            self._set_metadata(conn, "mirror_error", warning)
+        return ExportResult(str(target), snapshot.catalog_revision, True, warning)
+
+    def _publish_legacy(
+        self, conn: sqlite3.Connection, target: Path, snapshot: CatalogSnapshot,
+        actual_hash: str | None, canonical: bool,
+    ) -> ExportResult:
+        # Import is local to keep the catalog independent of the legacy parser.
+        from .glossario import _serialize_entries
+
+        entries = [
+            (e.original_text, e.replacement_text, e.rule_type, e.priority, e.scope)
+            for e in snapshot.entries
+        ]
+        contents = _serialize_entries(entries, default_scope=snapshot.default_scope).encode("utf-8")
+        publication_hash = hashlib.sha256(contents).hexdigest()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=target.parent, prefix=f".{target.name}.",
+                delete=False,
+            ) as stage:
+                temporary = Path(stage.name)
+                stage.write(contents)
+                stage.flush()
+                os.fsync(stage.fileno())
+            # Detect an edit made while preparing the temporary file.
+            if _file_sha256(target) != actual_hash:
+                return self._pending_mirror_export(conn, target, snapshot, _DIVERGENT_MIRROR, canonical)
+            if canonical:
+                self._set_metadata(conn, "mirror_publish_hash", publication_hash)
+                self._set_metadata(conn, "mirror_pending", "1")
+                # Keep the stable catalog lock across this commit and
+                # replacement. A crash after replace can then recognize
+                # the exact bytes we intended to publish.
+                conn.commit()
+                conn.execute("BEGIN IMMEDIATE")
+            os.replace(temporary, target)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        if canonical:
+            self._set_metadata(conn, "legacy_mirror_hash", publication_hash)
+            conn.execute("DELETE FROM glossary_metadata WHERE key = 'mirror_publish_hash'")
+            self._set_metadata(conn, "mirror_pending", "0")
+            self._set_metadata(conn, "mirror_error", "")
+        return ExportResult(str(target), snapshot.catalog_revision)
+
+    def export_legacy(self, path: str | None = None) -> ExportResult:
+        """Publish the newest committed snapshot without replacing external edits."""
+        target = self._legacy_export_target(path)
         canonical = self.mirror_path is not None and target.resolve() == Path(self.mirror_path).resolve()
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -529,67 +731,15 @@ class GlossaryCatalog:
             known_hash = self._metadata(conn, "legacy_mirror_hash")
             intended_hash = self._metadata(conn, "mirror_publish_hash")
             try:
-                actual_hash = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else None
+                actual_hash = _file_sha256(target)
                 # A durable intent is evidence of our own interrupted publication,
                 # never a license to accept arbitrary external changes.
                 if canonical and actual_hash != known_hash and actual_hash != intended_hash:
-                    warning = "Espelho legado divergente; revisão externa preservada."
-                    self._set_metadata(conn, "mirror_pending", "1")
-                    self._set_metadata(conn, "mirror_error", warning)
-                    return ExportResult(str(target), snapshot.catalog_revision, True, warning)
-
-                # Import is local to keep the catalog independent of the legacy parser.
-                from .glossario import _serialize_entries
-
-                entries = [
-                    (e.original_text, e.replacement_text, e.rule_type, e.priority, e.scope)
-                    for e in snapshot.entries
-                ]
-                contents = _serialize_entries(entries, default_scope=snapshot.default_scope).encode("utf-8")
-                publication_hash = hashlib.sha256(contents).hexdigest()
-                target.parent.mkdir(parents=True, exist_ok=True)
-                temporary = None
-                try:
-                    with tempfile.NamedTemporaryFile(
-                        mode="wb", dir=target.parent, prefix=f".{target.name}.",
-                        delete=False,
-                    ) as stage:
-                        temporary = Path(stage.name)
-                        stage.write(contents)
-                        stage.flush()
-                        os.fsync(stage.fileno())
-                    # Detect an edit made while preparing the temporary file.
-                    latest_hash = hashlib.sha256(target.read_bytes()).hexdigest() if target.exists() else None
-                    if latest_hash != actual_hash:
-                        warning = "Espelho legado divergente; revisão externa preservada."
-                        if canonical:
-                            self._set_metadata(conn, "mirror_pending", "1")
-                            self._set_metadata(conn, "mirror_error", warning)
-                        return ExportResult(str(target), snapshot.catalog_revision, True, warning)
-                    if canonical:
-                        self._set_metadata(conn, "mirror_publish_hash", publication_hash)
-                        self._set_metadata(conn, "mirror_pending", "1")
-                        # Keep the stable catalog lock across this commit and
-                        # replacement. A crash after replace can then recognize
-                        # the exact bytes we intended to publish.
-                        conn.commit()
-                        conn.execute("BEGIN IMMEDIATE")
-                    os.replace(temporary, target)
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
-                if canonical:
-                    self._set_metadata(conn, "legacy_mirror_hash", publication_hash)
-                    conn.execute("DELETE FROM glossary_metadata WHERE key = 'mirror_publish_hash'")
-                    self._set_metadata(conn, "mirror_pending", "0")
-                    self._set_metadata(conn, "mirror_error", "")
-                return ExportResult(str(target), snapshot.catalog_revision)
+                    return self._pending_mirror_export(conn, target, snapshot, _DIVERGENT_MIRROR, canonical)
+                return self._publish_legacy(conn, target, snapshot, actual_hash, canonical)
             except OSError as exc:
                 warning = f"Espelho legado pendente ({type(exc).__name__})."
-                if canonical:
-                    self._set_metadata(conn, "mirror_pending", "1")
-                    self._set_metadata(conn, "mirror_error", warning)
-                return ExportResult(str(target), snapshot.catalog_revision, True, warning)
+                return self._pending_mirror_export(conn, target, snapshot, warning, canonical)
 
     def accept_external_mirror(
         self, expected_hash: str, expected_catalog_revision: int,
@@ -677,17 +827,7 @@ class GlossaryCatalog:
 
     @staticmethod
     def _preview_import(entries: Sequence[LegacyGlossaryEntry], snapshot: CatalogSnapshot) -> ImportPreview:
-        identities = {canonical_identity(entry) for entry in snapshot.entries}
-        replacements = {}
-        by_group = {}
-        by_identity = {}
-        for entry in snapshot.entries:
-            original, replacement, phase, scope = canonical_identity(entry)
-            reference = ImportReference(entry, "catalog")
-            by_group.setdefault((original, phase, scope), []).append(reference)
-            by_identity.setdefault((original, replacement, phase, scope), []).append(reference)
-        for original, replacement, phase, scope in identities:
-            replacements.setdefault((original, phase, scope), set()).add(replacement)
+        identities, replacements, by_group, by_identity = _catalog_import_index(snapshot)
         rows = []
         for line_number, raw in enumerate(entries, 1):
             source = tuple(raw) if isinstance(raw, (tuple, list)) else (raw,)
@@ -764,9 +904,7 @@ class GlossaryCatalog:
                 original.backup(copied)
 
     @staticmethod
-    def _validate_backup(conn: sqlite3.Connection) -> CatalogSnapshot:
-        if [row[0] for row in conn.execute("PRAGMA integrity_check")] != ["ok"]:
-            raise ValueError("Glossary backup failed SQLite integrity check.")
+    def _require_backup_schema(conn: sqlite3.Connection) -> None:
         # `_` is a wildcard in LIKE.  A predicate such as `NOT LIKE
         # 'sqlite_%'` therefore hides attacker-controlled names like
         # `sqliteErase`; only SQLite's literal reserved prefix is exempt.
@@ -786,6 +924,10 @@ class GlossaryCatalog:
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()[0]
             if normalize_schema(sql) != normalize_schema(expected):
                 raise ValueError("Incompatible glossary backup table schema or constraints.")
+
+    @staticmethod
+    def _unique_entry_indexes(conn: sqlite3.Connection) -> tuple[dict, dict]:
+        """Fields and (field, collation, descending) of each plain unique index."""
         indexes = {}
         index_semantics = {}
         for index in conn.execute("PRAGMA index_list(glossary_entries)"):
@@ -799,6 +941,11 @@ class GlossaryCatalog:
                     for row in conn.execute(f"PRAGMA index_xinfo('{quoted}')")
                     if row[5]
                 )
+        return indexes, index_semantics
+
+    @staticmethod
+    def _require_backup_indexes(conn: sqlite3.Connection) -> None:
+        indexes, index_semantics = GlossaryCatalog._unique_entry_indexes(conn)
         if indexes.get("idx_glossary_canonical_identity") != (
             "original_text", "replacement_text", "rule_type", "scope"
         ) or index_semantics.get("idx_glossary_canonical_identity") != (
@@ -808,12 +955,9 @@ class GlossaryCatalog:
             ("scope", "BINARY", 0),
         ) or ("stable_id",) not in indexes.values():
             raise ValueError("Incompatible glossary backup identity indexes.")
-        if GlossaryCatalog._metadata(conn, "schema_version") != str(CATALOG_SCHEMA_VERSION):
-            raise ValueError("Incompatible glossary backup version.")
-        snapshot = GlossaryCatalog._snapshot(conn)
-        if snapshot.catalog_revision < 1:
-            raise ValueError("Invalid glossary backup catalog revision.")
-        GlossaryCatalog._validate_migration(conn, len(snapshot.entries))
+
+    @staticmethod
+    def _require_backup_entries(conn: sqlite3.Connection, snapshot: CatalogSnapshot) -> None:
         raw_rows = conn.execute("SELECT * FROM glossary_entries ORDER BY position, id").fetchall()
         for raw, entry in zip(raw_rows, snapshot.entries):
             UUID(entry.stable_id)
@@ -824,6 +968,20 @@ class GlossaryCatalog:
                 "original_text", "replacement_text", "rule_type", "scope", "priority",
             )) or not isinstance(raw["revision"], int) or not isinstance(raw["priority"], int):
                 raise ValueError("Invalid glossary backup entry values.")
+
+    @staticmethod
+    def _validate_backup(conn: sqlite3.Connection) -> CatalogSnapshot:
+        if [row[0] for row in conn.execute("PRAGMA integrity_check")] != ["ok"]:
+            raise ValueError("Glossary backup failed SQLite integrity check.")
+        GlossaryCatalog._require_backup_schema(conn)
+        GlossaryCatalog._require_backup_indexes(conn)
+        if GlossaryCatalog._metadata(conn, "schema_version") != str(CATALOG_SCHEMA_VERSION):
+            raise ValueError("Incompatible glossary backup version.")
+        snapshot = GlossaryCatalog._snapshot(conn)
+        if snapshot.catalog_revision < 1:
+            raise ValueError("Invalid glossary backup catalog revision.")
+        GlossaryCatalog._validate_migration(conn, len(snapshot.entries))
+        GlossaryCatalog._require_backup_entries(conn, snapshot)
         scope = snapshot.default_scope
         if scope != _validated_scope(scope):
             raise ValueError("Invalid glossary backup default scope.")
@@ -892,14 +1050,7 @@ class GlossaryCatalog:
                 backup = self._validate_backup(conn)
                 fingerprint = self._restore_fingerprint(conn)
         current = self.list_entries()
-        current_by_id = {entry.stable_id: entry for entry in current.entries}
-        backup_by_id = {entry.stable_id: entry for entry in backup.entries}
-        added = tuple(entry for entry in backup.entries if entry.stable_id not in current_by_id)
-        removed = tuple(entry for entry in current.entries if entry.stable_id not in backup_by_id)
-        fields = ("original_text", "replacement_text", "rule_type", "scope", "priority", "position")
-        changed = tuple((entry, backup_by_id[entry.stable_id]) for entry in current.entries
-                        if entry.stable_id in backup_by_id and
-                        any(getattr(entry, field) != getattr(backup_by_id[entry.stable_id], field) for field in fields))
+        added, removed, changed = _restore_differences(current, backup)
         return RestorePreview(current, backup, added, removed, changed, fingerprint)
 
     def restore(self, backup_path: str, expected_catalog_revision: int, *,
@@ -910,14 +1061,7 @@ class GlossaryCatalog:
         with tempfile.NamedTemporaryFile(dir=target.parent, prefix=f".{target.name}.restore-", delete=False) as temp:
             stage = Path(temp.name)
         try:
-            self._copy_database(str(source), stage)
-            with closing(sqlite3.connect(stage)) as restored:
-                restored.row_factory = sqlite3.Row
-                backup_snapshot = self._validate_backup(restored)
-                if (expected_backup_fingerprint is not None and
-                        self._restore_fingerprint(restored) != expected_backup_fingerprint):
-                    raise ValueError("O backup mudou desde a prévia; faça uma nova comparação.")
-                restored.execute("PRAGMA journal_mode = DELETE")
+            backup_snapshot = self._staged_backup_snapshot(source, stage, expected_backup_fingerprint)
             with _catalog_access(self._access_key):
                 if target.stat().st_nlink > 1:
                     raise ValueError("Cannot restore a glossary catalog with hard-link aliases.")
@@ -926,24 +1070,8 @@ class GlossaryCatalog:
                     self._require_catalog_revision(current, expected_catalog_revision)
                     snapshot = self._snapshot(current)
                     mirror_hash = self._metadata(current, "legacy_mirror_hash")
-                revision = max(
-                    snapshot.catalog_revision, backup_snapshot.catalog_revision,
-                    *(entry.revision for entry in snapshot.entries),
-                    *(entry.revision for entry in backup_snapshot.entries),
-                ) + 1
-                with closing(sqlite3.connect(stage)) as restored, restored:
-                    restored.execute("BEGIN IMMEDIATE")
-                    self._set_metadata(restored, "catalog_revision", str(revision))
-                    self._set_metadata(restored, "default_scope", backup_snapshot.default_scope)
-                    self._set_metadata(restored, "migration_completed", "1")
-                    # All old per-entry tokens must fail, including IDs which
-                    # disappeared after this backup and are now reintroduced.
-                    restored.execute("UPDATE glossary_entries SET revision = ?", (revision,))
-                    restored.execute("DELETE FROM glossary_metadata WHERE key='legacy_mirror_hash'")
-                    if mirror_hash is not None:
-                        self._set_metadata(restored, "legacy_mirror_hash", mirror_hash)
-                    self._set_metadata(restored, "mirror_pending", "1" if self.mirror_path else "0")
-                    self._set_metadata(restored, "mirror_error", "")
+                revision = _restored_revision(snapshot, backup_snapshot)
+                self._stamp_restored_stage(stage, revision, backup_snapshot.default_scope, mirror_hash)
                 with closing(sqlite3.connect(stage)) as restored:
                     restored.row_factory = sqlite3.Row
                     # Revalidate after our revision/metadata mutations so a
@@ -975,8 +1103,38 @@ class GlossaryCatalog:
                 result = self._committed_result(staged_snapshot)
                 return RestoreResult(result.snapshot, result.mirror_pending, result.warning)
         finally:
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                Path(str(stage) + suffix).unlink(missing_ok=True)
+            _remove_stage_files(stage, ("", "-wal", "-shm", "-journal"))
+
+    def _staged_backup_snapshot(
+        self, source: Path, stage: Path, expected_fingerprint: str | None,
+    ) -> CatalogSnapshot:
+        """Copy the backup to the stage, validate it and pin the previewed contents."""
+        self._copy_database(str(source), stage)
+        with closing(sqlite3.connect(stage)) as restored:
+            restored.row_factory = sqlite3.Row
+            backup_snapshot = self._validate_backup(restored)
+            if (expected_fingerprint is not None and
+                    self._restore_fingerprint(restored) != expected_fingerprint):
+                raise ValueError("O backup mudou desde a prévia; faça uma nova comparação.")
+            restored.execute("PRAGMA journal_mode = DELETE")
+        return backup_snapshot
+
+    def _stamp_restored_stage(
+        self, stage: Path, revision: int, default_scope: str, mirror_hash: str | None,
+    ) -> None:
+        with closing(sqlite3.connect(stage)) as restored, restored:
+            restored.execute("BEGIN IMMEDIATE")
+            self._set_metadata(restored, "catalog_revision", str(revision))
+            self._set_metadata(restored, "default_scope", default_scope)
+            self._set_metadata(restored, "migration_completed", "1")
+            # All old per-entry tokens must fail, including IDs which
+            # disappeared after this backup and are now reintroduced.
+            restored.execute("UPDATE glossary_entries SET revision = ?", (revision,))
+            restored.execute("DELETE FROM glossary_metadata WHERE key='legacy_mirror_hash'")
+            if mirror_hash is not None:
+                self._set_metadata(restored, "legacy_mirror_hash", mirror_hash)
+            self._set_metadata(restored, "mirror_pending", "1" if self.mirror_path else "0")
+            self._set_metadata(restored, "mirror_error", "")
 
     @staticmethod
     def _entry(conn: sqlite3.Connection, stable_id: str) -> GlossaryEntry | None:
@@ -1093,12 +1251,7 @@ class GlossaryCatalog:
     ) -> MutationResult:
         """Apply selected metadata changes in one optimistic transaction."""
         ids = tuple(stable_ids)
-        if not ids or len(set(ids)) != len(ids):
-            raise ValueError("Seleção vazia ou com IDs repetidos.")
-        if changes.original_text is not None or changes.replacement_text is not None:
-            raise ValueError("O lote só permite alterar tipo, escopo e prioridade.")
-        if all(getattr(changes, name) is None for name in ("rule_type", "scope", "priority")):
-            raise ValueError("Nenhuma alteração informada.")
+        _require_bulk_request(ids, changes)
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             self._require_catalog_revision(conn, expected_catalog_revision)
@@ -1106,30 +1259,11 @@ class GlossaryCatalog:
             entries = {entry.stable_id: entry for entry in snapshot.entries}
             if any(stable_id not in entries for stable_id in ids):
                 raise ValueError("Uma regra marcada não existe mais.")
-            candidates = {}
-            for stable_id in ids:
-                old = entries[stable_id]
-                values = {name: getattr(changes, name) if getattr(changes, name) is not None
-                          else getattr(old, name) for name in ("rule_type", "scope", "priority")}
-                candidates[stable_id] = validate_entry_draft(GlossaryEntryDraft(
-                    old.original_text, old.replacement_text, **values))
-                candidate = candidates[stable_id]
-                if (old.rule_type == "automatic" or candidate.rule_type == "automatic") and (
-                        old.rule_type, old.scope, old.priority) != (
-                            candidate.rule_type, candidate.scope, candidate.priority):
-                    raise ValueError("Regra automática exige análise individual de impacto.")
-            identities = set()
-            for entry in snapshot.entries:
-                candidate = candidates.get(entry.stable_id, entry)
-                identity = (candidate.original_text, candidate.replacement_text,
-                            candidate.rule_type, candidate.scope)
-                if identity in identities:
-                    raise GlossaryDuplicateError(identity)
-                identities.add(identity)
+            candidates = {stable_id: _bulk_candidate(entries[stable_id], changes) for stable_id in ids}
+            _require_unique_identities(snapshot.entries, candidates)
             changed = False
             for stable_id, draft in candidates.items():
-                old = entries[stable_id]
-                if (old.rule_type, old.scope, old.priority) == (draft.rule_type, draft.scope, draft.priority):
+                if _bulk_fields(entries[stable_id]) == _bulk_fields(draft):
                     continue
                 conn.execute("""UPDATE glossary_entries SET rule_type = ?, scope = ?, priority = ?,
                                 revision = revision + 1, updated_at = CURRENT_TIMESTAMP
@@ -1307,16 +1441,7 @@ class GlossaryCatalog:
             raise ValueError("Migrated glossary count or positions are invalid.")
         if len({tuple(row[:4]) for row in rows}) != expected:
             raise ValueError("Migrated glossary contains duplicate identities.")
-        known = set(LANGUAGE_NAMES)
-        for row in rows:
-            if _rule_type_alias(row[2]) != row[2]:
-                raise ValueError("Migrated glossary contains an invalid rule type.")
-            scope = row[3]
-            codes = scope.split(">") if scope else []
-            if scope != normalize_glossary_scope(scope) or len(codes) > 2 or any(
-                code and code not in known for code in codes
-            ):
-                raise ValueError("Migrated glossary contains an invalid scope.")
+        _require_stored_phases_and_scopes(rows)
 
     def _migration_completed(self) -> bool:
         if not Path(self.db_path).exists():
@@ -1353,59 +1478,20 @@ class GlossaryCatalog:
         if not source.is_file():
             raise FileNotFoundError(f"Legacy glossary text is missing: {source}")
 
-        backup_paths = [self._backup_file(source)]
-        if legacy_db_path is not None and Path(legacy_db_path).exists():
-            backup_paths.append(self._backup_file(Path(legacy_db_path), database=True))
-
+        backup_paths = self._migration_backups(source, legacy_db_path)
         backed_up_text = Path(backup_paths[0]).read_bytes()
         from .glossario import _read_default_scope
 
         default_scope = _validated_scope(_read_default_scope(backed_up_text.decode("utf-8"), str(source)))
         entries, duplicates = self._prepare_legacy(load_entries())
         destination = Path(self.db_path)
-        new_catalog = not destination.exists()
-        if new_catalog:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            stage = destination.with_name(f".{destination.name}.migration-{uuid4().hex}.db")
-            catalog = GlossaryCatalog(str(stage), self.mirror_path)
-        else:
-            stage = None
-            catalog = self
+        stage, catalog = self._migration_target(destination)
         try:
             catalog.initialize()
-            with closing(catalog._connect()) as conn, conn:
-                conn.execute("BEGIN IMMEDIATE")
-                marker = conn.execute(
-                    "SELECT value FROM glossary_metadata WHERE key = 'migration_completed'"
-                ).fetchone()
-                if marker is not None and marker[0] == "1":
-                    return MigrationReport(migrated=False, imported_count=0)
-                if conn.execute("SELECT COUNT(*) FROM glossary_entries").fetchone()[0]:
-                    raise ValueError("Unmarked catalog already contains glossary entries.")
-                for entry in entries:
-                    self._insert_legacy_entry(conn, entry)
-                self._validate_migration(conn, len(entries))
-                if source.read_bytes() != backed_up_text:
-                    raise ValueError("Legacy glossary text changed during migration.")
-                conn.execute(
-                    "INSERT INTO glossary_metadata (key, value) VALUES ('migration_completed', '1')"
-                )
-                self._set_metadata(conn, "legacy_mirror_hash", hashlib.sha256(backed_up_text).hexdigest())
-                self._set_metadata(conn, "default_scope", default_scope)
-                self._set_metadata(conn, "mirror_pending", "1")
-            if stage is not None:
-                with closing(catalog._connect()) as conn:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                with _catalog_access(self._access_key):
-                    if destination.exists():
-                        if self._migration_completed():
-                            return MigrationReport(migrated=False, imported_count=0)
-                        raise FileExistsError(f"Catalog appeared during migration: {destination}")
-                    # The stage is complete and lives beside the destination.
-                    # Atomic replace under the stable sidecar lock works even
-                    # when the filesystem has no hard-link support. The check
-                    # above preserves a concurrent winner.
-                    os.replace(stage, destination)
+            if not self._write_migration(catalog, entries, source, backed_up_text, default_scope):
+                return MigrationReport(migrated=False, imported_count=0)
+            if stage is not None and not self._publish_migration_stage(catalog, stage, destination):
+                return MigrationReport(migrated=False, imported_count=0)
             mirror = self.export_legacy()
             return MigrationReport(
                 True, len(entries), duplicates, tuple(backup_paths),
@@ -1413,5 +1499,61 @@ class GlossaryCatalog:
             )
         finally:
             if stage is not None:
-                for suffix in ("", "-wal", "-shm", ".lock"):
-                    Path(str(stage) + suffix).unlink(missing_ok=True)
+                _remove_stage_files(stage, ("", "-wal", "-shm", ".lock"))
+
+    def _migration_backups(self, source: Path, legacy_db_path: str | None) -> list[str]:
+        backup_paths = [self._backup_file(source)]
+        if legacy_db_path is not None and Path(legacy_db_path).exists():
+            backup_paths.append(self._backup_file(Path(legacy_db_path), database=True))
+        return backup_paths
+
+    def _migration_target(self, destination: Path) -> tuple[Path | None, "GlossaryCatalog"]:
+        """A staged catalog beside a missing destination, or this catalog itself."""
+        if destination.exists():
+            return None, self
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        stage = destination.with_name(f".{destination.name}.migration-{uuid4().hex}.db")
+        return stage, GlossaryCatalog(str(stage), self.mirror_path)
+
+    def _write_migration(
+        self, catalog: "GlossaryCatalog", entries: list[GlossaryEntry], source: Path,
+        backed_up_text: bytes, default_scope: str,
+    ) -> bool:
+        """Insert and mark the migration; False when it was already completed."""
+        with closing(catalog._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            marker = conn.execute(
+                "SELECT value FROM glossary_metadata WHERE key = 'migration_completed'"
+            ).fetchone()
+            if marker is not None and marker[0] == "1":
+                return False
+            if conn.execute("SELECT COUNT(*) FROM glossary_entries").fetchone()[0]:
+                raise ValueError("Unmarked catalog already contains glossary entries.")
+            for entry in entries:
+                self._insert_legacy_entry(conn, entry)
+            self._validate_migration(conn, len(entries))
+            if source.read_bytes() != backed_up_text:
+                raise ValueError("Legacy glossary text changed during migration.")
+            conn.execute(
+                "INSERT INTO glossary_metadata (key, value) VALUES ('migration_completed', '1')"
+            )
+            self._set_metadata(conn, "legacy_mirror_hash", hashlib.sha256(backed_up_text).hexdigest())
+            self._set_metadata(conn, "default_scope", default_scope)
+            self._set_metadata(conn, "mirror_pending", "1")
+        return True
+
+    def _publish_migration_stage(self, catalog: "GlossaryCatalog", stage: Path, destination: Path) -> bool:
+        """Move the staged catalog into place; False when a concurrent migration won."""
+        with closing(catalog._connect()) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with _catalog_access(self._access_key):
+            if destination.exists():
+                if self._migration_completed():
+                    return False
+                raise FileExistsError(f"Catalog appeared during migration: {destination}")
+            # The stage is complete and lives beside the destination.
+            # Atomic replace under the stable sidecar lock works even
+            # when the filesystem has no hard-link support. The check
+            # above preserves a concurrent winner.
+            os.replace(stage, destination)
+        return True

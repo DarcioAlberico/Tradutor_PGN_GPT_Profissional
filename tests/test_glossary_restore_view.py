@@ -1,4 +1,6 @@
-﻿from tradutor_pgn.glossary_catalog import CatalogSnapshot, GlossaryEntry, RestorePreview
+﻿import pytest
+
+from tradutor_pgn.glossary_catalog import CatalogSnapshot, GlossaryEntry, RestorePreview
 from tradutor_pgn.glossary_restore_view import restore_changes, filter_restore_changes, page_restore_changes, format_restore_entry
 
 
@@ -29,3 +31,20 @@ def test_restore_view_escapes_newlines_and_marks_truncated_text():
     assert "a" * 200 not in text
     assert "primeira\\nsegunda" in text
     assert "\n" not in text
+
+
+def test_restore_filter_requires_every_term_on_either_side_and_rejects_unknown_kind():
+    a = GlossaryEntry("a", "rook", "torre")
+    b = GlossaryEntry("b", "bishop", "bispo")
+    c = GlossaryEntry("c", "knight", "cavalo", priority=7)
+    a2 = GlossaryEntry("a", "rook", "castelo")
+    preview = RestorePreview(CatalogSnapshot((a, b), 2), CatalogSnapshot((a2, c), 1),
+                             (c,), (b,), ((a, a2),), "fingerprint")
+    rows = restore_changes(preview)
+    assert filter_restore_changes(rows, query="torre castelo") == [rows[0]]
+    assert filter_restore_changes(rows, query="knight bispo") == []
+    assert filter_restore_changes(rows, query="adicionada 7") == [rows[2]]
+    assert filter_restore_changes(rows, kind="removed", query="b") == [rows[1]]
+    assert filter_restore_changes(rows) == rows
+    with pytest.raises(ValueError):
+        filter_restore_changes(rows, kind="todas")

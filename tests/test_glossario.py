@@ -1144,6 +1144,16 @@ class CatalogFileAdaptersTests(unittest.TestCase):
         self.catalog = glossario.GlossaryCatalog(str(self.db_path), str(self.text))
         glossario.migrate_legacy_glossary(str(self.text), str(self.db_path), str(self.root / "old.db"))
 
+    def test_explicit_catalog_path_is_read_whatever_the_text_path(self):
+        other = self.root / "outro.txt"
+        other.write_text("substituicoes=[('pawn','peao')]\n", encoding="utf-8")
+        self.assertEqual(glossario.load_glossary_entries(str(other), db_path=str(self.db_path)),
+                         [("rook", "torre")])
+        self.assertEqual(
+            glossario.load_glossary_entry_details(str(other), db_path=str(self.db_path)),
+            [("rook", "torre", "suggestion", 0, "pt")],
+        )
+
     def test_v2_csv_preview_preserves_identity_scope_and_invalid_phase(self):
         self.csv.write_text("original,replacement,type,priority,lang\n"
                             "rook,torre,suggestion,9,pt\nrook,torre,cleanup,0,pt\n"
@@ -3934,6 +3944,203 @@ class LegacyMigrationValidationTests(unittest.TestCase):
                     legacy_db_path=str(root / "absent.db"),
                 )
             self.assertFalse(catalog.exists())
+
+
+class GlossaryBranchContractTests(unittest.TestCase):
+    """Ramos das funcoes divididas na reducao de complexidade (sem mudar nada)."""
+
+    def write(self, name, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / name
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_csv_column_aliases_follow_their_precedence(self):
+        path = self.write("g.csv", "orig,original,new,substituir por,tipo,rule_type,prioridade,"
+                                   "escopo,idioma\nA,B,C,D,limpeza,auto,3,es,it\n")
+        self.assertEqual(read_glossary_csv(path), [("B", "C", "automatic", 3, "it")])
+        self.assertEqual(read_glossary_csv(path, strict=True), [("B", "C", "auto", "3", "it")])
+
+    def test_strict_csv_keeps_missing_columns_as_none(self):
+        path = self.write("g.csv", "texto encontrado,substituição\n x , y \n")
+        self.assertEqual(read_glossary_csv(path, strict=True), [("x", "y", None, None, "")])
+        self.assertEqual(read_glossary_csv(path), [("x", "y", "suggestion", 0, "")])
+
+    def test_csv_without_rule_columns_or_rows(self):
+        self.assertEqual(read_glossary_csv(self.write("vazio.csv", "")), [])
+        with self.assertRaisesRegex(ValueError, "colunas original e replacement"):
+            read_glossary_csv(self.write("g.csv", "original,tipo\nrook,auto\n"))
+        with self.assertRaisesRegex(ValueError, "colunas original e replacement"):
+            read_glossary_csv(self.write("g.csv", "errado,original\nrook,auto\n"))
+
+    def test_review_csv_takes_scope_from_column_or_regional_file_name(self):
+        head = "errado,certo,original\n"
+        self.assertEqual(read_glossary_csv(self.write("Livro.pt-br.revisão.csv", head + "a,b,c\n")),
+                         [("a", "b", "suggestion", 0, "pt-br")])
+        self.assertEqual(read_glossary_csv(self.write("Livro.pt.revisao.csv",
+                                                      "errado,certo,escopo\na,b,es\n")),
+                         [("a", "b", "suggestion", 0, "es")])
+        self.assertEqual(read_glossary_csv(self.write("Livro.pt.csv", "original,replacement\na,b\n")),
+                         [("a", "b", "suggestion", 0, "")])
+
+    def test_scope_matches_truth_table(self):
+        casos = [
+            ("", "en", "pt", True), ("pt", None, None, True), ("en>pt", "fr", None, True),
+            ("pt", "en", "pt", True), ("pt", "en", "es", False), ("pt", "en", "", False),
+            ("en>pt", "en", "pt", True), ("en>pt", "fr", "pt", False), ("en>pt", None, "pt", False),
+            ("en>", "en", "es", True), ("en>", "", "es", False), (">pt", None, "pt", True),
+        ]
+        for scope, source, target, esperado in casos:
+            with self.subTest(scope=scope, source=source, target=target):
+                self.assertIs(glossario.scope_matches(scope, source, target), esperado)
+
+    def test_case_adjustment_without_letters_or_replacement(self):
+        self.assertEqual(case_adjusted_replacement("123", "abc"), "abc")
+        self.assertEqual(case_adjusted_replacement("ROOK", ""), "")
+        self.assertEqual(case_adjusted_replacement("", "abc"), "abc")
+        self.assertEqual(case_adjusted_replacement("1-0 R", "torre"), "TORRE")
+        self.assertEqual(case_adjusted_replacement("Rook", "torre"), "Torre")
+
+    def test_validation_reports_each_problem_once_in_order(self):
+        self.assertEqual(
+            glossario.validate_glossary_entry(" ", "a\rb", scope="xx>yy"),
+            ["Texto original vazio.", "Entradas não podem conter quebras de linha.",
+             "Idioma de escopo desconhecido: 'xx'.", "Idioma de escopo desconhecido: 'yy'."],
+        )
+        self.assertEqual(glossario.validate_glossary_entry("a", "a", rule_type="cleanup"),
+                         ["Texto original igual à substituição."])
+        self.assertEqual(glossario.validate_glossary_entry(None, None, rule_type="cleanup"),
+                         ["Texto original vazio."])
+
+    def test_validation_lookup_skips_current_row_and_reports_first_rival(self):
+        entries = [("rook", "torre"), ("rook", "castelo"), ("rook", "torre")]
+        self.assertEqual(glossario.validate_glossary_entry("rook", "torre", entries, current_index=0),
+                         ["Mesmo original com substituição diferente."])
+        self.assertEqual(glossario.validate_glossary_entry("rook", "castelo", entries),
+                         ["Mesmo original com substituição diferente."])
+        self.assertEqual(glossario.validate_glossary_entry("rook", "torre", entries),
+                         ["Entrada duplicada."])
+        self.assertEqual(glossario.validate_glossary_entry("rook", "torre", entries, current_index=5,
+                                                           scope="pt"), [])
+
+    def test_csv_analysis_counts_conflicts_and_accepts_them_on_request(self):
+        glossary = self.write("Substituicoes.txt", "substituicoes = [('rook', 'torre')]\n")
+        csv_path = self.write("in.csv", "original,replacement,type\nrook,castelo,suggestion\n"
+                                        "lixo,,cleanup\n,x,suggestion\npawn,,automatic\n"
+                                        "rook,torre,suggestion\n")
+        recusa = analyze_glossary_csv_import(glossary, csv_path)
+        aceita = analyze_glossary_csv_import(glossary, csv_path, allow_conflicts=True)
+        for stats, inserted in ((recusa, 1), (aceita, 2)):
+            with self.subTest(allow=stats is aceita):
+                self.assertEqual(
+                    {k: stats[k] for k in ("total_rows", "inserted", "duplicates", "conflicts",
+                                           "skipped", "invalid")},
+                    {"total_rows": 5, "inserted": inserted, "duplicates": 1, "conflicts": 1,
+                     "skipped": 5 - inserted, "invalid": 2},
+                )
+        self.assertEqual(aceita["entries"], [("rook", "castelo", "suggestion", 0, ""),
+                                             ("lixo", "", "cleanup", 0, "")])
+
+    def test_text_backup_of_missing_glossary_is_none(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.assertIsNone(glossario.create_glossary_backup(str(Path(tmp.name) / "nada.txt")))
+
+    def test_prefer_db_false_reads_the_text_even_with_an_index_path(self):
+        glossary = self.write("g.txt", "substituicoes = [('rook', 'torre', 'automatic')]\n")
+        with unittest.mock.patch.object(glossario, "_glossary_database_needs_sync",
+                                        side_effect=AssertionError("indice lido")) as sync, \
+                unittest.mock.patch.object(glossario, "report_glossary_error") as report:
+            self.assertEqual(glossario.load_glossary_entries(glossary, prefer_db=False, db_path="x.db"),
+                             [("rook", "torre")])
+            self.assertEqual(
+                glossario.load_glossary_entry_details(glossary, prefer_db=False, db_path="x.db"),
+                [("rook", "torre", "automatic", 0, "")])
+        sync.assert_not_called()
+        report.assert_not_called()
+
+    def test_broken_index_is_reported_and_the_text_is_used(self):
+        glossary = self.write("g.txt", "substituicoes = [('rook', 'torre', 'automatic')]\n")
+        for loader, name, expected in (
+            (glossario.load_glossary_entries, "load_glossary_entries_from_db", [("rook", "torre")]),
+            (glossario.load_glossary_entry_details, "load_glossary_entry_details_from_db",
+             [("rook", "torre", "automatic", 0, "")]),
+        ):
+            with self.subTest(loader=loader.__name__), \
+                    unittest.mock.patch.object(glossario, "_glossary_database_needs_sync", return_value=False), \
+                    unittest.mock.patch.object(glossario, name, side_effect=sqlite3.DatabaseError("quebrado")), \
+                    unittest.mock.patch.object(glossario, "report_glossary_error") as report:
+                self.assertEqual(loader(glossary, db_path="indice.db"), expected)
+                report.assert_called_once_with("Erro ao usar glossario.db: quebrado")
+
+    def test_index_result_is_returned_as_is(self):
+        glossary = self.write("g.txt", "substituicoes = [('rook', 'torre')]\n")
+        with unittest.mock.patch.object(glossario, "_glossary_database_needs_sync", return_value=True), \
+                unittest.mock.patch.object(glossario, "rebuild_glossary_database") as rebuild, \
+                unittest.mock.patch.object(glossario, "load_glossary_entries_from_db",
+                                           return_value=[]) as from_db:
+            self.assertEqual(glossario.load_glossary_entries(glossary, deduplicate=False,
+                                                             db_path="indice.db"), [])
+        rebuild.assert_called_once_with(glossary, "indice.db")
+        from_db.assert_called_once_with("indice.db", deduplicate=False)
+
+    def test_conflict_context_without_dispute_keeps_the_rule_as_its_own_winner(self):
+        conflicts = glossario.glossary_conflicts([("rook", "a", "suggestion"), ("rook", "b", "automatic")])
+        self.assertEqual(
+            [(c["key"], c["members"], c["winner"], c["disputed"]) for c in conflicts[1]["contexts"]],
+            [("automatic", [1], 1, False), ("interactive", [0, 1], 0, True)],
+        )
+
+    def test_contained_rule_conflicts_only_when_it_changes_what_the_long_rule_produces(self):
+        def conflicts(long_new, long_scope="", short_scope=""):
+            return glossario.glossary_conflicts([
+                ("rook pawn", long_new, "suggestion", 0, long_scope),
+                ("rook", "torre", "suggestion", 5, short_scope),
+            ])
+
+        lost = conflicts("torre peao")
+        self.assertEqual(sorted(lost), [0])
+        self.assertEqual([(c["members"], c["winner"]) for c in lost[0]["contexts"]], [([0, 1], 1)])
+        self.assertEqual(conflicts("torre pawn"), {})
+        self.assertEqual(conflicts("torre peao", long_scope="pt", short_scope="es"), {})
+
+    def test_contained_rule_does_not_take_over_a_rule_that_already_lost_its_pattern(self):
+        conflicts = glossario.glossary_conflicts([
+            ("rook pawn", "torre peao", "suggestion", 1, ""),
+            ("rook pawn", "outro", "suggestion", 0, ""),
+            ("rook", "torre", "suggestion", 5, ""),
+        ])
+        self.assertEqual([(c["members"], c["winner"]) for c in conflicts[1]["contexts"]],
+                         [([0, 1], 0)])
+
+    def test_explanation_path_also_freezes_each_replacement(self):
+        seen = []
+        result = glossario.apply_all_substitutions(
+            "rook", [("rook", "torre"), ("torre", "castle")], order_by_specificity=False,
+            _on_match=lambda rule, matched, replacement, *rest: seen.append((matched, replacement)),
+        )
+        self.assertEqual(result, "torre")
+        self.assertEqual(seen, [("rook", "torre")])
+
+    def test_migration_rejects_a_long_legacy_tuple_and_names_each_unknown_phase_once(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        source = root / "Substituicoes.txt"
+        catalog = root / "glossario-v2.db"
+
+        def migrate(text):
+            source.write_text(text, encoding="utf-8")
+            return glossario.migrate_legacy_glossary(
+                path=str(source), catalog_path=str(catalog), legacy_db_path=str(root / "absent.db"),
+            )
+
+        with self.assertRaisesRegex(ValueError, r"^Invalid legacy entry at position 2\.$"):
+            migrate("substituicoes = [('a', 'b'), ('a', 'b', 'automatic', 0, '', 'x')]\n")
+        with self.assertRaisesRegex(ValueError, r"^Unknown legacy rule types: 'zzz', 'yyy'$"):
+            migrate("substituicoes = [('a', 'b', 'zzz'), ('c', 'd', 'yyy'), ('e', 'f', 'zzz')]\n")
+        self.assertFalse(catalog.exists())
 
 
 if __name__ == "__main__":

@@ -12,25 +12,26 @@ def _entry_values(entry):
     return (entry.original_text, entry.replacement_text, entry.rule_type, entry.scope, str(entry.priority))
 
 
+def _row_search_fields(row):
+    values = [ROW_LABELS[row.status], row.message, repr(row.source)]
+    if row.entry is not None:
+        values.extend(_entry_values(row.entry))
+    for reference in row.references:
+        values.extend(_entry_values(reference.entry))
+    return [normalize_search_text(value) for value in values]
+
+
+def _has_every_term(fields, terms):
+    return all(any(term in field for field in fields) for term in terms)
+
+
 def filter_import_rows(rows, *, status="all", query=""):
     if status not in STATUS_LABELS:
         raise ValueError("Filtro de importação inválido")
     terms = normalize_search_text(query or "").split()
-    result = []
-    for row in rows:
-        if status != "all" and row.status != status:
-            continue
-        if terms:
-            values = [ROW_LABELS[row.status], row.message, repr(row.source)]
-            if row.entry is not None:
-                values.extend(_entry_values(row.entry))
-            for reference in row.references:
-                values.extend(_entry_values(reference.entry))
-            fields = [normalize_search_text(value) for value in values]
-            if not all(any(term in field for field in fields) for term in terms):
-                continue
-        result.append(row)
-    return result
+    return [row for row in rows
+            if (status == "all" or row.status == status)
+            and (not terms or _has_every_term(_row_search_fields(row), terms))]
 
 
 def page_import_rows(rows, page, *, page_size=IMPORT_PAGE_SIZE):

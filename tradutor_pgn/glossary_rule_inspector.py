@@ -23,6 +23,32 @@ class RuleImpact:
     explanation: object | None = None
 
 
+def _is_catalog_index(value, size):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < size
+
+
+def _catalog_with_draft(entries, selected_index, draft):
+    after_entries = list(entries)
+    if selected_index is None:
+        after_entries.append(draft)
+    elif _is_catalog_index(selected_index, len(after_entries)):
+        after_entries[selected_index] = draft
+    else:
+        raise ValueError("A seleção do catálogo mudou")
+    return after_entries
+
+
+def _scope_status(scope, source, target):
+    scope_source, scope_target = scope_languages(scope)
+    if not target and (scope_source or scope_target):
+        return "unknown"
+    return "compatible" if scope_matches(scope, source, target) else "outside"
+
+
+def _can_simulate(pattern, priority, sample, target):
+    return bool(pattern) and priority is not None and bool(sample) and bool(target)
+
+
 def analyze_rule(draft, entries, selected_index, sample, source, target, *, should_cancel=None):
     """Compara uma fotografia do catálogo, usando a conversão da fase real."""
     def check():
@@ -33,17 +59,9 @@ def analyze_rule(draft, entries, selected_index, sample, source, target, *, shou
     if phase not in (GLOSSARY_RULE_SUGGESTION, GLOSSARY_RULE_CLEANUP, GLOSSARY_RULE_AUTOMATIC):
         raise ValueError("Tipo de regra desconhecido")
     before_entries = list(entries)
-    after_entries = list(before_entries)
-    if selected_index is None:
-        after_entries.append(draft)
-    elif isinstance(selected_index, int) and not isinstance(selected_index, bool) and 0 <= selected_index < len(after_entries):
-        after_entries[selected_index] = draft
-    else:
-        raise ValueError("A seleção do catálogo mudou")
-    scope_source, scope_target = scope_languages(scope)
-    scope_status = ("unknown" if not target and (scope_source or scope_target) else
-                    "compatible" if scope_matches(scope, source, target) else "outside")
-    if not pattern or priority is None or not sample or not target:
+    after_entries = _catalog_with_draft(before_entries, selected_index, draft)
+    scope_status = _scope_status(scope, source, target)
+    if not _can_simulate(pattern, priority, sample, target):
         return RuleImpact(draft, source, target, scope_status, sample)
 
     def rules(items):

@@ -58,6 +58,20 @@ def test_simulation_respects_language_scope_and_limits_examples():
     assert result.examples[0].item.target_language == "pt"
 
 
+def test_simulation_counts_each_language_pair_separately():
+    item = glossary_engine.SimulationItem
+    samples = [item("rook", "en", "pt"), item("rook", "fr", "pt"), item("pawn", "en", "pt"),
+               item("rook", "en", "es"), item("rook", None, "pt")]
+    after = [("rook", "torre", "automatic", 0, "en>pt"), ("pawn", "peao", "automatic", 0, "pt")]
+    before = [("pawn", "peao", "automatic", 0, "pt")]
+    result = glossary_engine.simulate_rule_change(samples, before, after)
+    pair = glossary_engine.SimulationPair
+    assert result.pairs == (pair("en", "pt", 2, 1), pair("fr", "pt", 1, 0), pair("en", "es", 1, 0),
+                            pair(None, "pt", 1, 0))
+    assert (result.scanned, result.changed, result.unchanged) == (5, 1, 4)
+    assert [(e.item.text, e.before, e.after) for e in result.examples] == [("rook", "rook", "torre")]
+
+
 def test_cancelled_simulation_does_not_return_partial_results():
     samples = [glossary_engine.SimulationItem("rook", "en", "pt")]
     with pytest.raises(glossary_engine.SimulationCanceled):

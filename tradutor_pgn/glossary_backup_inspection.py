@@ -18,22 +18,35 @@ def backup_manifest(inspection):
             "phase_counts": {name: counts[name] for name in GLOSSARY_RULE_TYPES}}
 
 
+_MANIFEST_KEYS = {"version", "fingerprint_algorithm", "fingerprint", "catalog_revision",
+                  "default_scope", "entry_count", "phase_counts"}
+
+
+def _is_int_at_least(value, minimum):
+    return type(value) is int and value >= minimum
+
+
+def _valid_manifest_identity(data):
+    return (type(data["version"]) is int and data["version"] == 1 and
+            data["fingerprint_algorithm"] == "glossary-logical-sha256-v1" and
+            isinstance(data["fingerprint"], str) and
+            re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]) is not None)
+
+
+def _valid_phase_counts(counts, total):
+    return (isinstance(counts, dict) and set(counts) == set(GLOSSARY_RULE_TYPES) and
+            all(_is_int_at_least(value, 0) for value in counts.values()) and
+            sum(counts.values()) == total)
+
+
 def _validate_manifest(data):
-    keys = {"version", "fingerprint_algorithm", "fingerprint", "catalog_revision",
-            "default_scope", "entry_count", "phase_counts"}
-    if not isinstance(data, dict) or set(data) != keys:
+    if not isinstance(data, dict) or set(data) != _MANIFEST_KEYS:
         raise ValueError("Formato de manifesto inválido.")
-    counts = data["phase_counts"]
-    if (type(data["version"]) is not int or data["version"] != 1 or
-            data["fingerprint_algorithm"] != "glossary-logical-sha256-v1" or
-            not isinstance(data["fingerprint"], str) or
-            re.fullmatch(r"[0-9a-f]{64}", data["fingerprint"]) is None or
-            type(data["catalog_revision"]) is not int or data["catalog_revision"] < 1 or
-            not isinstance(data["default_scope"], str) or
-            type(data["entry_count"]) is not int or data["entry_count"] < 0 or
-            not isinstance(counts, dict) or set(counts) != set(GLOSSARY_RULE_TYPES) or
-            any(type(value) is not int or value < 0 for value in counts.values()) or
-            sum(counts.values()) != data["entry_count"]):
+    if not (_valid_manifest_identity(data) and
+            _is_int_at_least(data["catalog_revision"], 1) and
+            isinstance(data["default_scope"], str) and
+            _is_int_at_least(data["entry_count"], 0) and
+            _valid_phase_counts(data["phase_counts"], data["entry_count"])):
         raise ValueError("Conteúdo de manifesto inválido.")
     return data
 

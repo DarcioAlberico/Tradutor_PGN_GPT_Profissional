@@ -26,9 +26,19 @@ ENTRIES = [
     ("prioridade:invalida", []),
     ("-prioridade:invalida", []),
     ("original:\"exchange", []),
+    ("-original:exchange", [2]),
+    ("-escopo:*", [0, 1]),
+    ("substituição:\"das trocas\"", [0]),
+    ("tipo:\"limpeza\"", [2]),
 ])
 def test_structured_glossary_search(query, expected):
     assert glossary_filter_indices(ENTRIES, query) == expected
+
+
+def test_stray_quote_turns_a_field_operator_into_literal_text():
+    entries = [('a"b', "x", "automatic"), ("c", 'original:a"b', "automatic")]
+    assert glossary_filter_indices(entries, 'original:a"b') == [1]
+    assert glossary_filter_indices(entries, 'original:""') == []
 
 
 def test_structured_search_combines_with_existing_facets_and_diagnostics():
