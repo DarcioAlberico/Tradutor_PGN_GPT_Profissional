@@ -1317,6 +1317,35 @@ class GeneratedSuffixWithCollisionTests(unittest.TestCase):
             self.assertEqual([os.path.basename(a) for a in arquivos], ["game.pgn"])
             self.assertEqual(ignorados, 2)
 
+    def test_both_scans_walk_subfolders_and_accept_a_file_chosen_by_name(self):
+        """A pasta inteira entra so com `process_subdirs`; arquivo que nao e
+        `.pgn` nunca entra; e um arquivo escolhido pelo NOME entra mesmo tendo o
+        sufixo que a varredura pularia — quem o escolheu sabe o que quer."""
+        casos = (
+            (collect_pgn_files, "game-BR.pgn"),
+            (collect_spellcheck_pgn_files, "game-NORM.pgn"),
+        )
+        for coletar, gerado in casos:
+            with self.subTest(coletor=coletar.__name__), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                (base / "sub").mkdir()
+                for nome in ("a.pgn", "notas.txt", gerado, os.path.join("sub", "b.PGN"),
+                             os.path.join("sub", gerado)):
+                    (base / nome).write_text("[Event \"T\"]\n", encoding="utf-8")
+
+                rasa, pulados_rasa = coletar(str(base), False)
+                funda, pulados_funda = coletar(str(base), True)
+                escolhido, pulados_escolhido = coletar(str(base / gerado), False)
+
+                self.assertEqual([os.path.relpath(a, base) for a in rasa], ["a.pgn"])
+                self.assertEqual(pulados_rasa, 1)
+                self.assertEqual([os.path.relpath(a, base) for a in funda],
+                                 ["a.pgn", os.path.join("sub", "b.PGN")])
+                self.assertEqual(pulados_funda, 2)
+                self.assertEqual(escolhido, [str(base / gerado)])
+                self.assertEqual(pulados_escolhido, 0)
+                self.assertEqual(coletar(str(base / "notas.txt"), False), ([], 0))
+
     def test_the_output_name_of_a_collision_input_does_not_grow(self):
         with tempfile.TemporaryDirectory() as tmp:
             entrada = os.path.join(tmp, "game-BR-2.pgn")

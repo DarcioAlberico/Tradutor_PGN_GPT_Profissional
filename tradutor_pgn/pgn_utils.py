@@ -289,30 +289,23 @@ def available_output_path(output_file: str) -> str:
         index += 1
 
 
-def collect_pgn_files(source_path: str, process_subdirs: bool):
-    pgn_files = []
-    skipped_generated = 0
+def collect_pgn_files(source_path: str, process_subdirs: bool, *, skip=is_generated_pgn):
+    """Os `.pgn` de uma pasta (ou o arquivo escolhido) e quantos `skip` pulou.
 
-    def add_file(path, allow_generated=False):
-        nonlocal skipped_generated
-        if not path.lower().endswith(".pgn"):
-            return
-        if not allow_generated and is_generated_pgn(path):
-            skipped_generated += 1
-            return
-        pgn_files.append(path)
-
+    `skip` reconhece a saida do proprio programa — os traduzidos por padrao, os
+    normalizados no "Normalizar PGN" — para uma segunda rodada na mesma pasta
+    nao reprocessar o que a primeira gerou. Um arquivo escolhido pelo nome
+    nunca e pulado: quem o escolheu sabe o que quer.
+    """
     if os.path.isfile(source_path):
-        add_file(source_path, allow_generated=True)
-    elif process_subdirs:
-        for root, _, files in os.walk(source_path):
-            for f in files:
-                add_file(os.path.join(root, f))
+        return ([source_path] if source_path.lower().endswith(".pgn") else []), 0
+    if process_subdirs:
+        paths = [os.path.join(root, f) for root, _, files in os.walk(source_path) for f in files]
     else:
-        for f in os.listdir(source_path):
-            add_file(os.path.join(source_path, f))
-
-    return sorted(pgn_files), skipped_generated
+        paths = [os.path.join(source_path, f) for f in os.listdir(source_path)]
+    pgn_paths = [path for path in paths if path.lower().endswith(".pgn")]
+    kept = sorted(path for path in pgn_paths if not skip(path))
+    return kept, len(pgn_paths) - len(kept)
 
 
 def count_semicolon_comments(content: str) -> int:

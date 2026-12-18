@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from .app_paths import data_path
-from .pgn_utils import available_output_path, read_pgn_text, write_translated_pgn
+from .pgn_utils import available_output_path, collect_pgn_files, read_pgn_text, write_translated_pgn
 
 
 DEFAULT_SPELLING_PATH = os.path.join(
@@ -78,29 +78,7 @@ def normalized_output_path(input_file):
 
 
 def collect_spellcheck_pgn_files(source_path, process_subdirs):
-    pgn_files = []
-    skipped_normalized = 0
-
-    def add_file(path, allow_normalized=False):
-        nonlocal skipped_normalized
-        if not path.lower().endswith(".pgn"):
-            return
-        if not allow_normalized and is_normalized_pgn(path):
-            skipped_normalized += 1
-            return
-        pgn_files.append(path)
-
-    if os.path.isfile(source_path):
-        add_file(source_path, allow_normalized=True)
-    elif process_subdirs:
-        for root, _, files in os.walk(source_path):
-            for filename in files:
-                add_file(os.path.join(root, filename))
-    else:
-        for filename in os.listdir(source_path):
-            add_file(os.path.join(source_path, filename))
-
-    return sorted(pgn_files), skipped_normalized
+    return collect_pgn_files(source_path, process_subdirs, skip=is_normalized_pgn)
 
 
 def strip_ssp_comment(line):
