@@ -29,6 +29,20 @@ FAILURE_OPTIONS = {"Falhas: Todas": None, "Falhas: Com falhas": "with",
                    "Falhas: Sem falhas": "without", "Falhas: Não informado": "unknown"}
 
 
+def _staging_work(operation, root, **kwargs):
+    """O trabalho de uma operacao sobre os temporarios, para `run_with_progress`.
+
+    O "Cancelar" da barra chega a operacao como `should_cancel`, e a desistencia
+    dela volta como `TaskCanceled`, que e o que a barra entende.
+    """
+    def work(task):
+        try:
+            return operation(root, should_cancel=task.cancelado, **kwargs)
+        except StagingInspectionCanceled as exc:
+            raise TaskCanceled() from exc
+    return work
+
+
 def show_selectable_report(parent, title, report):
     """Abre relatório somente leitura, selecionável e copiável."""
     dialog = ctk.CTkToplevel(parent)
@@ -275,13 +289,7 @@ class TranslationLibraryWindow:
     def inspect_staging(self):
         if self.closed:
             return
-        root = self.root_path
-
-        def work(task):
-            try:
-                return inspect_staging_directories(root, should_cancel=task.cancelado)
-            except StagingInspectionCanceled as exc:
-                raise TaskCanceled() from exc
+        work = _staging_work(inspect_staging_directories, self.root_path)
 
         def done(result):
             if not self.closed:
@@ -296,12 +304,8 @@ class TranslationLibraryWindow:
         if self.closed:
             return
 
-        def work(task):
-            try:
-                return inspect_staging_details(self.root_path, min_age_seconds=0 if include_recent else 86400,
-                                               should_cancel=task.cancelado)
-            except StagingInspectionCanceled as exc:
-                raise TaskCanceled() from exc
+        work = _staging_work(inspect_staging_details, self.root_path,
+                             min_age_seconds=0 if include_recent else 86400)
 
         def done(result):
             if not self.closed:
@@ -319,11 +323,7 @@ class TranslationLibraryWindow:
         if self.closed:
             return
 
-        def work(task):
-            try:
-                return inspect_staging_directories(self.root_path, min_age_seconds=0, should_cancel=task.cancelado)
-            except StagingInspectionCanceled as exc:
-                raise TaskCanceled() from exc
+        work = _staging_work(inspect_staging_directories, self.root_path, min_age_seconds=0)
 
         def done(result):
             if not self.closed:
@@ -341,12 +341,8 @@ class TranslationLibraryWindow:
         if self.closed:
             return
 
-        def work(task):
-            try:
-                return verify_staging_bundles(self.root_path, min_age_seconds=0 if include_recent else 86400,
-                                               should_cancel=task.cancelado)
-            except StagingInspectionCanceled as exc:
-                raise TaskCanceled() from exc
+        work = _staging_work(verify_staging_bundles, self.root_path,
+                             min_age_seconds=0 if include_recent else 86400)
 
         def done(result):
             if not self.closed:
@@ -390,13 +386,7 @@ class TranslationLibraryWindow:
             operacao = quarantine_old_staging
         if not messagebox.askyesno(titulo, pergunta, parent=self.win):
             return
-        root = self.root_path
-
-        def work(task):
-            try:
-                return operacao(root, should_cancel=task.cancelado)
-            except StagingInspectionCanceled as exc:
-                raise TaskCanceled() from exc
+        work = _staging_work(operacao, self.root_path)
 
         def done(result):
             if self.closed:

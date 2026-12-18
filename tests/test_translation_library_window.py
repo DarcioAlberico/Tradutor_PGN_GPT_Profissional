@@ -267,6 +267,59 @@ class LibraryWindowTests(GuiTestCase):
         self.assertIn(old.name, dialog.call_args.args[1])
         self.assertEqual(payload.read_text(encoding="utf8"), "original")
 
+    def test_every_staging_action_runs_its_operation_and_turns_its_cancel_into_task_canceled(self):
+        """As seis acoes sobre temporarios: cada uma chama a SUA operacao, com a
+        idade minima certa e o cancelamento da barra de progresso, e o
+        cancelamento da operacao vira o `TaskCanceled` que a barra entende."""
+        from tradutor_pgn.background_task import TaskCanceled
+        from tradutor_pgn.translation_library import StagingInspectionCanceled
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _root: [])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        module = "tradutor_pgn.translation_library_window."
+        acoes = (
+            ("inspect_staging", window.inspect_staging, module + "inspect_staging_directories", {}),
+            ("inspect_recent_staging", window.inspect_recent_staging,
+             module + "inspect_staging_directories", {"min_age_seconds": 0}),
+            ("inspect_staging_details", window.inspect_staging_details,
+             module + "inspect_staging_details", {"min_age_seconds": 86400}),
+            ("inspect_recent_staging_details", window.inspect_recent_staging_details,
+             module + "inspect_staging_details", {"min_age_seconds": 0}),
+            ("verify_staging", window.verify_staging, module + "verify_staging_bundles", {"min_age_seconds": 86400}),
+            ("verify_recent_staging", window.verify_recent_staging,
+             module + "verify_staging_bundles", {"min_age_seconds": 0}),
+            ("recover_staging", window.recover_staging,
+             "tradutor_pgn.staging_maintenance.recover_verified_staging", {}),
+            ("quarantine_staging", window.quarantine_staging,
+             "tradutor_pgn.staging_maintenance.quarantine_old_staging", {}),
+        )
+        cancelar = lambda: False  # noqa: E731
+        for nome, acao, alvo, extra in acoes:
+            for cancelada in (False, True):
+                with self.subTest(acao=nome, cancelada=cancelada):
+                    chamadas, trabalhos = [], []
+
+                    def operacao(*args, **kwargs):
+                        chamadas.append((args, kwargs))
+                        if cancelada:
+                            raise StagingInspectionCanceled()
+                        return []
+
+                    def run(_parent, _title, work, **_kwargs):
+                        trabalhos.append(work)
+
+                    with patch(alvo, side_effect=operacao), \
+                         patch(module + "run_with_progress", side_effect=run), \
+                         patch(module + "messagebox.askyesno", return_value=True):
+                        acao()
+                        self.assertEqual(len(trabalhos), 1)
+                        if cancelada:
+                            with self.assertRaises(TaskCanceled):
+                                trabalhos[0](SimpleNamespace(cancelado=cancelar))
+                        else:
+                            trabalhos[0](SimpleNamespace(cancelado=cancelar))
+                    self.assertEqual(chamadas, [((self.base,), {"should_cancel": cancelar, **extra})])
+
     def test_staging_button_fits_at_minimum_width(self):
         window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _root: [])
         self.addCleanup(window.close)
