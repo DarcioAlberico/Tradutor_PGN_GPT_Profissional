@@ -26,6 +26,16 @@ def test_damaged_key_file_is_reported_as_unreadable(tmp_path):
     assert stored_key_state("openai", str(path)) == "ilegivel"
 
 
+@pytest.mark.parametrize("valor", ["", "ICAg"])  # vazio, e tres espacos em base64
+def test_a_record_that_deciphers_to_no_key_is_not_reported_as_ok(tmp_path, valor):
+    """A tela e o tradutor tem de concordar: se `load_api_key` nao acha chave
+    nenhuma no registro, a tela nao pode dizer que ha uma gravada."""
+    path = tmp_path / "chaves.json"
+    path.write_text('{"openai": {"cifra": "nenhuma", "valor": "%s"}}' % valor, encoding="utf-8")
+    assert api_keys.load_api_key("openai", path=str(path)) is None
+    assert stored_key_state("openai", str(path)) == "ilegivel"
+
+
 def test_concurrent_key_updates_keep_both_providers(tmp_path):
     path = str(tmp_path / "chaves.json")
     read = api_keys._read_file

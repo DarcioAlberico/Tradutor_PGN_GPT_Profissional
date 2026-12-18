@@ -265,7 +265,7 @@ def stored_key_state(provider_id: str, path: str | None = None) -> str:
         return "ilegivel"
     if registro is None:
         return "ausente"
-    return "ok" if unprotect(registro) is not None else "ilegivel"
+    return "ok" if _usable_key(registro) is not None else "ilegivel"
 
 
 def load_api_key(provider_id: str, env_var: str | None = None, path: str | None = None) -> str | None:
@@ -277,7 +277,17 @@ def load_api_key(provider_id: str, env_var: str | None = None, path: str | None 
     registro = _read_file(path).get(provider_id)
     if registro is None:
         return None
-    chave = unprotect(registro)
+    return _usable_key(registro)
+
+
+def _usable_key(registro: object) -> str | None:
+    """A chave que um registro guarda, sem espacos nas pontas, ou `None`.
+
+    A tela (`stored_key_state`) e o tradutor (`load_api_key`) perguntam aqui:
+    um registro editado a mao que decifra para vazio ou so espacos nao e
+    chave, e a tela nao pode dizer "ok" para o que o tradutor nao usa.
+    """
+    chave = (unprotect(registro) or "").strip()
     return chave or None
 
 
