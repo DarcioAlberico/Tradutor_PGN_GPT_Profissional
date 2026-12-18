@@ -32,6 +32,7 @@ from tradutor_pgn.glossario import (
     load_glossary_entry_details,
     rebuild_glossary_database,
 )
+from tradutor_pgn.translation_events import BatchStarted, CommentsFailed
 from tradutor_pgn.pgn_utils import (
     BATCH_MAX_CHARS,
     batch_index_groups,
@@ -3987,3 +3988,527 @@ class DeepTranslatorWorkerTests(WorkerFallbackHarness, unittest.TestCase):
         self.assertEqual(stored, {c: f'<{c}>' for c in self.COMMENTS})
         self.assertEqual(len(calls), 1)
         self.assertEqual(runs[0]['provider'], 'google-deep-translator')
+
+
+class RunTranslationBranchTests(WorkerFallbackHarness, unittest.TestCase):
+    """Os desvios de `run_translation` que nenhum outro teste percorria: motor
+    que nao sobe, pasta vazia ou so com `;`, os cinco pontos de cancelamento,
+    a pausa, o reenvio sem resposta, a linha vazia preenchida e o fechamento
+    do banco que falha. Cada um conferido pelo que o usuario ve: o log, o
+    banco, os eventos e o desfecho gravado da execucao."""
+
+    def setUp(self):
+        self.dialogos = []
+
+    def google_nunca(self, *_a, **_k):
+        raise AssertionError("o Google foi chamado")
+
+    def roda(self, app, source, translate, ask_yes_no=None, **kwargs):
+        """`run_worker` com app e origem do teste, guardando os dialogos."""
+        def anota(tipo):
+            return lambda *a, **_k: self.dialogos.append((tipo,) + a)
+
+        with unittest.mock.patch.multiple(
+            translation_worker.messagebox,
+            showinfo=anota("info"),
+            showwarning=anota("warning"),
+            showerror=anota("error"),
+            askyesno=ask_yes_no or (lambda *_a, **_k: True),
+        ), unittest.mock.patch.object(translation_worker, "translate_text", translate):
+            translation_worker.run_translation(app, str(source), "pt", False, **kwargs)
+        return app
+
+    def novo(self, tmp_path, pgn_text=None, nome="game.pgn"):
+        pgn = tmp_path / nome
+        pgn.write_text(self.PGN if pgn_text is None else pgn_text, encoding="utf-8")
+        return FakeApp(tmp_path / "cache.db"), pgn
+
+    def execucoes(self, tmp_path):
+        conn = initialize_database(str(tmp_path / "cache.db"))
+        try:
+            return list_translation_runs(conn.cursor())
+        finally:
+            conn.close()
+
+    @staticmethod
+    def em_lote(text, *_a, **_k):
+        return " ||| ".join(f"<{p}>" for p in text.split(" ||| "))
+
+    # -- motores que nao sobem ---------------------------------------------
+
+    def test_deep_translator_that_cannot_start_aborts_before_any_line(self):
+        class Quebrado:
+            def __init__(self, *_a):
+                raise RuntimeError("sem pacote")
+
+        with unittest.mock.patch.object(translation_worker, "DeepTranslatorAdapter", Quebrado):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+                self.roda(app, pgn, self.google_nunca, provider="deep-translator")
+                execucoes = self.execucoes(tmp_path)
+
+        self.assertIn("[ERRO] deep-translator indisponivel (RuntimeError).", app.logs)
+        self.assertEqual(execucoes, [])
+        self.assertFalse(any(l.startswith("Processando arquivo") for l in app.logs))
+        self.assertEqual(app.progress.value, 0.0)
+        self.assertTrue(app.reset_called)
+
+    def test_an_invalid_libre_address_aborts_and_a_broken_config_uses_the_default(self):
+        enderecos = []
+
+        def libre(url, _key, _src, _tgt):
+            enderecos.append(url)
+            raise ValueError("endereco")
+
+        with unittest.mock.patch.object(translation_worker, "LibreTranslator", libre), \
+                unittest.mock.patch.object(translation_worker, "load_settings",
+                                           lambda: {"libretranslate": "nao e um dict"}), \
+                unittest.mock.patch.object(translation_worker.api_keys, "load_api_key",
+                                           lambda *_a: None):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+                self.roda(app, pgn, self.google_nunca, provider="libretranslate")
+                execucoes = self.execucoes(tmp_path)
+
+        self.assertEqual(enderecos, [translation_worker.DEFAULT_URL])
+        self.assertIn("[ERRO] Endereço LibreTranslate inválido. Confira Configurações.", app.logs)
+        self.assertEqual(execucoes, [])
+
+    # -- o que a pasta tem --------------------------------------------------
+
+    def test_previously_generated_files_are_skipped_and_announced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+            gerado = Path(pgn_utils.translated_output_path(str(pgn), "pt"))
+            gerado.write_text(self.PGN, encoding="utf-8")
+            self.roda(app, tmp_path, self.em_lote)
+
+        self.assertIn("Arquivos PGN gerados anteriormente ignorados: 1", app.logs)
+        self.assertIn("Processando arquivo 1/1: game.pgn", app.logs)
+
+    def test_an_empty_folder_says_so_and_opens_no_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app = FakeApp(tmp_path / "cache.db")
+            self.roda(app, tmp_path, self.google_nunca)
+            execucoes = self.execucoes(tmp_path)
+
+        self.assertIn("Nenhum arquivo PGN encontrado.", app.logs)
+        self.assertEqual(execucoes, [])
+        self.assertEqual(self.dialogos, [])
+
+    def test_a_semicolon_only_pgn_says_what_it_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path, '[Event "T"]\n\n1. e4 ; nota\ne5 ; outra\n*\n')
+            self.roda(app, pgn, self.google_nunca)
+            execucoes = self.execucoes(tmp_path)
+
+        self.assertIn(
+            "Nenhum comentario {...} encontrado, mas ha 2 comentario(s) no formato "
+            "';', que o programa nao traduz.",
+            app.logs,
+        )
+        self.assertEqual(execucoes, [])
+
+    def test_semicolons_beside_braces_reach_the_summary_and_the_dialog(self):
+        texto = self.PGN.replace("2. Nf3", "2. Nf3 ; solto\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path, texto)
+            self.roda(app, pgn, self.em_lote)
+
+        self.assertIn("Comentarios ';' ignorados (nao suportado): 1", app.logs)
+        self.assertEqual([d[0] for d in self.dialogos], ["info"])
+        self.assertIn("\nComentarios ';' ignorados: 1", self.dialogos[0][2])
+
+    def test_a_file_without_comments_is_skipped_and_the_next_one_translated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, _pgn = self.novo(tmp_path, nome="b.pgn")
+            (tmp_path / "a.pgn").write_text('[Event "T"]\n\n1. e4 e5 *\n', encoding="utf-8")
+            self.roda(app, tmp_path, self.em_lote)
+            gravadas = self.stored(tmp_path / "cache.db")
+
+        inicio = app.logs.index("Processando arquivo 1/2: a.pgn")
+        self.assertEqual(app.logs[inicio + 1], "  - Nenhum comentario neste arquivo.")
+        self.assertIn("Processando arquivo 2/2: b.pgn", app.logs)
+        self.assertEqual(gravadas, {c: f"<{c}>" for c in self.COMMENTS})
+
+    # -- opcoes lidas uma vez -------------------------------------------------
+
+    def test_wrapping_is_announced(self):
+        with unittest.mock.patch.object(
+            translation_worker, "read_output_settings",
+            lambda _s: {"utf8_bom": False, "wrap_columns": 60},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                app, pgn = self.novo(Path(tmp))
+                self.roda(app, pgn, self.em_lote)
+
+        self.assertIn("Requebra dos comentarios ligada: 60 colunas.", app.logs)
+
+    def test_fen_without_python_chess_is_announced_and_not_computed(self):
+        def nunca(*_a, **_k):
+            raise AssertionError("FEN calculada sem python-chess")
+
+        with unittest.mock.patch.object(translation_worker, "chess_available", lambda: False), \
+                unittest.mock.patch.object(translation_worker, "read_board_settings",
+                                           lambda _s: {"fen": True}), \
+                unittest.mock.patch.object(translation_worker, "compute_comment_fens", nunca):
+            with tempfile.TemporaryDirectory() as tmp:
+                app, pgn = self.novo(Path(tmp))
+                self.roda(app, pgn, self.em_lote)
+
+        self.assertIn(
+            "Posicoes (FEN) nao calculadas: o pacote python-chess nao esta "
+            "instalado. O tabuleiro do editor fica sem posicao; desligue a "
+            "opcao em Configuracoes para nao ver este aviso.",
+            app.logs,
+        )
+        self.assertTrue(any(l.startswith("  - Posicoes registradas: 3/3") for l in app.logs))
+
+    # -- motores de modelo ------------------------------------------------------
+
+    def test_a_local_model_asks_nothing_and_reports_its_calls(self):
+        falso = FakeLLMTranslator()
+        falso.spec = types.SimpleNamespace(label="IA Local", kind="cli")
+        falso.model = ""
+        falso.command = "ollama"
+        falso.usage = types.SimpleNamespace(requests=1, failures=0)
+
+        def nao_pergunte(*_a, **_k):
+            raise AssertionError("IA local nao tem dialogo de custo")
+
+        with unittest.mock.patch.object(translation_worker, "build_translator", return_value=falso):
+            with tempfile.TemporaryDirectory() as tmp:
+                app, pgn = self.novo(Path(tmp))
+                self.roda(app, pgn, self.google_nunca, ask_yes_no=nao_pergunte, provider="ollama")
+
+        self.assertIn(
+            "IA local: sem custo por token; o tempo depende do modelo e do computador.", app.logs
+        )
+        self.assertIn("IA Local (ollama): 1 chamada(s) ao programa, 0 falha(s).", app.logs)
+        self.assertEqual(self.dialogos[0][0], "info")
+
+    def test_a_structured_model_answers_the_individual_fallback_one_part_at_a_time(self):
+        class Structured(FakeLLMTranslator):
+            def translate_batch(self, parts, target_language, log_message=None,
+                                cancel_flag=None, contexts=None):
+                self.calls.append(list(parts))
+                self.contexts.append(contexts)
+                if len(parts) > 1:
+                    return [f"<{parts[0]}>"]  # contagem errada: cai no individual
+                if parts[0] == "Second comment here":
+                    return []
+                return [f"<{parts[0]}>"]
+
+        falso = Structured()
+        with unittest.mock.patch.object(translation_worker, "build_translator", return_value=falso):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+                self.roda(app, pgn, self.google_nunca, provider="deepseek")
+                gravadas = self.stored(tmp_path / "cache.db")
+
+        self.assertEqual(falso.calls, [self.COMMENTS] + [[c] for c in self.COMMENTS])
+        self.assertTrue(all(len(c) == 1 for c in falso.contexts[1:]), falso.contexts)
+        self.assertEqual(gravadas, {
+            "First comment here": "<First comment here>",
+            "Third comment here": "<Third comment here>",
+        })
+        self.assertIn('  - [FALHA] Nao foi possivel traduzir: "Second comment here"', app.logs)
+
+    def test_a_rewritten_move_whose_resend_has_no_answer_is_refused(self):
+        self.PGN = '[Event "Test"]\n\n1. e4 {Best was Nf3 here} e5 {Plain comment} *\n'
+
+        def respostas(text):
+            if " ||| " in text:
+                return " ||| ".join(
+                    "Melhor era Cf6 aqui" if "Nf3" in p else f"<{p}>" for p in text.split(" ||| ")
+                )
+            return ""
+
+        falso = FakeLLMTranslator(respostas)
+        with unittest.mock.patch.object(translation_worker, "build_translator", return_value=falso):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+                self.roda(app, pgn, self.google_nunca, provider="deepseek")
+                gravadas = self.stored(tmp_path / "cache.db")
+
+        self.assertEqual(gravadas, {"Plain comment": "<Plain comment>"})
+        self.assertIn(
+            '  - [FALHA] O reenvio nao teve resposta; o comentario fica no idioma '
+            'original: "Best was Nf3 here"',
+            app.logs,
+        )
+        self.assertIn(
+            "Lances reescritos pelo modelo: 1 comentario(s) reenviado(s) sozinho(s), "
+            "1 recusado(s) e deixado(s) no idioma original",
+            app.logs,
+        )
+        self.assertIn("Comentarios que falharam: 1", app.logs)
+
+    def test_a_name_resend_without_answer_is_a_failure(self):
+        self.PGN = '[Event "Test"]\n\n1. e4 {and White resigned in G. Sax-G. Mohr, Maribor 2000.} *\n'
+        enviados = []
+
+        def translate(text, *_a, **_k):
+            enviados.append(text)
+            if "⟦" in text:
+                return "e as brancas abandonaram em , Maribor 2000."
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+            self.roda(app, pgn, translate)
+            gravadas = self.stored(tmp_path / "cache.db")
+
+        self.assertEqual(len(enviados), 2)
+        self.assertEqual(gravadas, {})
+        self.assertIn(
+            '  - [FALHA] Anotacoes [%...] ou nomes nao voltaram intactos da traducao: '
+            '"and White resigned in G. Sax-G. Mohr, Maribor 2000."',
+            app.logs,
+        )
+        self.assertFalse(any("reenviados sem a mascara" in l for l in app.logs))
+
+    # -- falhas recusadas viram evento ------------------------------------------
+
+    def test_a_rejected_comment_is_an_event_in_both_paths(self):
+        self.PGN = '[Event "Test"]\n\n1. e4 {Best was Nxe5 [%clk 0:05:30]} e5 {Plain comment} *\n'
+        sem_anotacao = lambda p: "Melhor era Cxe5" if "Nxe5" in p else f"<{p}>"  # noqa: E731
+
+        def alinhado(text, *_a, **_k):
+            return " ||| ".join(sem_anotacao(p) for p in text.split(" ||| "))
+
+        def desalinhado(text, *_a, **_k):
+            return "uma parte so" if " ||| " in text else sem_anotacao(text)
+
+        for nome, translate in (("lote", alinhado), ("individual", desalinhado)):
+            with self.subTest(caminho=nome):
+                eventos = []
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    app, pgn = self.novo(tmp_path)
+                    self.roda(app, pgn, translate, on_event=eventos.append)
+                    gravadas = self.stored(tmp_path / "cache.db")
+                self.assertIn(CommentsFailed(1, 1, 1, "rejected"), eventos)
+                self.assertEqual(gravadas, {"Plain comment": "<Plain comment>"})
+                self.assertIn("Comentarios que falharam: 1", app.logs)
+
+    # -- a linha vazia que a execucao preenche ----------------------------------
+
+    def test_an_empty_row_is_filled_in_both_paths(self):
+        def desalinhado(text, *_a, **_k):
+            return "uma parte so" if " ||| " in text else f"<{text}>"
+
+        for nome, translate in (("lote", self.em_lote), ("individual", desalinhado)):
+            with self.subTest(caminho=nome):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    app, pgn = self.novo(tmp_path)
+                    conn = initialize_database(str(tmp_path / "cache.db"))
+                    save_translation(conn.cursor(), "Second comment here", "", "pt", "")
+                    conn.commit()
+                    conn.close()
+                    self.roda(app, pgn, translate)
+                    gravadas = self.stored(tmp_path / "cache.db")
+                self.assertEqual(gravadas, {c: f"<{c}>" for c in self.COMMENTS})
+                self.assertIn("Traducoes vazias preenchidas: 1", app.logs)
+                self.assertIn("Comentarios novos traduzidos nesta execucao: 2", app.logs)
+                self.assertTrue(any(
+                    l.startswith("  - Lote 1/1 concluido. Novas: 2 (+2) | Preenchidas: 1 (+1)")
+                    for l in app.logs
+                ), app.logs)
+
+    # -- pausa e cancelamento ----------------------------------------------------
+
+    def relogio(self, ao_dormir):
+        """O `time` do worker com um `sleep` que chama `ao_dormir(segundos)`."""
+        return types.SimpleNamespace(perf_counter=time.perf_counter, sleep=ao_dormir)
+
+    def test_a_paused_run_waits_until_resumed(self):
+        sonos = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+            app.pause_flag.set()
+
+            def dorme(segundos):
+                sonos.append((segundos, app.pause_flag.is_set()))
+                app.pause_flag.clear()
+
+            with unittest.mock.patch.object(translation_worker, "time", self.relogio(dorme)):
+                self.roda(app, pgn, self.em_lote)
+            gravadas = self.stored(tmp_path / "cache.db")
+
+        self.assertEqual(sonos[0], (0.2, True), "esperou em passos de 0,2 s enquanto pausado")
+        self.assertEqual(gravadas, {c: f"<{c}>" for c in self.COMMENTS})
+        self.assertIn("====== TRADUCAO FINALIZADA ======", app.logs)
+
+    def assert_cancelada(self, app, tmp_path):
+        self.assertIn("Traducao cancelada pelo usuario.", app.logs)
+        self.assertEqual(self.execucoes(tmp_path)[0]["outcome"], RUN_CANCELED)
+        self.assertFalse(any("FINALIZADA" in l for l in app.logs))
+        self.assertEqual(self.dialogos, [])
+        self.assertEqual(app.progress.value, 0.0)
+
+    def test_cancel_before_the_first_file(self):
+        falso = FakeLLMTranslator()
+        with unittest.mock.patch.object(translation_worker, "build_translator", return_value=falso):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+
+                def sim_e_cancela(*_a, **_k):
+                    app.cancel_flag.set()
+                    return True
+
+                self.roda(app, pgn, self.google_nunca, ask_yes_no=sim_e_cancela, provider="deepseek")
+                self.assert_cancelada(app, tmp_path)
+
+        self.assertFalse(any(l.startswith("Processando arquivo") for l in app.logs))
+        self.assertEqual(falso.calls, [])
+
+    def test_cancel_at_the_start_of_a_batch(self):
+        eventos = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+            app.pause_flag.set()
+
+            def dorme(_segundos):
+                app.cancel_flag.set()
+
+            with unittest.mock.patch.object(translation_worker, "time", self.relogio(dorme)):
+                self.roda(app, pgn, self.google_nunca, on_event=eventos.append)
+            self.assert_cancelada(app, tmp_path)
+
+        self.assertIn("Processando arquivo 1/1: game.pgn", app.logs)
+        self.assertFalse(any(isinstance(e, BatchStarted) for e in eventos))
+
+    def test_cancel_between_the_comments_of_a_batch(self):
+        limpos = []
+        limpar = translation_worker.clean_comment_for_translation
+
+        def limpa(comment, rules):
+            limpos.append(comment)
+            return limpar(comment, rules)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+
+            def ao_evento(evento):
+                if isinstance(evento, BatchStarted):
+                    limpos.clear()
+                    app.cancel_flag.set()
+
+            with unittest.mock.patch.object(translation_worker, "clean_comment_for_translation", limpa):
+                self.roda(app, pgn, self.google_nunca, on_event=ao_evento)
+            self.assert_cancelada(app, tmp_path)
+
+        self.assertEqual(limpos, [], "nenhum comentario do lote foi preparado")
+
+    def test_cancel_before_a_group_is_sent(self):
+        agrupar = translation_worker.batch_index_groups
+        lote_comecou = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+
+            def agrupa(textos):
+                if lote_comecou:
+                    app.cancel_flag.set()
+                return agrupar(textos)
+
+            def ao_evento(evento):
+                if isinstance(evento, BatchStarted):
+                    lote_comecou.append(evento)
+
+            with unittest.mock.patch.object(translation_worker, "batch_index_groups", agrupa):
+                self.roda(app, pgn, self.google_nunca, on_event=ao_evento)
+            self.assert_cancelada(app, tmp_path)
+
+        self.assertEqual(len(lote_comecou), 1)
+
+    def test_cancel_inside_the_individual_fallback(self):
+        enviados = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app, pgn = self.novo(tmp_path)
+
+            def translate(text, *_a, **_k):
+                enviados.append(text)
+                if " ||| " in text:
+                    return "uma parte so"
+                app.cancel_flag.set()
+                return f"<{text}>"
+
+            self.roda(app, pgn, translate)
+            gravadas = self.stored(tmp_path / "cache.db")
+            self.assert_cancelada(app, tmp_path)
+
+        self.assertEqual(enviados, [" ||| ".join(self.COMMENTS), "First comment here"])
+        self.assertEqual(gravadas, {"First comment here": "<First comment here>"},
+                         "o que respondeu antes do cancelamento ja esta comitado")
+
+    # -- disjuntor e banco -----------------------------------------------------
+
+    def test_a_reread_failure_after_the_breaker_stops_the_run(self):
+        def ilegivel(_path):
+            raise OSError("sumiu")
+
+        with unittest.mock.patch.object(translation_worker, "MAX_CONSECUTIVE_FAILED_BATCHES", 1), \
+                unittest.mock.patch.object(translation_worker, "read_pgn_text", ilegivel):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, _pgn = self.novo(tmp_path, nome="a.pgn")
+                (tmp_path / "b.pgn").write_text(self.PGN, encoding="utf-8")
+                self.roda(app, tmp_path, lambda *_a, **_k: None)
+
+        self.assertIn("  - [ERRO] Nao foi possivel reler a.pgn: sumiu", app.logs)
+        self.assertIn("====== TRADUCAO INTERROMPIDA: API SEM RESPOSTA ======", app.logs)
+        self.assertNotIn("Processando arquivo 2/2: b.pgn", app.logs)
+        self.assertIn("Falhas de entrega: 1", app.logs)
+        self.assertEqual([d[1] for d in self.dialogos], ["Interrompido: API sem resposta"])
+
+    def test_a_connection_that_fails_to_close_is_logged_and_the_run_still_recorded(self):
+        abrir = translation_worker.initialize_database
+
+        class Conexao:
+            def __init__(self, real):
+                self._real = real
+
+            def __getattr__(self, nome):
+                return getattr(self._real, nome)
+
+            def close(self):
+                self._real.close()
+                raise sqlite3.OperationalError("disco sumiu")
+
+        aberturas = []
+
+        def abre(caminho):
+            aberturas.append(caminho)
+            conn = abrir(caminho)
+            return Conexao(conn) if len(aberturas) == 1 else conn
+
+        with unittest.mock.patch.object(translation_worker, "initialize_database", abre):
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                app, pgn = self.novo(tmp_path)
+                self.roda(app, pgn, self.em_lote)
+                execucoes = self.execucoes(tmp_path)
+
+        self.assertIn("[ERRO] Falha ao fechar banco de dados: disco sumiu", app.logs)
+        self.assertEqual(execucoes[0]["outcome"], RUN_COMPLETED)
+        self.assertEqual(app.progress.value, 1.0)
+        self.assertTrue(app.reset_called)
