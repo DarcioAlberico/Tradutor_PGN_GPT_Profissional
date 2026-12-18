@@ -210,6 +210,20 @@ def clamp_page(page_index, total, page_size):
     return min(max(0, page_index), pages - 1)
 
 
+def page_slice(items, page_index, page_size):
+    """`(itens da pagina, pagina usada, total de paginas)` de uma lista em memoria.
+
+    A pagina pedida e limitada ao intervalo por `clamp_page`, a mesma regra das
+    listas paginadas no banco. Tamanho que nao e inteiro positivo e erro: uma
+    lista vazia esconderia o defeito de quem chamou.
+    """
+    if type(page_size) is not int or page_size < 1:
+        raise ValueError("Tamanho de página inválido")
+    page_index = clamp_page(page_index, len(items), page_size)
+    start = page_offset(page_index, page_size)
+    return list(items[start:start + page_size]), page_index, page_count(len(items), page_size)
+
+
 def page_offset(page_index, page_size):
     """Deslocamento (OFFSET do SQL) do inicio de uma pagina."""
     return max(0, page_index) * page_size

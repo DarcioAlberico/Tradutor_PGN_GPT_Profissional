@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 
+from .editor_common import page_slice
 from .glossary_ui_helpers import normalize_search_text
 
 STATUS_LABELS = {"all": "Todas", "changed": "Alteradas", "removed": "Removidas", "added": "Adicionadas"}
@@ -44,11 +45,7 @@ def filter_restore_changes(changes, *, kind="all", query=""):
 
 
 def page_restore_changes(changes, page, *, page_size=RESTORE_PAGE_SIZE):
-    if type(page_size) is not int or page_size < 1:
-        raise ValueError("Tamanho de página inválido")
-    pages = (len(changes) + page_size - 1) // page_size
-    page = max(0, min(page, pages - 1)) if pages else 0
-    return list(changes[page * page_size:(page + 1) * page_size]), page, pages
+    return page_slice(changes, page, page_size)
 
 
 def format_restore_entry(entry):

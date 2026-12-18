@@ -1,4 +1,5 @@
 ﻿"""Filtro e apresentação limitada da prévia de importação do glossário."""
+from .editor_common import page_slice
 from .glossary_ui_helpers import normalize_search_text
 
 STATUS_LABELS = {"all": "Todas", "new": "Novas", "duplicate": "Duplicadas",
@@ -33,11 +34,7 @@ def filter_import_rows(rows, *, status="all", query=""):
 
 
 def page_import_rows(rows, page, *, page_size=IMPORT_PAGE_SIZE):
-    if type(page_size) is not int or page_size < 1:
-        raise ValueError("Tamanho de página inválido")
-    pages = (len(rows) + page_size - 1) // page_size
-    page = max(0, min(page, pages - 1)) if pages else 0
-    return list(rows[page * page_size:(page + 1) * page_size]), page, pages
+    return page_slice(rows, page, page_size)
 
 
 def _shown(value, limit=500):

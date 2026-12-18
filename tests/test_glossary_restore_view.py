@@ -15,6 +15,9 @@ def test_restore_changes_keep_before_and_after_and_support_filters():
     assert filter_restore_changes(rows, kind="changed", query="castelo") == [rows[0]]
     assert filter_restore_changes(rows, kind="all", query="BISPO") == [rows[1]]
     assert page_restore_changes(rows * 30, 99, page_size=20)[1:] == (4, 5)
+    # Um tamanho que NAO e o padrao (20): o que foi pedido e o que vale.
+    last, index, pages = page_restore_changes(rows * 30, 99, page_size=25)
+    assert (len(last), index, pages) == (15, 3, 4)
     assert "ausente" in format_restore_entry(None).lower()
     assert "torre" in format_restore_entry(a) and "castelo" in format_restore_entry(a2)
 

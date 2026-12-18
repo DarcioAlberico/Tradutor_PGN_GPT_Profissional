@@ -41,6 +41,7 @@ from tradutor_pgn.editor_common import (
     page_count,
     page_of_offset,
     page_offset,
+    page_slice,
     preview,
     row_index_for_id,
 )
@@ -570,6 +571,19 @@ class EditorCommonTests(unittest.TestCase):
         self.assertEqual(clamp_page(0, 250, 100), 0)
         self.assertEqual(clamp_page(-3, 250, 100), 0)
         self.assertEqual(clamp_page(7, 0, 100), 0)
+
+    def test_page_slice_clamps_the_page_and_refuses_a_bad_size(self):
+        """As listas em memoria (importacao e restauracao do glossario) paginam
+        pela mesma regra do banco: pagina alem do fim vira a ultima, negativa
+        vira a primeira, e tamanho invalido e erro e nao lista vazia."""
+        itens = tuple(range(7))
+        self.assertEqual(page_slice(itens, 1, 3), ([3, 4, 5], 1, 3))
+        self.assertEqual(page_slice(itens, 9, 3), ([6], 2, 3))
+        self.assertEqual(page_slice(itens, -4, 3), ([0, 1, 2], 0, 3))
+        self.assertEqual(page_slice([], 2, 3), ([], 0, 0))
+        for tamanho in (0, -1, 2.0, True):
+            with self.subTest(tamanho=tamanho), self.assertRaises(ValueError):
+                page_slice(itens, 0, tamanho)
 
     def test_offsets_round_trip(self):
         self.assertEqual(page_offset(0, 100), 0)
