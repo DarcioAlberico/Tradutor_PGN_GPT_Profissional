@@ -82,6 +82,9 @@ PRESETS: tuple[Preset, ...] = (
 CUSTOM_PRESET_LABEL = "Personalizado"
 
 
+_INVALID_URL = "endereço inválido: use http://host:porta/v1, sem senha nem consulta"
+
+
 class ServerError(ValueError):
     """O endereco nao serve, ou o servidor nao respondeu como devia."""
 
@@ -95,10 +98,13 @@ def normalize_url(url: str) -> str:
     """
     if not isinstance(url, str) or not url.strip():
         raise ServerError("informe o endereço do servidor (ex.: http://localhost:1234/v1)")
-    partes = urlsplit(url.strip())
-    if (partes.scheme not in ("http", "https") or not partes.hostname
-            or partes.username or partes.password or partes.query or partes.fragment):
-        raise ServerError("endereço inválido: use http://host:porta/v1, sem senha nem consulta")
+    try:
+        partes = urlsplit(url.strip())
+    except ValueError as exc:  # `http://[::1`: colchete de IPv6 sem par
+        raise ServerError(_INVALID_URL) from exc
+    proibidas = (partes.username, partes.password, partes.query, partes.fragment)
+    if partes.scheme not in ("http", "https") or not partes.hostname or any(proibidas):
+        raise ServerError(_INVALID_URL)
     caminho = partes.path.rstrip("/") or "/v1"
     return urlunsplit((partes.scheme, partes.netloc, caminho, "", ""))
 
@@ -148,6 +154,11 @@ def list_models(url: str, session: Any = None, timeout: float = CHECK_TIMEOUT) -
         resposta = http.get(f"{base}/models", timeout=timeout, allow_redirects=False)
     except requests.RequestException as exc:
         raise ServerError(_not_running(base)) from exc
+    return _model_ids(resposta, base)
+
+
+def _model_ids(resposta: Any, base: str) -> list[str]:
+    """Os ids da resposta de `GET /models`; `ServerError` se ela nao e uma lista."""
     if resposta.status_code != 200:
         raise ServerError(f"o servidor em {base} respondeu HTTP {resposta.status_code} à lista de modelos")
     try:
@@ -157,6 +168,10 @@ def list_models(url: str, session: Any = None, timeout: float = CHECK_TIMEOUT) -
     itens = dados.get("data") if isinstance(dados, dict) else None
     if not isinstance(itens, list):
         raise ServerError(f"o servidor em {base} não fala o protocolo da OpenAI (sem 'data')")
+    return _chat_models(itens)
+
+
+def _chat_models(itens: list[Any]) -> list[str]:
     ids = [str(item.get("id", "")).strip() for item in itens if isinstance(item, dict)]
     # Os de "embedding" nao conversam: oferece-los so faria o usuario errar.
     return [i for i in dict.fromkeys(ids) if i and "embed" not in i.lower()]

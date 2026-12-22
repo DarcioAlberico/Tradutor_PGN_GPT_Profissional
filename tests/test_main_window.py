@@ -3335,9 +3335,12 @@ class SettingsLocalServerTests(MainWindowTestCase):
 
     def test_an_invalid_address_is_refused_on_save(self):
         janela = self.abre()
-        janela.local_server_url_var.set("localhost:1234")
-        self.assertFalse(janela.save())
-        self.assertIn("servidor da IA local", janela.status_label.cget("text"))
+        for invalido in ("localhost:1234", "http://[::1"):
+            with self.subTest(endereco=invalido):
+                janela.status_label.configure(text="")
+                janela.local_server_url_var.set(invalido)
+                self.assertFalse(janela.save())
+                self.assertIn("servidor da IA local", janela.status_label.cget("text"))
         self.assertEqual(self.gravadas()["local_server_url"], "")
 
     def test_the_test_button_checks_what_is_typed_without_saving(self):

@@ -1237,17 +1237,9 @@ class SettingsWindow:
         colunas, erro = parse_wrap_columns(self.wrap_var.get())
         if erro:
             return None, erro
-        try:
-            libre_url = validate_url(self.libre_url_var.get())
-        except (ValueError, TypeError):
-            return None, "Informe um endereço LibreTranslate HTTP(S) válido, sem credenciais."
-        servidor_local = self.local_server_url_var.get().strip()
-        if servidor_local:
-            try:
-                servidor_local = local_server.normalize_url(servidor_local)
-            except local_server.ServerError:
-                return None, ("Informe um endereço HTTP(S) válido para o servidor da IA local "
-                              "(ex.: http://localhost:1234/v1).")
+        libre_url, servidor_local, erro = self._checked_addresses()
+        if erro:
+            return None, erro
         return {
             "libretranslate": {"url": libre_url},
             OUTPUT_KEY: {
@@ -1267,6 +1259,21 @@ class SettingsWindow:
             WRITING_KEY: {key: value for key, value in self.writing_values().items()
                           if key != "visible_categories" and value != self.writing[key]},
         }, None
+
+    def _checked_addresses(self):
+        """`(libretranslate, servidor_local, erro)`; o servidor local pode ficar vazio."""
+        try:
+            libre_url = validate_url(self.libre_url_var.get())
+        except (ValueError, TypeError):
+            return None, None, "Informe um endereço LibreTranslate HTTP(S) válido, sem credenciais."
+        servidor_local = self.local_server_url_var.get().strip()
+        if servidor_local:
+            try:
+                servidor_local = local_server.normalize_url(servidor_local)
+            except local_server.ServerError:
+                return None, None, ("Informe um endereço HTTP(S) válido para o servidor da IA local "
+                                    "(ex.: http://localhost:1234/v1).")
+        return libre_url, servidor_local, None
 
     def key_changes(self):
         """`{provedor: chave_nova_ou_vazia}` do que a tela pede para gravar.

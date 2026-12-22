@@ -597,80 +597,107 @@ class LLMTranslator:
         """
         url = f"{self.server_url}/chat/completions"
         tentativa = 0
-        while tentativa < MAX_ATTEMPTS:
+        while True:
             tentativa += 1
-            if cancel_flag is not None and cancel_flag.is_set():
+            if _cancelled(cancel_flag):
                 return None, REASON_ERROR
-            corpo: dict[str, Any] = {
-                "model": self.model,
-                "messages": [
-                    {"role": "system", "content": "\n\n".join(self.system_blocks)},
-                    {"role": "user", "content": mensagem},
-                ],
-                # Traducao nao e criacao: pouca variacao, menos invencao.
-                "temperature": 0.2,
-                "stream": False,
-            }
-            if self._server_schema:
-                corpo["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "lote", "strict": True, "schema": ESQUEMA_DO_LOTE},
-                }
+            com_esquema = self._server_schema
             self.usage.requests += 1
-            resposta, erro, cancelado = self._post_cancelable(url, corpo, cancel_flag)
+            resposta, erro, cancelado = self._post_cancelable(url, self._server_body(mensagem), cancel_flag)
             if cancelado:
                 return None, REASON_ERROR
-            if isinstance(erro, requests.Timeout):
-                self._failure(
-                    f"o servidor local não respondeu em {local_server.REQUEST_TIMEOUT} s", log_message
-                )
-                return None, REASON_CUT
-            if erro is not None or resposta is None:
-                if tentativa < MAX_ATTEMPTS:
-                    time.sleep(retry_delay_seconds(tentativa))
-                    continue
-                self._failure(local_server._not_running(self.server_url), log_message)
-                return None, REASON_ERROR
-            status = resposta.status_code
-            if status == 400 and self._server_schema:
-                # Servidor que nao conhece `json_schema`: o resto da execucao
-                # vai sem o formato, e o JSON e garimpado da resposta.
-                self._server_schema = False
-                if log_message:
-                    log_message(
-                        "  - IA local: o servidor recusou o formato JSON do lote (HTTP 400); "
-                        "seguindo sem ele."
-                    )
-                tentativa -= 1
-                continue
-            if status == 404:
-                self._fatal(
-                    f"o servidor em {self.server_url} não tem o modelo '{self.model}'", log_message
-                )
-                return None, REASON_ERROR
-            if status in RETRYABLE_STATUS and tentativa < MAX_ATTEMPTS:
-                time.sleep(retry_delay_seconds(tentativa, status))
-                continue
-            if status != 200:
-                detalhe = local_cli.error_tail(getattr(resposta, "text", "") or "")
-                self._failure(
-                    f"o servidor local respondeu HTTP {status}" + (f": {detalhe}" if detalhe else ""),
-                    log_message,
-                )
-                return None, REASON_ERROR
-            conteudo, motivo = self._parse_chat_completion(resposta, log_message)
-            if conteudo is None:
-                return None, motivo
-            json_do_lote = local_cli.extract_batch_json(conteudo)
-            if json_do_lote is None:
-                self._failure(
-                    "a IA local não devolveu o JSON do lote: "
-                    + (local_cli.error_tail(conteudo) or "resposta vazia"),
-                    log_message,
-                )
-                return None, REASON_CUT
-            return json_do_lote, REASON_OK
+            if resposta is None:
+                final = self._server_unreachable(erro, tentativa, log_message)
+            else:
+                final = self._server_outcome(resposta, tentativa, log_message)
+            if final is not None:
+                return final
+            if com_esquema and not self._server_schema:
+                tentativa -= 1  # a recusa do formato nao gasta uma tentativa
+
+    def _server_body(self, mensagem: str) -> dict[str, Any]:
+        corpo: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": "\n\n".join(self.system_blocks)},
+                {"role": "user", "content": mensagem},
+            ],
+            # Traducao nao e criacao: pouca variacao, menos invencao.
+            "temperature": 0.2,
+            "stream": False,
+        }
+        if self._server_schema:
+            corpo["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "lote", "strict": True, "schema": ESQUEMA_DO_LOTE},
+            }
+        return corpo
+
+    def _server_unreachable(
+        self, erro: BaseException | None, tentativa: int, log_message: LogMessage | None
+    ) -> tuple[str | None, str] | None:
+        """O pedido que nao teve resposta: `None` para tentar de novo, ou o fim do lote."""
+        if isinstance(erro, requests.Timeout):
+            self._failure(
+                f"o servidor local não respondeu em {local_server.REQUEST_TIMEOUT} s", log_message
+            )
+            return None, REASON_CUT
+        if tentativa < MAX_ATTEMPTS:
+            time.sleep(retry_delay_seconds(tentativa))
+            return None
+        self._failure(local_server._not_running(self.server_url), log_message)
         return None, REASON_ERROR
+
+    def _server_outcome(
+        self, resposta: requests.Response, tentativa: int, log_message: LogMessage | None
+    ) -> tuple[str | None, str] | None:
+        """O que a resposta decide: `None` para tentar de novo, ou o fim do lote."""
+        status = resposta.status_code
+        if status == 200:
+            return self._read_server_answer(resposta, log_message)
+        if status == 400 and self._server_schema:
+            self._drop_server_schema(log_message)
+            return None
+        if status == 404:
+            self._fatal(
+                f"o servidor em {self.server_url} não tem o modelo '{self.model}'", log_message
+            )
+            return None, REASON_ERROR
+        if status in RETRYABLE_STATUS and tentativa < MAX_ATTEMPTS:
+            time.sleep(retry_delay_seconds(tentativa, status))
+            return None
+        detalhe = local_cli.error_tail(getattr(resposta, "text", "") or "")
+        self._failure(
+            f"o servidor local respondeu HTTP {status}" + (f": {detalhe}" if detalhe else ""),
+            log_message,
+        )
+        return None, REASON_ERROR
+
+    def _drop_server_schema(self, log_message: LogMessage | None) -> None:
+        """Servidor que nao conhece `json_schema`: o resto da execucao vai sem
+        o formato, e o JSON e garimpado da resposta."""
+        self._server_schema = False
+        if log_message:
+            log_message(
+                "  - IA local: o servidor recusou o formato JSON do lote (HTTP 400); "
+                "seguindo sem ele."
+            )
+
+    def _read_server_answer(
+        self, resposta: requests.Response, log_message: LogMessage | None
+    ) -> tuple[str | None, str]:
+        conteudo, motivo = self._parse_chat_completion(resposta, log_message)
+        if conteudo is None:
+            return None, motivo
+        json_do_lote = local_cli.extract_batch_json(conteudo)
+        if json_do_lote is None:
+            self._failure(
+                "a IA local não devolveu o JSON do lote: "
+                + (local_cli.error_tail(conteudo) or "resposta vazia"),
+                log_message,
+            )
+            return None, REASON_CUT
+        return json_do_lote, REASON_OK
 
     # ------------------------------------------------------------- anthropic
 
@@ -886,10 +913,8 @@ def check_credentials(
     spec = PROVIDERS.get(provider_id)
     if spec is None:
         return False, f"provedor desconhecido: {provider_id!r}"
-    if spec.kind == "cli":
-        return local_cli.check_command(_local_cli_command(command), model)
-    if spec.kind == "local_http":
-        return local_server.check_server(_local_server_url(server_url), model, session)
+    if spec.is_local:
+        return _check_local_engine(spec, model, command, server_url, session)
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         return False, "sem chave para testar"
@@ -900,6 +925,14 @@ def check_credentials(
     # nao casa as assinaturas dos stubs com o Protocol.
     http: Any = session if session is not None else requests.Session()
     return _check_chat_completions(spec, modelo, chave, http)
+
+
+def _check_local_engine(
+    spec: ProviderSpec, model: str, command: str | None, server_url: str | None, session: Any
+) -> tuple[bool, str]:
+    if spec.kind == "cli":
+        return local_cli.check_command(_local_cli_command(command), model)
+    return local_server.check_server(_local_server_url(server_url), model, session)
 
 
 def _check_anthropic(spec: ProviderSpec, modelo: str, chave: str, client: Any) -> tuple[bool, str]:
@@ -999,28 +1032,10 @@ def build_translator(
             spec, model, source_language, target_language, automatic_rules, suggestion_rules, command
         )
     if spec.kind == "local_http":
-        try:
-            base = local_server.normalize_url(_local_server_url(server_url))
-        except local_server.ServerError as exc:
-            raise LookupError(f"IA local: {exc}") from exc
-        modelo = (model or "").strip()
-        if not modelo:
-            raise LookupError("IA local: escolha o modelo em Configurações")
-        # Confere ANTES de iniciar: com o servidor desligado, cada lote
-        # falharia sozinho ate o disjuntor parar a execucao.
-        try:
-            disponiveis = local_server.list_models(base, session)
-        except local_server.ServerError as exc:
-            raise LookupError(f"IA local: {exc}") from exc
-        if disponiveis and modelo not in disponiveis:
-            raise LookupError(f"IA local: o servidor em {base} não tem o modelo '{modelo}'")
-        tradutor = LLMTranslator(
-            spec, modelo, "", source_language, target_language,
-            automatic_rules, suggestion_rules, server_url=base,
+        return _build_server_translator(
+            spec, model, source_language, target_language, automatic_rules, suggestion_rules,
+            server_url, session,
         )
-        if session is not None:
-            tradutor._client = session
-        return tradutor
     chave = api_key or load_api_key(spec.id, spec.env_var)
     if not chave:
         raise LookupError(f"sem chave de API para {spec.label}")
@@ -1029,6 +1044,40 @@ def build_translator(
     return LLMTranslator(
         spec, model, chave, source_language, target_language, automatic_rules, suggestion_rules
     )
+
+
+def _build_server_translator(
+    spec: ProviderSpec,
+    model: str,
+    source_language: str,
+    target_language: str,
+    automatic_rules: list[Any] | None,
+    suggestion_rules: list[Any] | None,
+    server_url: str | None,
+    session: Any,
+) -> LLMTranslator:
+    try:
+        base = local_server.normalize_url(_local_server_url(server_url))
+    except local_server.ServerError as exc:
+        raise LookupError(f"IA local: {exc}") from exc
+    modelo = (model or "").strip()
+    if not modelo:
+        raise LookupError("IA local: escolha o modelo em Configurações")
+    # Confere ANTES de iniciar: com o servidor desligado, cada lote
+    # falharia sozinho ate o disjuntor parar a execucao.
+    try:
+        disponiveis = local_server.list_models(base, session)
+    except local_server.ServerError as exc:
+        raise LookupError(f"IA local: {exc}") from exc
+    if disponiveis and modelo not in disponiveis:
+        raise LookupError(f"IA local: o servidor em {base} não tem o modelo '{modelo}'")
+    tradutor = LLMTranslator(
+        spec, modelo, "", source_language, target_language,
+        automatic_rules, suggestion_rules, server_url=base,
+    )
+    if session is not None:
+        tradutor._client = session
+    return tradutor
 
 
 def _build_cli_translator(

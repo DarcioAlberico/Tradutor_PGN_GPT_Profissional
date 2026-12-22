@@ -9373,6 +9373,22 @@ class GlossaryFileRecoveryWindowTests(EditorWindowTestCase):
         self.assertIsNotNone(dialog)
         self.assertIn("pin", dialog.current_text.get("1.0", "end-1c"))
         self.assertIn("ausente", dialog.backup_text.get("1.0", "end-1c").lower())
+        for coluna in (dialog.current_text, dialog.backup_text):
+            coluna.configure(state="normal")
+            coluna.insert("1.0", "linha\n" * 200)
+        self.pump()
+        rola = lambda delta: dialog.wheel_both(types.SimpleNamespace(delta=delta))  # noqa: E731
+        topo = dialog.current_text.yview()[0]
+        self.assertEqual(rola(0), "break")
+        self.assertEqual(dialog.current_text.yview()[0], topo, "roda parada nao rola")
+        rola(-120)
+        self.pump()
+        baixo = dialog.current_text.yview()[0]
+        self.assertGreater(baixo, topo)
+        self.assertAlmostEqual(dialog.backup_text.yview()[0], baixo, places=2)
+        rola(120)
+        self.pump()
+        self.assertLess(dialog.backup_text.yview()[0], baixo)
         dialog.cancel_button.invoke()
         self.assertEqual(self.editor.catalog.list_entries(), before)
 

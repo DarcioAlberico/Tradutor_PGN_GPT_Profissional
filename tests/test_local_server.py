@@ -12,12 +12,15 @@ import socket
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 from helpers import WorkerFallbackHarness, setup_module_sandbox, teardown_module_sandbox
+
+import requests
 
 from tradutor_pgn import llm_providers, local_server, provider_privacy, settings, translation_worker
 from tradutor_pgn.llm_providers import build_translator
@@ -119,7 +122,7 @@ class UrlTests(unittest.TestCase):
     def test_host_and_port_alone_get_v1_and_bad_addresses_are_refused(self):
         self.assertEqual(local_server.normalize_url(" http://localhost:1234 "), "http://localhost:1234/v1")
         self.assertEqual(local_server.normalize_url("http://localhost:1234/v1/"), "http://localhost:1234/v1")
-        for ruim in ("", "localhost:1234", "ftp://x/v1", "http://u:s@localhost/v1", "http://h/v1?a=1"):
+        for ruim in ("", "localhost:1234", "ftp://x/v1", "http://u:s@localhost/v1", "http://h/v1?a=1", "http://[::1"):
             with self.subTest(ruim=ruim), self.assertRaises(local_server.ServerError):
                 local_server.normalize_url(ruim)
 
@@ -230,6 +233,70 @@ class ServerTests(unittest.TestCase):
         with mock.patch.object(llm_providers, "retry_delay_seconds", return_value=0):
             self.assertIsNone(t.translate_batch(["a"], "pt", self.log.append))
         self.assertTrue(any("ligue o servidor" in linha for linha in self.log), self.log)
+
+    def test_each_answer_of_the_server_ends_the_batch_the_right_way(self):
+        def resposta(status, corpo=None, texto=""):
+            return types.SimpleNamespace(status_code=status, text=texto, json=lambda: corpo)
+
+        def chat(conteudo):
+            return resposta(200, {"choices": [{"message": {"content": conteudo}, "finish_reason": "stop"}]})
+
+        certo = chat('{"itens": [{"id": 1, "traducao": "PT:a"}]}')
+        casos = (
+            # (o que o servidor faz, traducao, pedidos, frase no log, fatal)
+            ([resposta(503), certo], ["PT:a"], 2, None, False),
+            ([requests.ConnectionError(), certo], ["PT:a"], 2, None, False),
+            ([resposta(400)] + [resposta(503)] * (llm_providers.MAX_ATTEMPTS - 1) + [certo], ["PT:a"],
+             llm_providers.MAX_ATTEMPTS + 1, "seguindo sem ele", False),
+            ([requests.Timeout()], None, 1, "não respondeu em", False),
+            ([resposta(404)], None, 1, "não tem o modelo 'ok'", True),
+            ([resposta(500, texto="sem memoria")] * llm_providers.MAX_ATTEMPTS, None,
+             llm_providers.MAX_ATTEMPTS, "HTTP 500: sem memoria", False),
+            ([resposta(418)], None, 1, "HTTP 418", False),
+            ([chat("nao sei")], None, 1, "não devolveu o JSON do lote: nao sei", False),
+        )
+        for roteiro, traducao, pedidos, frase, fatal in casos:
+            with self.subTest(frase=frase, pedidos=pedidos):
+                log, t = [], self.tradutor("ok")
+                t._client = mock.Mock(post=mock.Mock(side_effect=list(roteiro)))
+                with mock.patch.object(llm_providers, "retry_delay_seconds", return_value=0):
+                    self.assertEqual(t.translate_batch(["a"], "pt", log.append), traducao)
+                self.assertEqual(t._client.post.call_count, pedidos)
+                self.assertEqual(t.usage.requests, pedidos)
+                self.assertEqual(any(frase in linha for linha in log) if frase else not log, True, log)
+                self.assertEqual(t.fatal_error is not None, fatal)
+                self.assertEqual(t.usage.failures, 1 if traducao is None else 0)
+
+    def test_a_batch_that_times_out_is_split(self):
+        def post(_url, json, **_k):
+            itens = _lote_do_prompt(json["messages"][-1]["content"])
+            if len(itens) > 1:
+                raise requests.Timeout()
+            conteudo = '{"itens": [{"id": 1, "traducao": "PT:%s"}]}' % itens[0]["texto"]
+            corpo = {"choices": [{"message": {"content": conteudo}, "finish_reason": "stop"}]}
+            return types.SimpleNamespace(status_code=200, text="", json=lambda: corpo)
+
+        t = self.tradutor("ok")
+        t._client = mock.Mock(post=post)
+        self.assertEqual(t.translate_batch(["a", "b"], "pt", self.log.append), ["PT:a", "PT:b"])
+        # A resposta guardada atende o reenvio do item uma vez; a segunda e um pedido novo.
+        pedidos = t.usage.requests
+        self.assertEqual(t.translate_batch(["a"], "pt"), ["PT:a"])
+        self.assertEqual(t.usage.requests, pedidos)
+        self.assertEqual(t.translate_batch(["a"], "pt"), ["PT:a"])
+        self.assertEqual(t.usage.requests, pedidos + 1)
+
+    def test_a_server_that_is_not_openai_is_named(self):
+        def servidor(status, corpo):
+            json = mock.Mock(side_effect=corpo) if isinstance(corpo, Exception) else lambda: corpo
+            return mock.Mock(get=lambda *_a, **_k: types.SimpleNamespace(status_code=status, json=json))
+
+        for status, corpo, frase in (
+            (500, {}, "respondeu HTTP 500"), (200, ValueError(), "não é JSON"),
+            (200, {"x": 1}, "sem 'data'"), (200, [], "sem 'data'"),
+        ):
+            with self.subTest(frase=frase), self.assertRaisesRegex(local_server.ServerError, frase):
+                local_server.list_models("http://localhost:1/v1", servidor(status, corpo))
 
     def test_address_and_model_come_from_the_settings(self):
         gravadas = {"llm": {"local_server_url": self.servidor.url, "local_server_model": "ok"}}
