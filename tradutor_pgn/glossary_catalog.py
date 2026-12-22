@@ -887,13 +887,22 @@ class GlossaryCatalog:
         result = self._committed_result(snapshot) if accepted else MutationResult(snapshot)
         return ImportResult(snapshot, preview, len(accepted), result.mirror_pending, result.warning)
 
+    @staticmethod
+    def _same_existing_file(target: Path, source: Path) -> bool:
+        """Whether both exist and are one file. SQLite may delete a sidecar at any
+        moment, so asking `exists()` first would only leave a gap to fail in."""
+        try:
+            return target.samefile(source)
+        except OSError:
+            return False
+
     def _require_separate_file(self, path: str, *, allow_mirror: bool = False) -> Path:
         target = Path(path).resolve()
         protected = [Path(self.db_path + suffix).resolve() for suffix in ("", "-wal", "-shm", ".lock")]
         if self.mirror_path is not None and not allow_mirror:
             protected.append(Path(self.mirror_path).resolve())
         for source in protected:
-            if target == source or (target.exists() and source.exists() and target.samefile(source)):
+            if target == source or self._same_existing_file(target, source):
                 raise ValueError("Destination must be separate from the catalog and its mirror/sidecars.")
         return target
 

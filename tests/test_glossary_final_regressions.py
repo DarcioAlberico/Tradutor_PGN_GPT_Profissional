@@ -38,6 +38,26 @@ def test_clear_requires_displayed_revision_and_invalidates_entry_tokens(catalog)
         catalog.update(first.entry.stable_id, 1, GlossaryEntryChanges(priority=2))
 
 
+def test_export_survives_a_sidecar_deleted_while_it_is_compared(catalog, tmp_path, monkeypatch):
+    """Outra instancia fecha o catalogo e o SQLite apaga o `-shm` no meio da
+    conferencia: um arquivo que sumiu nao e o destino."""
+    target = tmp_path / "saida.txt"
+    target.write_text("antigo", encoding="utf-8")
+    sidecar = Path(catalog.db_path + "-shm")
+    sidecar.write_bytes(b"")
+    real_samefile = Path.samefile
+
+    def samefile(self, other):
+        if Path(other).name.endswith("-shm"):
+            sidecar.unlink(missing_ok=True)
+        return real_samefile(self, other)
+
+    monkeypatch.setattr(Path, "samefile", samefile)
+
+    assert not catalog.export_legacy(str(target)).mirror_pending
+    assert "substituicoes" in target.read_text(encoding="utf-8")
+
+
 def test_reset_tool_clears_authoritative_catalog_and_mirror(tmp_path, monkeypatch):
     mirror = tmp_path / "Substituicoes.txt"
     mirror.write_text("substituicoes = [('rook', 'torre')]", encoding="utf-8")
