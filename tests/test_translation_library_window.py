@@ -1101,3 +1101,41 @@ class LibraryWindowTests(GuiTestCase):
         window.close()
         scheduled = self.root.tk.splitlist(self.root.tk.call("after", "info"))
         self.assertEqual([after_id for after_id in pending if after_id in scheduled], [])
+
+    def test_batch_integrity_waits_for_the_running_operation(self):
+        item = LibraryBundle(self.base / 'livro', 'ready')
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [item])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        window.verifying = True
+        with patch('tradutor_pgn.translation_library_window.run_with_progress') as run:
+            window.check_filtered_integrity()
+        run.assert_not_called()
+        self.assertIn('Aguarde', window.status_label.cget('text'))
+        window.verifying = False
+
+    def test_batch_integrity_uses_the_real_verifier_and_recovers_from_a_failure(self):
+        from tradutor_pgn.background_task import BackgroundTask
+        item = LibraryBundle(self.base / 'sumiu', 'ready')
+        window = TranslationLibraryWindow(self.root, self.base, lambda _: None, loader=lambda _: [item])
+        self.addCleanup(window.close)
+        self.wait_loaded(window)
+        module = 'tradutor_pgn.translation_library_window.'
+        with patch(module + 'run_with_progress') as run, patch(module + 'messagebox') as box:
+            window.check_filtered_integrity()
+            work = run.call_args.args[2]
+            result = work(BackgroundTask())
+            self.assertEqual(window.batch_integrity_button.cget('state'), 'disabled')
+            run.call_args.kwargs['on_success'](result)
+            self.assertIn('sumiu', box.showinfo.call_args.args[1])
+            self.assertEqual(window.batch_integrity_button.cget('state'), 'normal')
+
+            window.check_filtered_integrity()
+            run.call_args.kwargs['on_error'](OSError('x'))
+            self.assertIn('concluir', box.showerror.call_args.args[1])
+            self.assertEqual(window.batch_integrity_button.cget('state'), 'normal')
+
+            run.side_effect = RuntimeError('sem thread')
+            with self.assertRaisesRegex(RuntimeError, 'sem thread'):
+                window.check_filtered_integrity()
+            self.assertEqual(window.batch_integrity_button.cget('state'), 'normal')

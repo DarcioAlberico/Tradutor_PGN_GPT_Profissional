@@ -18,6 +18,7 @@ import unittest.mock
 from pathlib import Path
 
 import tradutor_pgn
+from tradutor_pgn import settings as settings_module
 from tradutor_pgn import (
     api_keys,
     app_paths,
@@ -1601,6 +1602,22 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(logs, [])
         (self.programa / "traducoes.db").write_bytes(b"SQLite format 3\x00")
         self.assertEqual(first_run.prepare_data_dir(), ["traducoes.db"])
+
+
+class PruneEditorDraftsTests(unittest.TestCase):
+    def test_the_oldest_drafts_go_first_and_undated_ones_before_them(self):
+        ajustes = {"editor_drafts": {
+            "novo": {"updated_at": "2026-12-03"},
+            "velho": {"updated_at": "2026-12-01"},
+            "estragado": "texto solto",
+            "meio": {"updated_at": "2026-12-02"},
+        }}
+        self.assertEqual(settings_module.prune_editor_drafts(ajustes, 2), 2)
+        self.assertEqual(sorted(ajustes["editor_drafts"]), ["meio", "novo"])
+        self.assertEqual(settings_module.prune_editor_drafts(ajustes, 2), 0)
+
+    def test_damaged_settings_have_nothing_to_prune(self):
+        self.assertEqual(settings_module.prune_editor_drafts({"editor_drafts": ["x"]}), 0)
 
 
 if __name__ == "__main__":

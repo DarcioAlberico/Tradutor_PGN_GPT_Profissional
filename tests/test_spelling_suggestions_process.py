@@ -410,3 +410,46 @@ def test_worker_accepts_the_longest_allowed_word(monkeypatch):
 def test_worker_stops_on_an_untrusted_dictionary_value(monkeypatch, bad):
     sent = run_worker(monkeypatch, FakeDictionary(["peão", bad, "pião"]), request(), request())
     assert sent == [{"kind": "ready"}, {"kind": "suggestion", "request_id": "a" * 32, "value": "peão"}]
+
+
+class StubbornProcess:
+    """A child that ignores `terminate`, and `kill` too when `immortal`."""
+    pid = 1
+
+    def __init__(self, immortal):
+        self.immortal, self.alive, self.signals = immortal, True, []
+
+    def is_alive(self):
+        return self.alive
+
+    def terminate(self):
+        self.signals.append("terminate")
+
+    def kill(self):
+        self.signals.append("kill")
+        self.alive = self.immortal
+
+    def join(self, timeout=None):
+        pass
+
+
+def test_a_child_that_ignores_terminate_is_killed():
+    worker = service()
+    child = worker._process = StubbornProcess(immortal=False)
+    worker._stop_child()
+    assert child.signals == ["terminate", "kill"]
+    assert worker._process is None
+    close_service(worker)
+
+
+def test_a_child_that_survives_kill_closes_the_service_to_new_work():
+    worker = service()
+    child = worker._process = StubbornProcess(immortal=True)
+    with pytest.raises(RuntimeError, match="did not stop"):
+        worker._stop_child()
+    assert worker._process is child
+    updates = []
+    worker.submit("one", "peao", updates.append)
+    assert [update.state for update in updates] == ["unavailable"]
+    child.alive = False
+    close_service(worker)

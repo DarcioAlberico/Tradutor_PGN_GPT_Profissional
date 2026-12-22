@@ -17,6 +17,7 @@ Precisam de display. Onde nao houver, as classes sao puladas.
 import gc
 import os
 import subprocess
+import queue
 import sys
 import threading
 import time
@@ -2977,6 +2978,25 @@ class SettingsWindowTests(MainWindowTestCase):
         )
 
 
+class OpenFolderTests(unittest.TestCase):
+    """`open_path_in_explorer` sem abrir o Explorer de verdade."""
+
+    def test_windows_uses_startfile(self):
+        abertas = []
+        with unittest.mock.patch.object(app_actions.os, "startfile", abertas.append, create=True):
+            app_actions.open_path_in_explorer("pasta")
+        self.assertEqual(abertas, ["pasta"])
+
+    def test_other_systems_use_their_opener(self):
+        import subprocess
+        for plataforma, abridor in (("darwin", "open"), ("linux", "xdg-open")):
+            with self.subTest(plataforma), unittest.mock.patch.object(app_actions, "os", object()), \
+                    unittest.mock.patch.object(sys, "platform", plataforma), \
+                    unittest.mock.patch.object(subprocess, "Popen") as abrir:
+                app_actions.open_path_in_explorer("pasta")
+                abrir.assert_called_once_with([abridor, "pasta"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -3083,6 +3103,56 @@ class SettingsCredentialCheckTests(MainWindowTestCase):
         self.assertEqual(chamadas, [])
         self.assertEqual(janela.test_result_label.cget("text").count("sem chave"), 3)
         self.assertEqual(janela.btn_test_keys.cget("state"), "normal")
+
+    def test_each_connection_test_waits_for_its_answer_and_frees_the_button(self):
+        """Os tres botoes de teste: a resposta demora, o botao fica preso ate ela
+        chegar, e so entao o texto aparece."""
+        liberar = threading.Event()
+        self.addCleanup(liberar.set)
+
+        def resposta(*_a, **_k):
+            liberar.wait(5)
+            return True, "respondeu"
+
+        self.patch(settings_window, "check_credentials", resposta)
+        self.patch(settings_window, "check_instance", resposta)
+        self.patch(settings_window.google_cloud_translation, "check_credentials", resposta)
+        janela = self.abre()
+        for acao, nome in ((janela.test_local_cli, "local_cli"), (janela.test_google_cloud_key, "google_cloud"),
+                           (janela.test_libre_instance, "libre")):
+            with self.subTest(nome):
+                liberar.clear()
+                botao, rotulo = getattr(janela, nome + "_test_button"), getattr(janela, nome + "_test_label")
+                acao()
+                fim = time.monotonic() + .3
+                self.pump_until(lambda: time.monotonic() > fim)
+                self.assertEqual(botao.cget("state"), "disabled")
+                liberar.set()
+                self.assertTrue(self.pump_until(lambda: botao.cget("state") == "normal"))
+                self.assertEqual(rotulo.cget("text"), "respondeu")
+
+    def test_closing_the_window_drops_a_pending_connection_test(self):
+        janela = self.abre()
+        resultados = queue.Queue()
+        janela._poll_connection_test(resultados, janela.libre_test_button, janela.libre_test_label)
+        janela.win.destroy()
+        resultados.put((True, "tarde demais"))
+        fim = time.monotonic() + .3
+        self.pump_until(lambda: time.monotonic() > fim)
+        janela._poll_connection_test(resultados, janela.libre_test_button, janela.libre_test_label)
+
+    def test_the_key_check_keeps_waiting_while_a_provider_is_slow(self):
+        liberar = threading.Event()
+        self.addCleanup(liberar.set)
+        self.patch(settings_window, "check_credentials", lambda *_a, **_k: (liberar.wait(5), "chave aceita"))
+        janela = self.abre()
+        janela.key_entries["deepseek"].insert(0, "ds-chave-1234")
+        janela.btn_test_keys.invoke()
+        fim = time.monotonic() + .3
+        self.pump_until(lambda: time.monotonic() > fim)
+        self.assertEqual(janela.btn_test_keys.cget("state"), "disabled")
+        liberar.set()
+        self.assertIn("DeepSeek: chave aceita", self.espera_resultado(janela))
 
 
 class HarnessGateTests(unittest.TestCase):

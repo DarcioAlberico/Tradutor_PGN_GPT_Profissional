@@ -482,3 +482,15 @@ def test_listener_replaced_between_pid_check_and_tcp_connect_never_receives_text
             server.shutdown()
             server.server_close()
             thread.join()
+
+
+def test_only_the_loopback_listener_on_the_port_counts():
+    from tradutor_pgn.languagetool_process import _loopback_listener_sockets
+    table = """  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1
+   1: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222 1
+   2: 0100007F:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1
+   3: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 444 1
+"""
+    assert _loopback_listener_sockets(table, 8080) == {"socket:[111]"}
+    assert _loopback_listener_sockets(table, 9999) == set()

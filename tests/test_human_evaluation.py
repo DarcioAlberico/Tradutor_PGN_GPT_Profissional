@@ -559,3 +559,13 @@ def test_main_records_the_population_before_the_selection(tmp_path, capsys):
     assert main(["preparar", str(fonte), str(cego), str(chave), "--estrato", "forma", "--por-estrato", "2"]) == 0
     assert json.loads(chave.read_text(encoding="utf-8"))["selecao"] == {
         "estratos": ["forma"], "por_estrato": 2, "semente": None, "populacao": 5, "selecionadas": 4}
+
+
+def test_a_failed_pair_removes_only_the_file_it_created(tmp_path):
+    from tradutor_pgn.human_evaluation import _write_new_pair
+    blind, key = tmp_path / "cego.json", tmp_path / "chave.json"
+    key.write_text("preservar", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        _write_new_pair(str(blind), str(key), {"fichas": []}, {})
+    assert not blind.exists()
+    assert key.read_text(encoding="utf-8") == "preservar"

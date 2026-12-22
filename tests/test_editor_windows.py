@@ -796,6 +796,36 @@ class GlossaryRevisionEditorTests(EditorWindowTestCase):
         self.assertIn("rascunho original", prompt)
         self.assertIn("atual externo", prompt)
 
+    def _duplicate_rook(self):
+        """O banco recusa a copia identica; a que so difere por espacos, gravada
+        por fora, passa — e e a mesma regra."""
+        from tradutor_pgn.glossary_catalog import GlossaryEntryDraft
+        self.catalog.add(GlossaryEntryDraft("bishop", "bispo"), 1)
+        with closing(sqlite3.connect(self.catalog.db_path)) as conn, conn:
+            conn.execute("UPDATE glossary_entries SET original_text='queen ', replacement_text='dama' "
+                         "WHERE original_text='bishop'")
+        self.editor.close_editor()
+        self.editor = glossary_editor.open_glossary_editor(self.app)
+        self.pump()
+
+    def test_dedup_removes_exact_copies_only_after_confirmation(self):
+        self._duplicate_rook()
+        self.dialogs.askyesno_result = False
+        self.editor.deduplicate_entries()
+        self.assertEqual(len(self.catalog.list_entries().entries), 4)
+
+        self.dialogs.askyesno_result = True
+        self.editor.deduplicate_entries()
+        self.assertEqual([entry.original_text for entry in self.catalog.list_entries().entries],
+                         ["rook", "rook", "queen"])
+        self.assertIn("1 duplicata(s) removida(s)", self.editor.msg_label.cget("text"))
+
+    def test_a_failed_dedup_says_why_and_keeps_the_catalog(self):
+        with unittest.mock.patch.object(self.editor.catalog, "deduplicate", side_effect=OSError("disco cheio")):
+            self.editor.deduplicate_entries()
+        self.assertIn("disco cheio", self.dialogs.messages("error")[-1])
+        self.assertEqual(len(self.catalog.list_entries().entries), 3)
+
 
 class GlossaryConflictEditorTests(EditorWindowTestCase):
     """Garantia S9: a janela diz qual regra do conflito esta valendo.
@@ -6550,6 +6580,21 @@ class StatsWindowIsReallyNotEditableTests(EditorWindowTestCase):
 
         self.assertIsNone(janela.save_csv())
 
+    def test_the_report_is_saved_where_the_user_chose(self):
+        destino = Path(self.base) / "relatorio.txt"
+        self.janela.save_report()
+        self.assertFalse(destino.exists(), "cancelar nao grava")
+
+        self.file_dialogs.answer = str(destino)
+        self.janela.save_report()
+        self.assertEqual(destino.read_text(encoding="utf-8-sig"), self.RELATORIO + "\n")
+        self.assertTrue(destino.read_bytes().startswith(b"\xef\xbb\xbf"), "sem BOM o Bloco de Notas erra o acento")
+
+    def test_a_report_that_cannot_be_saved_is_said(self):
+        self.file_dialogs.answer = str(Path(self.base) / "pasta-que-nao-existe" / "relatorio.txt")
+        self.janela.save_report()
+        self.assertIn("Nao foi possivel salvar", self.dialogs.messages("error")[-1])
+
 
 class HistoryWindowSaysWhatChangedTests(EditorWindowTestCase):
     """Garantia F25: o historico pergunta antes e mostra o que mudou (22.12).
@@ -8411,6 +8456,22 @@ class RepeatedEditsWindowTests(EditorWindowTestCase):
         )
         self.assertIn("sem regra", self.rotulos(janela)[0])
 
+    def test_a_decision_that_cannot_be_saved_leaves_the_item_in_the_list(self):
+        from tradutor_pgn.curation_state import DecisionChanged
+        janela = self.abrir()
+        antes = [(item["old"], item["new"]) for item in janela.items]
+        for erro, dito in ((OSError("disco cheio"), "disco cheio"), (DecisionChanged(), "mudou em outra janela")):
+            with self.subTest(erro=type(erro).__name__), \
+                    unittest.mock.patch.object(repeated_edits_window, "set_ignored", side_effect=erro):
+                janela.toggle_ignored()
+                self.assertIn(dito, self.dialogs.messages("warning")[-1])
+                self.assertEqual([(item["old"], item["new"]) for item in janela.items], antes)
+
+        janela.toggle_ignored()
+        self.assertEqual(janela.items, [], "a troca ignorada sai da lista")
+        janela.toggle_ignored()
+        self.assertEqual(janela.items, [], "sem item selecionado nao ha o que decidir")
+
 
 class EditorBoardTests(EditorWindowTestCase):
     """O quadro do tabuleiro no painel de sugestoes (ROADMAP 28.8, O5): so
@@ -8762,6 +8823,20 @@ class EditorSimilarTests(EditorWindowTestCase):
         self.pump()
         self.editor.similar_row.update_idletasks()
         self.assertLessEqual(self.editor.similar_row.winfo_reqwidth(), edit_window.SUGGESTION_PANE_MIN)
+
+    def test_one_click_says_where_the_suggestion_came_from(self):
+        self.abrir(self.ALVO)
+        self.assertTrue(self.esperar(lambda: self.editor.similar_items))
+        antes = self.editor.draft_text()
+        self.editor.similar_toggle.invoke()
+        self.editor.similar_buttons[0].invoke()
+        aviso = self.editor.msg_label.cget("text")
+        self.assertIn("chances are about even, Kamsky", aviso)
+        self.assertEqual(self.editor.draft_text(), antes, "um clique so mostra")
+
+        self.editor.show_message("intacta")
+        self.editor.preview_similar(5)
+        self.assertEqual(self.editor.msg_label.cget("text"), "intacta")
 
 
 class TooltipTests(EditorWindowTestCase):
@@ -9762,6 +9837,24 @@ class WritingEditorTests(GuiTestCase):
                   editor._writing_history.undo_token) for editor in (self.editor, other)]
         self.assertEqual(before, after)
         self.assertEqual(service.analyze_initial(self.editor.writing_request()).issues, ())
+
+    def test_clicking_a_marked_word_selects_its_issue(self):
+        item = self.ready()
+        text, panel = self.editor.trans_text, self.editor.writing_panel
+
+        def clicar(indice):
+            self.pump_until(lambda: text.bbox(indice))
+            x, y, _w, _h = text.bbox(indice)
+            text.event_generate("<ButtonRelease-1>", x=x + 1, y=y + 1)
+            self.pump()
+
+        text.insert("end-1c", " fim")
+        self.ready()
+        panel.selected_index = None
+        clicar("end-2c")
+        self.assertIsNone(panel.selected_index, "fora da marca nada muda")
+        clicar(self.editor.writing_index(item.start))
+        self.assertEqual(panel.selected_index, 0)
 
     def test_revision_change_between_replacement_calculation_and_mutation_preserves_draft(self):
         from tradutor_pgn.personal_dictionary import PersonalDictionary

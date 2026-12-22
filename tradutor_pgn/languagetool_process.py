@@ -67,13 +67,19 @@ def _windows_listener_owned(port: int, pid: int) -> bool:
     return False
 
 
-def _linux_listener_owned(port: int, pid: int) -> bool:
+def _loopback_listener_sockets(table: str, port: int) -> set[str]:
+    """`socket:[inode]` of each 127.0.0.1 listener on `port` in /proc/net/tcp."""
     inodes = set()
-    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+    for line in table.splitlines()[1:]:
         row = line.split()
         address, local_port_hex = row[1].split(":")
         if row[3] == "0A" and address == "0100007F" and int(local_port_hex, 16) == port:
             inodes.add(f"socket:[{row[9]}]")
+    return inodes
+
+
+def _linux_listener_owned(port: int, pid: int) -> bool:
+    inodes = _loopback_listener_sockets(Path("/proc/net/tcp").read_text(), port)
     return any(os.readlink(fd) in inodes for fd in Path(f"/proc/{pid}/fd").iterdir())
 
 

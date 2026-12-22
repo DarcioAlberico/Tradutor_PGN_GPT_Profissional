@@ -1054,5 +1054,47 @@ class DiffSpansTests(unittest.TestCase):
         self.assertEqual(len(faixas_depois), 5)
 
 
+class MaximizeFallbackTests(unittest.TestCase):
+    """`bring_window_to_front(maximize=True)` onde o Tk nao conhece "zoomed"."""
+
+    class Janela:
+        def __init__(self, recusa):
+            self.recusa, self.feito = recusa, []
+
+        def _faz(self, nome, *args):
+            if nome in self.recusa:
+                raise RuntimeError(nome)
+            self.feito.append((nome, *args))
+
+        def state(self, valor):
+            self._faz(valor)
+
+        def attributes(self, nome, valor):
+            self._faz(nome, valor)
+
+        def geometry(self, valor):
+            self._faz("geometry", valor)
+
+        def after(self, ms, func):
+            if ms == 50:
+                func()
+
+        def __getattr__(self, nome):
+            return {"winfo_screenwidth": lambda: 800, "winfo_screenheight": lambda: 600}.get(
+                nome, lambda *a: self._faz(nome, *a))
+
+    def maximizada_com(self, *recusa):
+        janela = self.Janela(recusa)
+        window_utils.bring_window_to_front(janela, maximize=True)
+        self.assertIn(("focus_force",), janela.feito, "a janela sobe de qualquer jeito")
+        return [f for f in janela.feito if f[0] in ("zoomed", "-zoomed", "geometry")]
+
+    def test_each_refusal_falls_to_the_next_way(self):
+        self.assertEqual(self.maximizada_com(), [("zoomed",)])
+        self.assertEqual(self.maximizada_com("zoomed"), [("-zoomed", True)])
+        self.assertEqual(self.maximizada_com("zoomed", "-zoomed"), [("geometry", "800x600+0+0")])
+        self.assertEqual(self.maximizada_com("zoomed", "-zoomed", "geometry"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

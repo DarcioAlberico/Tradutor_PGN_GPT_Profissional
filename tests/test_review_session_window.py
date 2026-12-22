@@ -266,3 +266,35 @@ class ReviewSessionWindowTests(EditorWindowTestCase):
         self.assertFalse(restored)
         self.assertEqual(messages[-1], "O ponto guardado não está mais no filtro")
         self.assertEqual((self.editor.current["id"], self.editor.state.active_search), before)
+
+    def test_a_bookmark_needs_an_open_row_and_a_writable_file(self):
+        with patch.object(edit_window, "update_settings", side_effect=OSError("disco cheio")):
+            self.assertFalse(self.editor.save_review_bookmark())
+        self.assertIn("guardar o ponto", self.editor.msg_label.cget("text"))
+
+        with patch.object(self.editor, "save_changes", side_effect=lambda: self.editor.clear_current()):
+            self.assertFalse(self.editor.save_review_bookmark())
+        self.assertIn("saiu do filtro", self.editor.msg_label.cget("text"))
+
+        self.assertFalse(self.editor.save_review_bookmark())
+        self.assertIn("Selecione uma", self.editor.msg_label.cget("text"))
+
+    def test_automatic_rules_reload_the_list_and_keep_the_open_row(self):
+        self.editor.select_index(1)
+        aberta = self.editor.current["id"]
+        with patch.object(edit_window, "apply_automatic_rules_to_database") as aplicar:
+            self.editor.apply_automatic_rules_for_current_language()
+        concluido = aplicar.call_args.kwargs["on_finish"]
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE comments SET translated_comment = 'reescrita'")
+
+        concluido({"changed": 0})
+        self.assertNotEqual(self.editor.draft_text(), "reescrita")
+        concluido({"changed": 2})
+        self.assertEqual((self.editor.current["id"], self.editor.draft_text()), (aberta, "reescrita"))
+        self.assertIn("2 traducao", self.editor.msg_label.cget("text"))
+
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("DELETE FROM comments")
+        concluido({"changed": 1})
+        self.assertIsNone(self.editor.current["id"])

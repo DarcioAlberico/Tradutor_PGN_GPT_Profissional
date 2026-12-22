@@ -758,12 +758,30 @@ class SettingsWindow:
         except tk.TclError:
             pass
 
+    def _poll_connection_test(self, results, button, label):
+        """Espera, na thread do Tk, o `(ok, mensagem)` de um teste de conexao."""
+        def poll():
+            try:
+                ok, message = results.get_nowait()
+            except queue.Empty:
+                self._poll_connection_test(results, button, label)
+                return
+            try:
+                button.configure(state="normal")
+                label.configure(text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
+            except tk.TclError:  # a janela fechou no meio
+                pass
+
+        try:
+            self.win.after(100, poll)
+        except tk.TclError:  # a janela fechou no meio
+            pass
+
     def test_local_cli(self):
         """Confere programa e modelo fora da thread da interface; nada é gravado."""
         comando = self.local_cli_command_var.get().strip()
         modelo = self.model_vars[TRANSLATION_PROVIDER_LOCAL_CLI].get().strip()
-        self._local_cli_results = queue.Queue()
-        results = self._local_cli_results
+        results = queue.Queue()
         self.local_cli_test_button.configure(state="disabled")
         self.local_cli_test_label.configure(text="Testando o programa…", text_color=MUTED_TEXT_COLOR)
 
@@ -774,23 +792,7 @@ class SettingsWindow:
                 results.put((False, f"Não foi possível testar o programa: {exc}"))
 
         threading.Thread(target=run, daemon=True).start()
-        self.win.after(100, self._poll_local_cli_test)
-
-    def _poll_local_cli_test(self):
-        try:
-            ok, message = self._local_cli_results.get_nowait()
-        except queue.Empty:
-            try:
-                self.win.after(100, self._poll_local_cli_test)
-            except tk.TclError:
-                pass
-            return
-        try:
-            self.local_cli_test_button.configure(state="normal")
-            self.local_cli_test_label.configure(
-                text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
-        except tk.TclError:
-            pass
+        self._poll_connection_test(results, self.local_cli_test_button, self.local_cli_test_label)
 
     def test_google_cloud_key(self):
         """Consulta só a lista de idiomas, fora da thread da interface; o que
@@ -800,8 +802,7 @@ class SettingsWindow:
             pid, google_cloud_translation.ENV_VAR)
         source = self.app.source_language.get()
         target = self.app.target_language.get()
-        self._google_cloud_results = queue.Queue()
-        results = self._google_cloud_results
+        results = queue.Queue()
         self.google_cloud_test_button.configure(state="disabled")
         self.google_cloud_test_label.configure(text="Testando a chave…", text_color=MUTED_TEXT_COLOR)
 
@@ -812,30 +813,14 @@ class SettingsWindow:
                 results.put((False, "Não foi possível testar a chave do Google Cloud Translation."))
 
         threading.Thread(target=run, daemon=True).start()
-        self.win.after(100, self._poll_google_cloud_test)
-
-    def _poll_google_cloud_test(self):
-        try:
-            ok, message = self._google_cloud_results.get_nowait()
-        except queue.Empty:
-            try:
-                self.win.after(100, self._poll_google_cloud_test)
-            except tk.TclError:
-                pass
-            return
-        try:
-            self.google_cloud_test_button.configure(state="normal")
-            self.google_cloud_test_label.configure(text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
-        except tk.TclError:
-            pass
+        self._poll_connection_test(results, self.google_cloud_test_button, self.google_cloud_test_label)
 
     def test_libre_instance(self):
         """Executa a consulta de idiomas fora da thread da interface."""
         url = self.libre_url_var.get().strip()
         source = self.app.source_language.get()
         target = self.app.target_language.get()
-        self._libre_test_results = queue.Queue()
-        results = self._libre_test_results
+        results = queue.Queue()
         self.libre_test_button.configure(state="disabled")
         self.libre_test_label.configure(text="Testando conexão e idiomas…")
 
@@ -846,22 +831,7 @@ class SettingsWindow:
                 results.put((False, "Não foi possível testar a instância LibreTranslate."))
 
         threading.Thread(target=run, daemon=True).start()
-        self.win.after(100, self._poll_libre_test)
-
-    def _poll_libre_test(self):
-        try:
-            ok, message = self._libre_test_results.get_nowait()
-        except queue.Empty:
-            try:
-                self.win.after(100, self._poll_libre_test)
-            except tk.TclError:
-                pass
-            return
-        try:
-            self.libre_test_button.configure(state="normal")
-            self.libre_test_label.configure(text=message, text_color=OK_TEXT_COLOR if ok else ERROR_TEXT_COLOR)
-        except tk.TclError:
-            pass
+        self._poll_connection_test(results, self.libre_test_button, self.libre_test_label)
 
     def build_llm_section(self):
         frame = self.section(3, "Modelos de linguagem (Claude, ChatGPT, DeepSeek)")

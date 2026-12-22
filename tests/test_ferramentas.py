@@ -4470,5 +4470,42 @@ class ExportCsvIdColumnTests(unittest.TestCase):
         self.assertEqual(len(gravadas), 1, "so o cabecalho")
 
 
+class ExportTmxButtonTests(unittest.TestCase):
+    """O botao "Exportar TMX": o caminho escolhido, a operacao em segundo plano
+    e o aviso de fim, que sempre chega a quem pediu."""
+
+    def setUp(self):
+        pasta = tempfile.TemporaryDirectory()
+        self.addCleanup(pasta.cleanup)
+        self.base = Path(pasta.name)
+        self.app = types.SimpleNamespace(root=None, output_db=str(self.base / "t.db"), log_message=lambda _m: None)
+        conn = initialize_database(self.app.output_db)
+        save_translation(conn.cursor(), "good move", "bom lance", "pt", "en")
+        conn.commit()
+        conn.close()
+        self.fim = []
+
+    def exportar(self, caminho):
+        with unittest.mock.patch.object(db_tools.filedialog, "asksaveasfilename", return_value=caminho), \
+                unittest.mock.patch.object(db_tools, "messagebox") as caixa:
+            db_tools.export_tmx(self.app, on_finish=lambda: self.fim.append(True))
+        return caixa
+
+    def test_the_chosen_file_is_written_and_counted(self):
+        SynchronousProgress().install(self, db_tools)
+        destino = self.base / "memoria.tmx"
+        caixa = self.exportar(str(destino))
+        self.assertIn("bom lance", destino.read_text(encoding="utf-8"))
+        self.assertIn("1 unidade(s)", caixa.showinfo.call_args.args[1])
+        self.assertEqual(self.fim, [True])
+
+    def test_choosing_no_file_starts_nothing(self):
+        progresso = SynchronousProgress()
+        progresso.install(self, db_tools)
+        self.exportar("")
+        self.assertEqual(progresso.chamadas, [])
+        self.assertEqual(self.fim, [True])
+
+
 if __name__ == "__main__":
     unittest.main()
