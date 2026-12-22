@@ -129,7 +129,7 @@ def _unsafe_part(part: str) -> bool:
 def _safe_path(name: str) -> PurePosixPath:
     path = PurePosixPath(name)
     parts = name.rstrip("/").split("/")
-    if not parts or path.is_absolute() or "\\" in name or any(_unsafe_part(p) for p in parts):
+    if path.is_absolute() or "\\" in name or any(_unsafe_part(p) for p in parts):
         raise ValueError(f"unsafe archive path: {name}")
     return path
 

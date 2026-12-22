@@ -582,7 +582,7 @@ def test_full_review_clears_the_audit_with_attribution(tmp_path, monkeypatch):
     assert {r["reviewed_by"] for r in audit["resolved_by_review"]} == {"Revisor"}
 
 
-@pytest.mark.parametrize("name", ["tool/ctrl\x01char", "tool/space ", "tool//double", "tool/./here", "tool/nul.txt", "tool/LPT1.log", 'tool/a"b'])
+@pytest.mark.parametrize("name", ["tool/ctrl\x01char", "tool/space ", "tool//double", "tool/./here", "tool/nul.txt", "tool/LPT1.log", 'tool/a"b', "", "/"])
 def test_safe_path_rejects_each_windows_hazard(name):
     with pytest.raises(ValueError, match="unsafe archive path"):
         packaging._safe_path(name)
