@@ -1427,6 +1427,9 @@ class TranslationEditorMethodCoverageTests(EditorWindowTestCase):
             self.editor, "report_draft_saved",
             side_effect=lambda ok: delivered.append((threading.get_ident(), ok)),
         ):
+            # So a gravacao pedida aqui: a automatica, ja agendada pela edicao,
+            # dispararia junto numa maquina ocupada.
+            self.editor.cancel_draft_save()
             self.editor.persist_current_draft()
             deadline = time.monotonic() + 5
             while not delivered and time.monotonic() < deadline:
@@ -9929,7 +9932,9 @@ class WritingEditorTests(GuiTestCase):
                 settings.write_writing_settings({"spelling_enabled": enabled})
                 started = time.monotonic()
                 self.assertTrue(self.editor._sync_writing_preferences())
-                self.assertLess(time.monotonic() - started, .1)
+                # O dono segura a trava por ate 2 s; meio segundo ainda prova
+                # que ninguem esperou por ela, e nao acusa a maquina ocupada.
+                self.assertLess(time.monotonic() - started, .5)
             callback(SuggestionSnapshot(("erro", "nova"), "partial"))
             self.editor.apply_issue(item, "erro")
             self.pump()
@@ -11007,6 +11012,30 @@ class TextUndoHistoryTests(GuiTestCase):
         from tradutor_pgn.editor_undo import TextUndoHistory
         self.text = tk.Text(self.root, undo=True)
         self.history = TextUndoHistory(self.text)
+
+    def test_copying_with_nothing_selected_does_not_end_the_main_loop(self):
+        """Ctrl+C sem selecao fechava o programa: o Tcl trata o erro de
+        `get sel.first`, mas o tkinter sai do `mainloop` se a excecao passou
+        por um comando Python."""
+        self.text.insert("1.0", "abc")
+        self.root.clipboard_clear()
+        self.root.clipboard_append("antes")
+        depois = []
+        self.root.after(1, lambda: self.text.event_generate("<<Copy>>"))
+        self.root.after(100, lambda: (depois.append(True), self.root.quit()))
+
+        self.root.mainloop()
+
+        self.assertEqual(depois, [True])
+        self.assertEqual(self.root.clipboard_get(), "antes")
+        with self.assertRaisesRegex(tk.TclError, "sel"):
+            self.text.get("sel.first", "sel.last")
+
+    def test_copying_a_selection_still_copies_it(self):
+        self.text.insert("1.0", "um {dois} $tres [quatro]")
+        self.text.tag_add("sel", "1.3", "end-1c")
+        self.text.event_generate("<<Copy>>")
+        self.assertEqual(self.root.clipboard_get(), "{dois} $tres [quatro]")
 
     def test_native_typing_delete_and_redo_keep_distinct_group_identities(self):
         text, history = self.text, self.history

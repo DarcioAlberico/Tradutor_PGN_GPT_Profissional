@@ -7,11 +7,25 @@ their normal boundaries.
 """
 
 
+import tkinter as tk
+
+# Tk's own bindings use widget errors as answers: Ctrl+C runs
+# `catch {$w get sel.first sel.last}` to learn whether anything is selected.
+# tkinter ends `mainloop` when a Python command raises, even under that `catch`,
+# so the Python side answers with the error and this procedure raises it in Tcl.
+_WIDGET_PROCEDURE = """
+lassign [{%s} {*}$args] failed answer
+if {$failed} {return -code error $answer}
+return $answer
+"""
+
+
 class TextUndoHistory:
     def __init__(self, text):
         self.text = text
         self.tk = text.tk
         self.original = text._w + "_undo_original"
+        self.proxy = text._w + "_undo_proxy"
         self.undo = []
         self.redo = []
         self.boundary = True
@@ -20,7 +34,8 @@ class TextUndoHistory:
         self.replaying = False
         self.allow_action = None
         self.tk.call("rename", text._w, self.original)
-        self.tk.createcommand(text._w, self._command)
+        self.tk.createcommand(self.proxy, self._answer)
+        self.tk.call("proc", text._w, "args", _WIDGET_PROCEDURE % self.proxy)
         self.tk.call(self.original, "configure", "-autoseparators", False)
         text.bind("<Destroy>", self._destroy, add="+")
 
@@ -35,6 +50,7 @@ class TextUndoHistory:
     def _destroy(self, event):
         if event.widget is self.text:
             self.tk.deletecommand(self.text._w)
+            self.tk.deletecommand(self.proxy)
             self.allow_action = None
             self.text = self.tk = None
 
@@ -48,6 +64,13 @@ class TextUndoHistory:
             if self.tk.call(self.original, "compare", start, "<", end):
                 return True
         return False
+
+    def _answer(self, *args):
+        """`(failed, answer)` of a widget command, for `_WIDGET_PROCEDURE`."""
+        try:
+            return False, self._command(*args)
+        except tk.TclError as error:
+            return True, str(error)
 
     def _command(self, *args):
         if self.replaying:
