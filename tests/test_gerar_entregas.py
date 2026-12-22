@@ -29,6 +29,7 @@ def roteiro(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "EXE", str(exe))
     monkeypatch.setattr(module, "SAIDA", str(saida))
     monkeypatch.setattr(module.shutil, "which", lambda nome: "C:/uv/uv.exe")
+    module.iscc_real = module._iscc
     monkeypatch.setattr(module, "_iscc", lambda: "C:/inno/ISCC.exe")
     monkeypatch.setattr(module, "build_provenance", lambda raiz, versao: module.registro.append("proveniencia") or {})
     monkeypatch.setattr(module, "validate_bundle",
@@ -152,3 +153,53 @@ def test_a_full_build_packages_then_lists_only_this_runs_files(roteiro, monkeypa
     assert listadas == [f"  {nome}  (0.0 MB)" for nome in sorted(
         prefixo + sufixo for sufixo in ("-SHA256SUMS.txt", "-instalador.exe", "-portatil.zip",
                                         "-proveniencia.json", "-sbom-lock.json"))]
+
+
+def _instalar_inno(pasta):
+    pasta.mkdir(parents=True, exist_ok=True)
+    iscc = pasta / "ISCC.exe"
+    iscc.write_bytes(b"MZ")
+    return str(iscc)
+
+
+@pytest.fixture
+def sem_inno(roteiro, tmp_path, monkeypatch):
+    """As tres pastas de programas existem e o Inno Setup nao esta em nenhuma."""
+    monkeypatch.setattr(roteiro.shutil, "which", lambda nome: None)
+    pastas = {}
+    for variavel in ("LOCALAPPDATA", "ProgramFiles(x86)", "ProgramFiles"):
+        pastas[variavel] = tmp_path / variavel
+        pastas[variavel].mkdir()
+        monkeypatch.setenv(variavel, str(pastas[variavel]))
+    return pastas
+
+
+@pytest.mark.parametrize("variavel, sub", [
+    ("LOCALAPPDATA", "Programs/Inno Setup 6"),
+    ("ProgramFiles(x86)", "Inno Setup 6"),
+    ("ProgramFiles", "Inno Setup 6"),
+])
+def test_inno_setup_is_found_where_each_install_mode_puts_it(roteiro, sem_inno, variavel, sub):
+    assert roteiro.iscc_real() is None
+    esperado = _instalar_inno(sem_inno[variavel] / sub)
+    assert os.path.samefile(roteiro.iscc_real(), esperado)
+
+
+def test_inno_setup_on_the_path_wins_and_missing_variables_are_skipped(roteiro, sem_inno, tmp_path, monkeypatch):
+    instalado = _instalar_inno(sem_inno["ProgramFiles"] / "Inno Setup 6")
+    monkeypatch.delenv("LOCALAPPDATA")
+    monkeypatch.delenv("ProgramFiles(x86)")
+    assert os.path.samefile(roteiro.iscc_real(), instalado)
+    no_path = _instalar_inno(tmp_path / "no-path")
+    monkeypatch.setattr(roteiro.shutil, "which", lambda nome: no_path if nome == "ISCC.exe" else None)
+    assert roteiro.iscc_real() == no_path
+
+
+def test_a_package_that_was_not_rewritten_is_not_delivered(roteiro, monkeypatch):
+    prefixo = f"PGN-Tradutor-Pro-{roteiro.__version__}"
+    for sufixo in ("-portatil.zip", "-instalador.exe"):
+        (roteiro.saida / (prefixo + sufixo)).write_bytes(b"da rodada anterior")
+    monkeypatch.setattr(roteiro, "_rodar", lambda passo, comando, env=None: None)
+    with pytest.raises(SystemExit, match="não foi criada ou atualizada"):
+        _rodar(roteiro, [])
+    assert not (roteiro.saida / (prefixo + "-SHA256SUMS.txt")).exists()
