@@ -588,6 +588,37 @@ class AvaliarTests(PastaTemporaria):
         self.assertEqual(saida, relatorio + "\ngravado em piloto/relatorio.md\n")
 
 
+class ApurarTests(PastaTemporaria):
+    def test_the_filled_sheet_is_tallied_by_engine(self):
+        piloto.PASTA.mkdir()
+        # Como o Excel a devolve: BOM, `;`, e um original com `;` e quebra de linha dentro.
+        (piloto.PASTA / "folha-cega-modelo-x.csv").write_text(
+            "n;id;original;traducao_A;traducao_B;aceito_A;aceito_B;melhor\n"
+            '1;10;"one; two\nthree";a;b;S;N;A\n'
+            "2;11;o;a;b; s ;S;b\n"
+            "3;12;o;a;b;S;N;=\n"
+            "4;13;o;a;b;;;\n",
+            encoding="utf-8-sig",
+        )
+        lados = {"1": ("modelo-x", "google-hoje"), "2": ("google-hoje", "modelo-x"),
+                 "3": ("google-hoje", "modelo-x"), "4": ("modelo-x", "outro")}
+        (piloto.PASTA / "gabarito-modelo-x.json").write_text(
+            json.dumps({n: {"A": a, "B": b} for n, (a, b) in lados.items()}), encoding="utf-8")
+        saida = self.capturar(piloto.main, ["apurar", "--modelo", "modelo-x"])
+        self.assertEqual(saida, (
+            "Leitura cega — 4 linhas\n"
+            "  modelo-x: 2/3 aceitas sem editar = 67 %; preferido em 2 linha(s)\n"
+            "  google-hoje: 2/3 aceitas sem editar = 67 %; preferido em 0 linha(s)\n"
+            "  outro: 0/0 aceitas sem editar = nan %; preferido em 0 linha(s)\n"
+            "Barra de 28.7: >= 80 % aceitas sem editar (Google hoje: 64 % no banco de dev).\n"
+        ))
+
+    def test_without_the_sheet_the_command_stops_and_names_it(self):
+        with self.assertRaises(SystemExit) as parada:
+            self.capturar(piloto.main, ["apurar", "--modelo", "modelo-x"])
+        self.assertEqual(parada.exception.code, f"Falta {piloto.PASTA / 'folha-cega-modelo-x.csv'}.")
+
+
 class SortearTests(unittest.TestCase):
     def test_the_draw_is_reproducible_and_each_stratum_takes_its_quota(self):
         linhas = [linha(n, f"move {n} after") for n in range(10)]

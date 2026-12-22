@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import zipfile
 from types import SimpleNamespace
 
@@ -138,6 +139,15 @@ def synthetic_approval_authority(tmp_path, monkeypatch):
     monkeypatch.setattr(packaging, "APPROVAL", tmp_path / "synthetic-approval.json")
 
 
+def write_synthetic_approval(text):
+    # The autouse fixture above covers this module only: a test elsewhere that
+    # imports `bundle` still points at the user's real licensing decision.
+    if packaging.APPROVAL.resolve().is_relative_to(packaging.ROOT.resolve()):
+        raise RuntimeError(f"refusing to write a synthetic approval inside the repository: {packaging.APPROVAL}; "
+                           "point packaging.APPROVAL at tmp_path (import synthetic_approval_authority)")
+    packaging.APPROVAL.write_text(text, encoding="utf-8")
+
+
 def approve_synthetic_bundle(root):
     proof = {"path": "LICENSES/LanguageTool-LGPL-2.1.txt", "sha256": packaging.sha256(root / "LICENSES/LanguageTool-LGPL-2.1.txt")}
     value = {"schema": 1, "status": "approved", "reviewed_by": "synthetic test fixture only", "reviewed_on": "2000-01-01",
@@ -147,7 +157,7 @@ def approve_synthetic_bundle(root):
                                  source={"decision": "approved", "url": "https://example.invalid/synthetic", "sha256": proof["sha256"], "evidence": [proof]},
                                  notices={"decision": "approved", "files": [proof]})
                             for name, digest in packaging.approval_components(root).items()]}
-    packaging.APPROVAL.write_text(json.dumps(value), encoding="utf-8")
+    write_synthetic_approval(json.dumps(value))
     (root / "release-approval.json").write_bytes(packaging.APPROVAL.read_bytes())
 
 
@@ -165,6 +175,18 @@ def bundle(tmp_path):
     approve_synthetic_bundle(root)
     packaging.write_manifest(root)
     return root
+
+
+@pytest.mark.parametrize("writer", ["bundle", "upstream"])
+def test_synthetic_approval_never_replaces_the_repository_decision(tmp_path, monkeypatch, request, writer):
+    decision = tmp_path / "repository/recursos/languagetool-release-approval.json"
+    decision.parent.mkdir(parents=True)
+    decision.write_bytes(b"the user's decision")
+    monkeypatch.setattr(packaging, "ROOT", tmp_path / "repository")
+    monkeypatch.setattr(packaging, "APPROVAL", decision)
+    with pytest.raises(RuntimeError, match="inside the repository"):
+        bundle(tmp_path) if writer == "bundle" else request.getfixturevalue("upstream")
+    assert decision.read_bytes() == b"the user's decision"
 
 
 def test_complete_bundle_validates_without_jdk(tmp_path):
@@ -462,7 +484,7 @@ def test_approval_requires_a_separate_decision_for_each_legal_part(tmp_path, par
     root = bundle(tmp_path)
     approval = json.loads(packaging.APPROVAL.read_text())
     approval["components"][0][part]["decision"] = "pending"
-    packaging.APPROVAL.write_text(json.dumps(approval))
+    write_synthetic_approval(json.dumps(approval))
     (root / "release-approval.json").write_bytes(packaging.APPROVAL.read_bytes())
     packaging.write_manifest(root)
     with pytest.raises(ValueError, match="component approval"):
@@ -662,7 +684,7 @@ def test_approval_components_cover_poms_dictionaries_natives_and_trees(tmp_path)
 def _rewrite_approval(root, change):
     approval = json.loads(packaging.APPROVAL.read_text())
     change(approval)
-    packaging.APPROVAL.write_text(json.dumps(approval))
+    write_synthetic_approval(json.dumps(approval))
     (root / "release-approval.json").write_bytes(packaging.APPROVAL.read_bytes())
 
 
@@ -811,3 +833,317 @@ def test_sbom_records_manifest_inherited_licenses_loose_dictionaries_and_runtime
     assert upstream["version"] == locked["version"]
     assert upstream["externalReferences"] == [{"type": "distribution", "url": locked["url"]}, {"type": "vcs", "url": locked["source"]}]
     assert {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}.items() <= bom.items()
+
+
+# ---- fetch, runtime and smoke end to end: only the network, the JDK tools and java.exe are replaced
+
+
+def _put(root, files):
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+@pytest.fixture
+def upstream(tmp_path, monkeypatch):
+    """A lock pinned to two tiny archives, served in place of the official hosts."""
+    lock = json.loads(packaging.LOCK.read_text(encoding="utf-8"))
+    extras = {"languagetool": ["org/languagetool/resource/de/german.txt", "libs/junit.jar"], "jdk": []}
+    served = {}
+    for name, spec in lock["packages"].items():
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as zipped:
+            for item in [*spec["expected"], *extras[name]]:
+                zipped.writestr(f"{spec['root']}/{item}", archive("x.txt") if item.endswith(".jar") else item)
+        served[spec["url"]] = data.getvalue()
+        spec["sha256"] = hashlib.sha256(data.getvalue()).hexdigest()
+    path = tmp_path / "lock.json"
+    path.write_text(json.dumps(lock), encoding="utf-8")
+    monkeypatch.setattr(packaging, "LOCK", path)
+    monkeypatch.setattr(packaging.load_lock, "__defaults__", (path,))
+    write_synthetic_approval('{"status": "synthetic"}')
+    requested = []
+
+    def open_url(url):
+        requested.append(url)
+        return io.BytesIO(served[url])
+
+    monkeypatch.setattr(packaging, "_open_url", open_url)
+    return SimpleNamespace(served=served, requested=requested, lock=path)
+
+
+def test_fetch_publishes_pruned_sources_with_a_matching_inventory(tmp_path, upstream):
+    vendor, cache = tmp_path / "build/vendor", tmp_path / "cache"
+    _put(vendor, {"old.txt": b"previous vendor"})
+    packaging.fetch(vendor, cache)
+
+    assert upstream.requested == list(upstream.served)
+    assert (vendor / "jdk/bin/jlink.exe").read_bytes() == b"bin/jlink.exe"
+    assert (vendor / "languagetool/org/languagetool/rules/pt/grammar.xml").is_file()
+    assert not (vendor / "languagetool/org/languagetool/resource/de").exists()
+    assert not (vendor / "languagetool/libs/junit.jar").exists()
+    assert (vendor / "languagetool-lock.json").read_bytes() == upstream.lock.read_bytes()
+    assert (vendor / "release-approval.json").read_bytes() == packaging.APPROVAL.read_bytes()
+    assert {p.name for p in (vendor / "LICENSES").iterdir()} >= set(packaging.LICENSES)
+    assert set((vendor / "languagetool/server.properties").read_text().splitlines()) == {
+        "skipLoggingChecks=true", "skipLoggingRuleMatches=true", "cacheSize=0", "maxCheckThreads=1", "pipelineCaching=false"}
+    assert 'level="OFF"' in (vendor / "languagetool/logback.xml").read_text()
+    sources = packaging.validate_sources(vendor)
+    assert {"jdk/bin/java.exe", "languagetool/server.properties", "release-approval.json"} <= set(sources)
+    assert not (vendor / "old.txt").exists()
+    assert [p.name for p in vendor.parent.iterdir()] == ["vendor"]
+
+    packaging.fetch(vendor, cache)
+    assert len(upstream.requested) == 2, "the second fetch comes from the cache"
+
+
+def test_fetch_with_a_corrupt_archive_keeps_the_previous_vendor(tmp_path, upstream):
+    vendor = tmp_path / "build/vendor"
+    _put(vendor, {"known-good": b"keep"})
+    upstream.served[list(upstream.served)[-1]] = b"tampered"
+    with pytest.raises(ValueError, match="SHA-256"):
+        packaging.fetch(vendor, tmp_path / "cache")
+    assert [p.name for p in vendor.parent.iterdir()] == ["vendor"]
+    assert [p.name for p in vendor.iterdir()] == ["known-good"]
+
+
+def test_rss_follows_the_memory_of_a_live_process():
+    before = packaging._rss(os.getpid())
+    block = b"x" * 80_000_000
+    during = packaging._rss(os.getpid())
+    assert during - before > 60_000_000
+    del block
+    peak = packaging._rss(os.getpid(), peak=True)
+    assert peak >= during
+    assert peak - packaging._rss(os.getpid()) > 60_000_000
+
+
+def test_rss_closes_its_process_handles_and_refuses_an_unknown_pid():
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+    def handles():
+        count = wintypes.DWORD()
+        assert kernel.GetProcessHandleCount(kernel.GetCurrentProcess(), ctypes.byref(count))
+        return count.value
+
+    packaging._rss(os.getpid())
+    before = handles()
+    for _ in range(300):
+        packaging._rss(os.getpid())
+    assert handles() - before < 100
+    with pytest.raises(OSError, match="cannot sample"):
+        packaging._rss(0xFFFFFFFC)
+
+
+SIDECAR = '''
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+answer, log, port = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
+MATCH = {"message": "m", "shortMessage": "s", "offset": 3, "length": 14, "replacements": [{"value": "cavalos brancos"}],
+         "rule": {"id": "GENERAL_NUMBER_AGREEMENT_ERRORS", "description": "d", "issueType": "grammar",
+                  "category": {"id": "GRAMMAR", "name": "g"}}}
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        text = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).get("text", [""])[0]
+        if text:
+            with log.open("a") as output:
+                output.write(text + "\\n")
+        matches = [MATCH] if text and answer == "agreement" else []
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"software": {"name": "LanguageTool", "version": "6.6"},
+                                     "language": {"code": "pt-BR"}, "matches": matches}).encode())
+    def log_message(self, *_args):
+        pass
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+'''
+
+
+@pytest.fixture
+def sidecar(tmp_path, monkeypatch):
+    """A small Python server in place of java.exe; process, port and HTTP stay real."""
+    script, log = tmp_path / "sidecar.py", tmp_path / "texts.log"
+    script.write_text(SIDECAR, encoding="utf-8")
+    state = SimpleNamespace(answer="agreement", children=[], calls=[], tools=[], jdeps_output="",
+                            texts=lambda: log.read_text().splitlines() if log.exists() else [])
+
+    def launch(command, **kwargs):
+        state.calls.append((command, kwargs))
+        # The venv python.exe is only a launcher; the socket must belong to this child.
+        child = subprocess.Popen([getattr(sys, "_base_executable", sys.executable), "-u", str(script), state.answer,
+                                  str(log), command[command.index("--port") + 1]], **kwargs)
+        state.children.append(child)
+        return child
+
+    def tool(command, **kwargs):
+        state.tools.append((command, kwargs))
+        if Path(command[0]).name == "jlink.exe":
+            _put(Path(command[command.index("--output") + 1]), {
+                "bin/java.exe": b"reduced java", "lib/modules": b"reduced modules", "legal/java.base/LICENSE": b"gpl"})
+        return SimpleNamespace(stdout=state.jdeps_output)
+
+    monkeypatch.setattr(packaging, "subprocess", SimpleNamespace(Popen=launch, run=tool))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    for name, value in (("JAVA_HOME", "C:/java"), ("HTTPS_PROXY", "http://external"), ("PATH", "C:/java/bin")):
+        monkeypatch.setenv(name, value)
+    yield state
+    for child in state.children:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+
+def _smoke_vendor(tmp_path):
+    vendor = tmp_path / "vendor"
+    _put(vendor, {"runtime/bin/java.exe": b"12345", "languagetool/languagetool-server.jar": b"123",
+                  "languagetool/libs/core.jar": b"4567"})
+    return vendor
+
+
+def test_smoke_measures_the_owned_sidecar_and_records_no_port(tmp_path, sidecar):
+    vendor = _smoke_vendor(tmp_path)
+    measured = packaging.smoke(vendor)
+
+    assert json.loads((vendor / "measurements.json").read_text(encoding="utf-8")) == measured
+    assert measured["resource_bytes"] == {"runtime": 5, "languagetool": 7}
+    assert (measured["diagnostics"], measured["rules"]) == (1, ["GENERAL_NUMBER_AGREEMENT_ERRORS"])
+    assert measured["endpoint"] == "http://127.0.0.1"
+    assert measured["system_java_on_path"] is False
+    assert measured["startup_seconds"] > 0 and measured["warm_analysis_seconds"] > 0
+    assert measured["ready_for_first_result_seconds"] == measured["startup_seconds"] + measured["first_analysis_seconds"]
+    assert measured["peak_rss_bytes"] >= max(measured["cold_rss_bytes"], measured["warm_rss_bytes"])
+    assert min(measured["cold_rss_bytes"], measured["warm_rss_bytes"]) > 1_000_000
+    assert sidecar.texts() == ["Os cavalos branco."] * 2
+    (command, kwargs), = sidecar.calls
+    assert command[0] == str(vendor / "runtime/bin/java.exe")
+    assert kwargs["env"]["PATH"] == "" and not {"JAVA_HOME", "HTTPS_PROXY"} & set(kwargs["env"])
+    assert sidecar.children[0].poll() is not None, "the sidecar was left running"
+
+
+def test_smoke_peak_includes_a_spike_seen_only_by_the_sampler(tmp_path, sidecar, monkeypatch):
+    main, spiked, sampled = threading.current_thread(), threading.Event(), []
+
+    def rss(pid, *, peak=False):
+        assert pid == sidecar.children[0].pid
+        if threading.current_thread() is main:
+            assert spiked.wait(10), "the sampler stopped"
+            return 200 if peak else 100
+        sampled.append(pid)
+        if len(sampled) == 1:
+            raise OSError("the process was not there yet")
+        spiked.set()
+        return 900
+
+    monkeypatch.setattr(packaging, "_rss", rss)
+    measured = packaging.smoke(_smoke_vendor(tmp_path))
+    assert (measured["cold_rss_bytes"], measured["warm_rss_bytes"], measured["peak_rss_bytes"]) == (100, 100, 900)
+
+
+def test_smoke_without_the_expected_diagnostic_records_nothing_and_stops_the_sidecar(tmp_path, sidecar):
+    vendor = _smoke_vendor(tmp_path)
+    sidecar.answer = "silent"
+    with pytest.raises(ValueError, match="agreement"):
+        packaging.smoke(vendor)
+    assert not (vendor / "measurements.json").exists()
+    assert sidecar.texts() == ["Os cavalos branco."]
+    assert sidecar.children[0].poll() is not None
+
+
+def test_smoke_stops_the_sidecar_when_the_first_measurement_fails(tmp_path, sidecar, monkeypatch):
+    # Before the adapter exists, only smoke itself can stop the process it started.
+    def unreadable(pid, *, peak=False):
+        raise OSError("cannot sample JVM RSS")
+
+    monkeypatch.setattr(packaging, "_rss", unreadable)
+    with pytest.raises(OSError, match="cannot sample"):
+        packaging.smoke(_smoke_vendor(tmp_path))
+    assert sidecar.children[0].poll() is not None and sidecar.texts() == []
+
+
+def test_smoke_refuses_changed_sources_before_starting_anything(tmp_path, sidecar):
+    vendor = _smoke_vendor(tmp_path)
+    (vendor / "source-manifest.json").write_text("{}")
+    with pytest.raises(ValueError, match="source inventory"):
+        packaging.smoke(vendor)
+    assert sidecar.calls == []
+
+
+@pytest.mark.parametrize("step", ["smoke", "runtime"])
+def test_smoke_and_runtime_refuse_other_platforms(tmp_path, monkeypatch, step):
+    monkeypatch.setattr(packaging, "sys", SimpleNamespace(platform="linux"))
+    with pytest.raises(ValueError, match="requires Windows x64"):
+        getattr(packaging, step)(tmp_path)
+
+
+def _runtime_sources(tmp_path):
+    """What fetch leaves behind, plus leftovers of an earlier runtime command."""
+    vendor = tmp_path / "build/vendor"
+    lock = packaging.load_lock()
+    generated = ("runtime/", "sbom.json", "license-audit.json")
+    names = [name for name in packaging.required_files(lock) if not name.startswith(generated)]
+    names += ["jdk/" + name for name in lock["packages"]["jdk"]["expected"]]
+    _put(vendor, {name: archive("synthetic.txt") if name.endswith(".jar") else b"source" for name in names})
+    _put(vendor, {"languagetool-lock.json": packaging.LOCK.read_bytes(), "release-approval.json": b"{}"})
+    manifest = json.dumps(packaging._inventory(vendor, shipped_only=False)).encode()
+    _put(vendor, {"source-manifest.json": manifest, "runtime/stale.dll": b"old", "modules.txt": b"old",
+                  "LICENSES/embedded/old.jar/NOTICE": b"old"})
+    return vendor
+
+
+def test_runtime_publishes_a_fresh_validated_bundle(tmp_path, sidecar):
+    vendor = _runtime_sources(tmp_path)
+    sidecar.jdeps_output = "Warning: split package\njava.xml,java.base\n"
+    packaging.runtime(vendor)
+
+    modules = "java.base,java.xml,jdk.charsets,jdk.crypto.ec,jdk.unsupported"
+    (jdeps, jdeps_options), (jlink, jlink_options) = sidecar.tools
+    assert Path(jdeps[0]).name == "jdeps.exe" and jdeps_options["cwd"].name == "languagetool"
+    assert jlink[jlink.index("--add-modules") + 1] == modules
+    assert jdeps_options["check"] is True and jlink_options["check"] is True
+    assert jdeps_options["env"]["PATH"] == "" == jlink_options["env"]["PATH"]
+    assert (vendor / "modules.txt").read_text() == modules + "\n"
+    assert (vendor / "runtime/lib/modules").read_bytes() == b"reduced modules"
+    assert not (vendor / "runtime/stale.dll").exists()
+    assert not (vendor / "LICENSES/embedded/old.jar").exists()
+    packaging.validate_bundle(vendor, allow_jdk=True, release=False)
+    packaging.validate_sources(vendor)
+    build = vendor.parent
+    measured = (vendor / "measurements.json").read_bytes()
+    assert (build / "languagetool-prototype-measurements.json").read_bytes() == measured
+    assert (build / "languagetool-prototype-evidence/measurements.json").read_bytes() == measured
+    assert {p.name for p in build.iterdir()} == {
+        "vendor", "languagetool-prototype-measurements.json", "languagetool-prototype-evidence"}
+
+
+def test_runtime_over_budget_keeps_the_previous_vendor_and_the_evidence(tmp_path, sidecar, monkeypatch):
+    vendor = _runtime_sources(tmp_path)
+    before = packaging._inventory(vendor, shipped_only=False)
+    sidecar.jdeps_output = "java.base\n"
+    monkeypatch.setattr(packaging, "_rss", lambda pid, *, peak=False: 1_000_000_001)
+    with pytest.raises(ValueError, match="budget"):
+        packaging.runtime(vendor)
+
+    assert packaging._inventory(vendor, shipped_only=False) == before
+    build = vendor.parent
+    measured = json.loads((build / "languagetool-prototype-measurements.json").read_text(encoding="utf-8"))
+    assert measured["peak_rss_bytes"] == 1_000_000_001
+    evidence = build / "languagetool-prototype-evidence"
+    assert {p.name for p in evidence.iterdir()} == {"measurements.json", "sbom.json", "license-audit.json", "modules.txt"}
+    assert not list(build.glob("vendor-runtime-*"))
+
+
+def test_runtime_refuses_jdeps_output_that_is_not_a_module_list(tmp_path, sidecar):
+    vendor = _runtime_sources(tmp_path)
+    before = packaging._inventory(vendor, shipped_only=False)
+    sidecar.jdeps_output = "java.base\nError: Missing dependencies\n"
+    with pytest.raises(ValueError, match="jdeps"):
+        packaging.runtime(vendor)
+    assert [Path(command[0]).name for command, _ in sidecar.tools] == ["jdeps.exe"]
+    assert packaging._inventory(vendor, shipped_only=False) == before

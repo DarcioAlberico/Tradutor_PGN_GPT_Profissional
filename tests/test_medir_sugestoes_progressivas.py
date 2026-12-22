@@ -149,3 +149,41 @@ def test_a_missing_dictionary_is_refused_before_anything_starts(ambiente, monkey
     with pytest.raises(RuntimeError, match="dictionary"):
         medir.measure(repeats=1, include_baseline=False)
     assert ambiente.servicos == [] and ambiente.eventos == []
+
+
+def _main(monkeypatch, *argumentos):
+    monkeypatch.setattr(medir.sys, "argv", ["medir", *map(str, argumentos)])
+    return medir.main()
+
+
+def test_the_command_writes_and_prints_the_same_report(ambiente, monkeypatch, tmp_path, capsys):
+    saida = tmp_path / "relatorios/novo/medida.json"
+    assert _main(monkeypatch, "--output", saida, "--repeats", 3, "--budget-ms", 1500, "--include-baseline") == 0
+    report = json.loads(saida.read_text(encoding="utf-8"))
+    assert json.loads(capsys.readouterr().out) == report
+    assert (report["repeats"], report["suggestion_cpu_budget_ms"]) == (3, 1500)
+    assert "legacy_complete" in report and len(report["bounded_process_samples"]) == 9
+
+    assert _main(monkeypatch, "--output", saida) == 0
+    report = json.loads(saida.read_text(encoding="utf-8"))
+    assert (report["repeats"], report["suggestion_cpu_budget_ms"]) == (2, 3000)
+    assert "legacy_complete" not in report
+
+
+def test_the_command_refuses_zero_repeats_before_measuring(ambiente, monkeypatch, tmp_path, capsys):
+    assert _main(monkeypatch, "--output", tmp_path / "medida.json", "--repeats", 0) == 1
+    assert json.loads(capsys.readouterr().out)["failed"] is True
+    assert ambiente.servicos == [] and not (tmp_path / "medida.json").exists()
+
+
+def test_a_failed_command_never_prints_the_analysed_text(ambiente, monkeypatch, tmp_path, capsys):
+    def falhar(request):
+        raise RuntimeError(f"texto privado: {request.text}")
+
+    monkeypatch.setattr(ambiente.assistente, "analyze_initial", falhar)
+    assert _main(monkeypatch, "--output", tmp_path / "medida.json") == 1
+    impresso = capsys.readouterr()
+    assert json.loads(impresso.out) == {
+        "failed": True, "diagnostic": "progressive_measurement_failed_no_payload"}
+    assert impresso.err == "" and not (tmp_path / "medida.json").exists()
+    assert ambiente.eventos == ["process.shutdown", ("join", 3), "assistant.shutdown"]
