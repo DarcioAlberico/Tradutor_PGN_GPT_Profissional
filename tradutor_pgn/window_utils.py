@@ -174,6 +174,11 @@ def guard_ctk_toplevel_titlebar(toplevel_class=None):
     def guarded(self, *args, **kwargs):
         if not _widget_alive(self):
             return None
+        if "after" in self.__dict__:
+            # Recolor aninhado: o `update()` do de fora rodou este. A guarda do
+            # de fora ja cobre os dois, e e ele quem a retira — retira-la aqui
+            # deixava o `deiconify` do de fora sem protecao.
+            return original(self, *args, **kwargs)
 
         agendar = self.after
 

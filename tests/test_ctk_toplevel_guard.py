@@ -121,6 +121,23 @@ class CtkToplevelGuardTests(GuiTestCase):
         # a importacao dos 106 CSV do usuario imprimiu 7 desses no console.
         self.assertNotIn("bad window path name", console.getvalue())
 
+    def test_a_recolor_inside_another_keeps_the_outer_one_guarded(self):
+        """Dois `resizable` seguidos: o `update()` do primeiro recolor roda o
+        segundo, e e este que ve o fechamento. Ao terminar, ele nao pode levar
+        embora a guarda do primeiro, que ainda vai agendar o `deiconify`."""
+        ComGuarda = _toplevel_sem_guarda()
+
+        self.assertTrue(guard_ctk_toplevel_titlebar(ComGuarda))
+        with contextlib.redirect_stdout(io.StringIO()):
+            janela = ComGuarda(self.root)
+            janela.resizable(False, False)
+            janela.resizable(False, False)
+            janela.after(10, janela.destroy)
+            self.assertTrue(self._pump_until(lambda: not janela.winfo_exists()))
+            self._pump_for(1.0)
+
+        self.assertEqual(self.erros, [])
+
     def test_a_live_window_still_comes_back_from_the_recolor(self):
         """A guarda so suprime: com a janela viva, o CTk a mostra de novo."""
 
