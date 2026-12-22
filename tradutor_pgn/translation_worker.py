@@ -581,7 +581,7 @@ class _TranslationRun:
         return self.llm is not None and hasattr(self.llm, "translate_batch")
 
     def _is_local_model(self):
-        return self.llm is not None and getattr(getattr(self.llm, "spec", None), "kind", "") == "cli"
+        return self.llm is not None and getattr(getattr(self.llm, "spec", None), "is_local", False)
 
     def _is_priced_model(self):
         """Um modelo de linguagem cobrado por token: nem IA local, nem os dois
@@ -592,11 +592,17 @@ class _TranslationRun:
             and self.provider not in (TRANSLATION_PROVIDER_LIBRE, TRANSLATION_PROVIDER_GOOGLE_CLOUD)
         )
 
-    def _translate(self, texto, contextos=None):
+    def _translate(self, texto, contextos=None, nova=False):
         """UMA porta para a API, seja qual for o motor. `translate_text` e
         resolvido na chamada, e nao no import, para os testes que o
         substituem continuarem valendo. `contextos` — o lance anterior e o
-        seguinte de cada parte — so o modelo de linguagem recebe."""
+        seguinte de cada parte — so o modelo de linguagem recebe.
+
+        `nova=True` e a segunda chance de um comentario que o portao
+        recusou: o modelo esquece a resposta do lote para esse texto, ou o
+        "reenvio" devolveria da memoria a mesma traducao recusada."""
+        if nova and hasattr(self.llm, "forget"):
+            self.llm.forget(texto)
         if self.deep_translator is not None:
             return self.deep_translator.translate(texto, self.app.log_message, self.app.cancel_flag, self.pacer)
         if self._is_structured():
@@ -1015,7 +1021,7 @@ class _TranslationRun:
             f"  - Aviso: lance reescrito pelo modelo ({divergencia}), "
             f"reenviando sozinho: \"{original[:60]}\""
         )
-        outra = self._translate(masked, [self._context_of(original)])
+        outra = self._translate(masked, [self._context_of(original)], nova=True)
         lote.api_requests += 1
         self.anchors_resent += 1
         if not outra:
@@ -1710,11 +1716,14 @@ class _TranslationRun:
     def _log_engine_usage(self):
         if self.provider == TRANSLATION_PROVIDER_GOOGLE_CLOUD and self.llm is not None:
             self.app.log_message(self.llm.usage_summary())
-        if self._is_local_model():
+        if self._is_local_model() and self.llm.spec.kind == "cli":
             self.app.log_message(
                 f"{self.llm.spec.label} ({self.llm.model or self.llm.command}): {self.llm.usage.requests} "
                 f"chamada(s) ao programa, {self.llm.usage.failures} falha(s)."
             )
+        elif self._is_local_model():
+            # Tokens contados pelo servidor, sem dolares: o modelo e local.
+            self.app.log_message(f"{self.llm.spec.label} ({self.llm.model}): {self.llm.usage.summary()}")
         elif self._is_priced_model():
             # O que o modelo custou, em tokens e em dolares — estimado antes,
             # real agora: a fatura e do provedor, mas o numero que a explica

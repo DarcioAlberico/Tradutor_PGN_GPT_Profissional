@@ -17,7 +17,7 @@ import customtkinter as ctk
 
 from .editor_common import MUTED_TEXT_COLOR
 from .build_provider_policy import provider_enabled
-from .llm_providers import COMMAND_SETTING_KEY, GOOGLE_PROVIDER, PROVIDERS, model_setting_key
+from .llm_providers import COMMAND_SETTING_KEY, GOOGLE_PROVIDER, PROVIDERS, SERVER_URL_SETTING_KEY, model_setting_key
 from .local_cli import CommandError, executable_name, split_command
 from .settings import TRANSLATION_PROVIDER_DEEP, TRANSLATION_PROVIDER_GOOGLE_CLOUD, TRANSLATION_PROVIDER_LIBRE
 from .window_utils import bring_window_to_front
@@ -26,6 +26,10 @@ from .window_utils import bring_window_to_front
 def _model_option_texts(spec: Any, models: dict[str, str]) -> tuple[str, str]:
     """O texto do radio de um modelo de linguagem e o que falta para usa-lo."""
     modelo = models.get(model_setting_key(spec.id), spec.default_model)
+    if spec.kind == "local_http":
+        texto = f"{spec.label} — modelo {modelo}" if modelo else spec.label
+        falta = "sem modelo" if models.get(SERVER_URL_SETTING_KEY, "") else "sem servidor"
+        return texto, f"{falta} — Configurações"
     if spec.kind != "cli":
         return f"{spec.label} — modelo {modelo}", "sem chave — Configurações"
     try:

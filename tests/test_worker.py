@@ -4174,12 +4174,19 @@ class RunTranslationBranchTests(WorkerFallbackHarness, unittest.TestCase):
     # -- motores de modelo ------------------------------------------------------
 
     def test_a_local_model_asks_nothing_and_reports_its_calls(self):
-        falso = FakeLLMTranslator()
-        falso.spec = types.SimpleNamespace(label="IA Local", kind="cli")
-        falso.model = ""
-        falso.command = "ollama"
-        falso.usage = types.SimpleNamespace(requests=1, failures=0)
+        linha_de_comando, servidor = llm_providers.PROVIDERS["local_cli"], llm_providers.PROVIDERS["local_server"]
+        casos = (
+            (linha_de_comando, "", "ollama", f"{linha_de_comando.label} (ollama): 1 chamada(s) ao programa, 0 falha(s)."),
+            (servidor, "gemma", "", f"{servidor.label} (gemma): {llm_providers.Usage(requests=1).summary()}"),
+        )
+        for spec, modelo, comando, resumo in casos:
+            with self.subTest(motor=spec.id):
+                falso = FakeLLMTranslator()
+                falso.spec, falso.model, falso.command = spec, modelo, comando
+                falso.usage = llm_providers.Usage(requests=1)
+                self.assert_local_run(falso, resumo)
 
+    def assert_local_run(self, falso, resumo):
         def nao_pergunte(*_a, **_k):
             raise AssertionError("IA local nao tem dialogo de custo")
 
@@ -4191,7 +4198,8 @@ class RunTranslationBranchTests(WorkerFallbackHarness, unittest.TestCase):
         self.assertIn(
             "IA local: sem custo por token; o tempo depende do modelo e do computador.", app.logs
         )
-        self.assertIn("IA Local (ollama): 1 chamada(s) ao programa, 0 falha(s).", app.logs)
+        self.assertIn(resumo, app.logs)
+        self.assertFalse([linha for linha in app.logs if "US$" in linha])
         self.assertEqual(self.dialogos[0][0], "info")
 
     def test_a_structured_model_answers_the_individual_fallback_one_part_at_a_time(self):
