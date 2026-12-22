@@ -4,10 +4,11 @@
 # seriam pulados pelo gate de display do `gui_harness` e a suite mediria menos
 # da metade do que mede aqui.
 #
-# O teto de 35 min para as janelas: no runner de dois nucleos elas mediam 22
+# O teto de 45 min para as janelas: no runner de dois nucleos elas mediam 22
 # min em 2026-12-11 e passaram de 25 no dia seguinte (927 testes, todos
-# verdes, cortados a 0,2 s do fim). O `timeout-minutes` e por passo, para o
-# log dizer QUAL passo estourou; o do job soma os passos com folga.
+# verdes, cortados a 0,2 s do fim); em 2026-12-22, com 1.012 testes, 31 min.
+# O `timeout-minutes` e por passo, para o log dizer QUAL passo estourou; o do
+# job soma os passos com folga.
 #
 # Testes de interface sao marcados `gui`, inclusive os de modulos menores.
 # A verificacao inicial do Tk impede um runner sem display de passar por skips.
@@ -31,7 +32,7 @@ permissions:
 jobs:
   suite:
     runs-on: windows-latest
-    timeout-minutes: 55
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -76,7 +77,7 @@ jobs:
         run: uv run python -m benchmarks.gate --samples 5
 
       - name: Suite de janelas
-        timeout-minutes: 35
+        timeout-minutes: 45
         shell: pwsh
         run: |
           uv run python -c 'import tkinter as tk; root = tk.Tk(); root.withdraw(); root.update(); root.destroy()'
