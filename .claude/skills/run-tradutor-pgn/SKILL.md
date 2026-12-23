@@ -41,8 +41,11 @@ python -c "import sys, customtkinter, PIL; print(sys.version.split()[0], 'ok')"
 ## Rodar (caminho do agente) — use este
 
 ```bash
-python .claude/skills/run-tradutor-pgn/driver.py
+python ferramentas/rodar_oculto.py -- python .claude/skills/run-tradutor-pgn/driver.py
 ```
+
+O `rodar_oculto.py` abre tudo numa área de trabalho oculta: nada aparece na
+frente de quem usa o PC, e as capturas saem do mesmo jeito.
 
 Abre o app, roda uma tradução completa pelo botão "Iniciar Tradução", abre as
 duas janelas de edição, exercita o `Ctrl+B` (negrito na seleção) e o aviso de
@@ -130,6 +133,10 @@ prioridade (garantia S10) e deixa as regras concorrentes no arquivo;
 `keep_this_rule` remove-as. Ao dirigir, prefira a primeira — a segunda apaga
 regras do glossário que estiver em uso.
 
+`d.seed` **acrescenta** regras ao catálogo (`glossario-v2.db`) do sandbox; com a
+janela já aberta, chame `g.reload_all()` depois. Fora do sandbox ele se recusa a
+rodar.
+
 O estado vive em `g.state` (`entries`, `filtered_indices`, `page_index`,
 `selected_index`, `dirty`) e os widgets são atributos de `g` (`g.orig_text`,
 `g.new_text`, `g.filter_segment`, `g.rows_frame`, `g.priority_text`). `d.open_glossary_editor()`
@@ -151,8 +158,8 @@ usuário vê — e o defeito costuma estar entre os dois.
 ## Dirigir o worker de tradução — sem janela nenhuma
 
 O worker (`translation_worker.run_translation`) é onde a maior parte das
-mudanças acontece, e **não precisa de GUI**. Ele exige nove atributos de um
-objeto `app`, e nenhum é widget: o driver traz um `HeadlessApp` com todos.
+mudanças acontece, e **não precisa de GUI**. Nenhum atributo que ele exige do
+objeto `app` é widget: o driver traz um `HeadlessApp` com todos.
 
 ```bash
 python .claude/skills/run-tradutor-pgn/driver.py --worker
@@ -215,10 +222,11 @@ bloqueia o terminal e não dá handle nenhum sobre o app.
 ## Testes
 
 ```bash
-python -m unittest discover -s tests
+python -m pytest tests -q -m "not gui"
+python ferramentas/rodar_oculto.py -- python -m pytest tests -q -m gui
 ```
 
-~1.650 testes: ~1 min sem janela + ~9 min de janelas. Os de
+~5.080 testes; no GitHub, ~6 min sem janela + ~33 min de janelas. Os de
 `test_editor_windows.py` e `test_main_window.py` abrem janelas de verdade — os
 editores e a janela principal — e são pulados onde não houver display. O harness
 comum deles (gate de display, silenciamento de diálogos, sandbox de caminhos)
@@ -234,9 +242,11 @@ python -m pytest tests/test_worker.py -q
 
 Todos custaram tempo nesta sessão.
 
-- **`sys.argv[0]` decide onde ficam TODOS os dados.** Banco, glossário,
-  settings, `backups/` e `logs/` saem de `dirname(abspath(sys.argv[0]))`. O
-  driver aponta isso para um diretório temporário, e não é preciosismo: na
+- **A pasta de dados decide onde ficam TODOS os dados.** Banco, glossário,
+  settings, `backups/` e `logs/` saem de `PGN_TRADUTOR_DATA` ou, sem ela, de
+  `dirname(abspath(sys.argv[0]))`. A variável **vence**: trocar só o `argv` não
+  isola quem a tem definida. O
+  driver aponta as duas para um diretório temporário, e não é preciosismo: na
   abertura o app roda a retenção de `backups/` (garantia S8), então dirigi-lo
   sobre o diretório do projeto **apaga backups reais do usuário**. Use
   `Driver(sandbox=False)` só quando o alvo for exatamente o dado real.
@@ -271,6 +281,9 @@ Todos custaram tempo nesta sessão.
   barras de status vão empacotados ANTES, com `side=tk.BOTTOM`. Afirmar que o
   widget existe não pega isso; só `winfo_ismapped()` pega.
 
+- **"Iniciar Tradução" pergunta o motor antes, numa janela modal.** O driver
+  responde o motor lembrado (Google, no sandbox), como quem aperta Enter.
+
 - **`messagebox` bloqueia para sempre.** `run_translation` tem um
   `except Exception` que chama `showerror`; num driver isso trava o processo
   esperando um clique que nunca vem. O driver silencia todo o `messagebox` (e o
@@ -303,20 +316,20 @@ Todos custaram tempo nesta sessão.
   falsa que devolva texto solto cai no caminho individual e você mede outra
   coisa sem perceber.
 
-- **`ImageGrab` fotografa a TELA.** A janela precisa estar visível e por cima —
-  uma janela `withdraw()`n sai como o que estiver atrás dela. Não use com a
-  máquina bloqueada.
+- **`shot` fotografa a JANELA, não a tela** (`ImageGrab.grab(window=...)`,
+  Pillow 11.2 ou mais novo). Funciona coberta por outro programa e em área de
+  trabalho oculta. Uma janela `withdraw()`n não sai.
 
 ## Troubleshooting
 
 | Sintoma | Causa e correção |
 |---|---|
 | Captura preta ou da janela errada | Bombeou pouco. `d.pump(1.5)` depois de abrir. |
-| O processo trava e não retorna | Algum `messagebox`/`filedialog`/`tk_popup` modal escapou do silenciamento. Veja quais módulos o `Driver.start()` cobre. |
+| O processo trava e não retorna | Algum `messagebox`/`filedialog`/`tk_popup` modal escapou do silenciamento. Ele cobre todo módulo `tradutor_pgn.*` já importado; janelas modais próprias do app (como a do motor) precisam de resposta em `_silencia_dialogos`. |
 | `TclError: invalid command name ...` na saída | `after` pendente disparando após o `destroy`. Use `Driver.stop()`/o `with`. |
 | Atalho não faz nada | Faltou foco. Use `d.key(widget, "<Control-x>")`. |
 | `PermissionError` ao limpar o sandbox | Conexão SQLite viva. Inofensivo — o diretório fica em `%TEMP%`. |
-| `backups/` do projeto encolheu | Você rodou com `--real` ou `sandbox=False`. É a retenção S8 fazendo o trabalho dela. |
+| `backups/` do projeto encolheu | Você rodou com `sandbox=False`. É a retenção S8 fazendo o trabalho dela. |
 | `ModuleNotFoundError` logo após instalar | `pip` e `python` são interpretadores diferentes. Sempre `python -m pip`. |
 | `LookupError: botao 'X' nao encontrado` | O erro lista os rótulos existentes — provavelmente acento ou espaço. |
 | Aviso de conflito lido mas não visível | `label_starting(..., so_visiveis=False)` pega widget fora do grid. |

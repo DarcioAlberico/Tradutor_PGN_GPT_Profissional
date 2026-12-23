@@ -21,7 +21,7 @@ Uso como smoke test (abre tudo, captura, sai):
 
     python .claude/skills/run-tradutor-pgn/driver.py
 
-Por padrao roda em SANDBOX: `sys.argv[0]` e apontado para um diretorio
+Por padrao roda em SANDBOX: a pasta de dados e apontada para um diretorio
 temporario, e o app cria banco, glossario, settings, backups e logs la dentro.
 Isso nao e preciosismo — na abertura o programa roda a retencao de `backups/`
 (garantia S8), entao dirigi-lo sobre o diretorio real APAGA backups do usuario.
@@ -29,12 +29,15 @@ Use `Driver(sandbox=False)` so quando o alvo for exatamente o dado real.
 """
 
 import argparse
+import contextlib
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import tkinter as tk
+from unittest import mock
 
 PROJETO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 CAPTURAS = os.path.join(PROJETO, ".claude", "skills", "run-tradutor-pgn", "capturas")
@@ -53,6 +56,7 @@ class _SemDialogos:
     showerror = staticmethod(lambda *a, **k: None)
     askyesno = staticmethod(lambda *a, **k: True)
     askokcancel = staticmethod(lambda *a, **k: True)
+    askyesnocancel = staticmethod(lambda *a, **k: True)
 
 
 class _SemSeletorDeArquivo:
@@ -63,6 +67,45 @@ class _SemSeletorDeArquivo:
     askdirectory = staticmethod(lambda **k: "")
 
 
+@contextlib.contextmanager
+def _dados_em(pasta):
+    """Faz o app inteiro ler e gravar em `pasta`, e desfaz ao sair.
+
+    As duas portas sao trocadas: `PGN_TRADUTOR_DATA` decide a pasta de dados e
+    VENCE `sys.argv[0]`, entao mudar so o `argv` deixaria o sandbox escapar para
+    os dados reais de quem tem a variavel definida; e o `argv` decide a pasta do
+    programa, onde a primeira execucao procura dados antigos para migrar.
+    """
+    if PROJETO not in sys.path:
+        sys.path.insert(0, PROJETO)
+    from tradutor_pgn.app_paths import DATA_DIR_ENV
+
+    programa = os.path.join(pasta, "PGN_Tradutor_Pro.py")
+    with (
+        mock.patch.dict(os.environ, {DATA_DIR_ENV: pasta}),
+        mock.patch.object(sys, "argv", [programa, *sys.argv[1:]]),
+    ):
+        yield
+
+
+def _traducao_falsa(texto, *_a, **_k):
+    """Traducao determinista, que preserva o separador de lote.
+
+    Sem ele o worker cai no caminho individual e voce mede outra coisa
+    (garantia B2).
+    """
+    return " ||| ".join(f"[{p.strip()}]" for p in texto.split(" ||| "))
+
+
+def _pgn_gerado(app):
+    """O primeiro PGN que a ultima traducao gerou, ou `None`.
+
+    Quem diz onde ele esta e o proprio worker: a pasta de saida ja mudou uma vez
+    (`Minhas Traducoes/<nome>-BR/`), e adivinha-la aqui quebrou o driver calado.
+    """
+    return next(iter((app.last_run or {}).get("generated", ())), None)
+
+
 class Driver:
     def __init__(self, sandbox=True, silenciar_dialogos=True):
         self.sandbox = sandbox
@@ -70,92 +113,98 @@ class Driver:
         self.dir_dados = None
         self.root = None
         self.app = None
-        self._argv0 = None
-        self._popup = None
+        # Cada passo do `start` registra aqui como se desfaz; o `stop` roda tudo
+        # na ordem inversa.
+        self._desfazer = contextlib.ExitStack()
 
     # ---------------------------------------------------------- ciclo de vida
 
     def start(self):
-        if PROJETO not in sys.path:
-            sys.path.insert(0, PROJETO)
+        try:
+            self._abre()
+        except BaseException:
+            self.stop()
+            raise
+        return self
 
-        self._argv0 = sys.argv[0]
-        if self.sandbox:
-            self.dir_dados = tempfile.mkdtemp(prefix="pgn-driver-")
-        else:
-            self.dir_dados = PROJETO
-        # TUDO no app deriva daqui: banco, glossario, settings, backups, logs.
-        sys.argv[0] = os.path.join(self.dir_dados, "PGN_Tradutor_Pro.py")
+    def stop(self):
+        self._desfazer.close()
+
+    def _abre(self):
+        self.dir_dados = self._cria_sandbox() if self.sandbox else PROJETO
+        self._desfazer.enter_context(_dados_em(self.dir_dados))
 
         import customtkinter as ctk
 
         from tradutor_pgn import (
+            app,
             app_actions,
-            db_tools,
             edit_window,
             glossary_editor,
             translation_worker,
         )
-        from tradutor_pgn.app import PGNTranslatorApp
 
         self.ctk = ctk
+        self.app_actions = app_actions
         self.edit_window = edit_window
         self.glossary_editor = glossary_editor
         self.translation_worker = translation_worker
 
         if self.silenciar:
-            # `translation_worker` PRECISA estar aqui: ele abre o dialogo do fim
-            # da execucao pela fila do Tk, e sem silenciar isso clicar em
-            # "Iniciar Traducao" trava o driver esperando um OK.
-            for modulo in (
-                edit_window,
-                glossary_editor,
-                db_tools,
-                app_actions,
-                translation_worker,
-            ):
-                if hasattr(modulo, "messagebox"):
-                    modulo.messagebox = _SemDialogos
-                if hasattr(modulo, "filedialog"):
-                    modulo.filedialog = _SemSeletorDeArquivo
-            # `tk_popup` e modal: chamado de verdade, espera um clique humano.
-            self._popup = tk.Menu.tk_popup
-            tk.Menu.tk_popup = lambda self, x, y, *a: None
+            self._silencia_dialogos()
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
         self.root = ctk.CTk()
-        self.app = PGNTranslatorApp(self.root)
+        self._desfazer.callback(self._destroi_janela)
+        self.app = app.PGNTranslatorApp(self.root)
         # `bring_window_to_front` agenda `after(50)` e `after(200)`: antes disso
         # a janela ainda nao tem posicao e a captura sai preta ou torta.
         self.pump(1.5)
-        return self
 
-    def stop(self):
-        if self._popup is not None:
-            tk.Menu.tk_popup = self._popup
-        if self.root is not None:
-            # Cancelar os `after` pendentes antes de destruir, senao o Tk
-            # imprime "invalid command name" no meio da saida.
-            try:
-                for after_id in self.root.tk.eval("after info").split():
-                    try:
-                        self.root.after_cancel(after_id)
-                    except tk.TclError:
-                        pass
-            except tk.TclError:
-                pass
-            try:
-                self.root.destroy()
-            except tk.TclError:
-                pass
-            self.root = None
-        if self._argv0 is not None:
-            sys.argv[0] = self._argv0
-        if self.sandbox and self.dir_dados:
-            # No Windows um arquivo SQLite aberto nao pode ser apagado; se o app
-            # deixou conexao viva, apagar falha. Nao e motivo para erro.
-            shutil.rmtree(self.dir_dados, ignore_errors=True)
+    def _cria_sandbox(self):
+        pasta = tempfile.mkdtemp(prefix="pgn-driver-")
+        # No Windows um arquivo SQLite aberto nao pode ser apagado; se o app
+        # deixou conexao viva, apagar falha. Nao e motivo para erro.
+        self._desfazer.callback(shutil.rmtree, pasta, ignore_errors=True)
+        # O programa vem com um glossario; sem o arquivo a abertura acusa erro.
+        with open(os.path.join(pasta, "Substituicoes.txt"), "w", encoding="utf-8") as f:
+            f.write("substituicoes = []\n")
+        return pasta
+
+    def _silencia_dialogos(self):
+        """Troca `messagebox` e `filedialog` em TODO modulo do app que os use.
+
+        Varre os modulos em vez de lista-los: uma lista esquece o modulo novo, e
+        um so esquecido trava o driver num dialogo modal.
+        """
+        falsos = {"messagebox": _SemDialogos, "filedialog": _SemSeletorDeArquivo}
+        modulos = [m for nome, m in sys.modules.items() if nome.startswith("tradutor_pgn.")]
+        for modulo in modulos:
+            for atributo in falsos.keys() & vars(modulo).keys():
+                self._troca(modulo, atributo, falsos[atributo])
+        # A janela que pergunta o motor tambem e modal: responde o lembrado, como
+        # quem so aperta Enter.
+        self._troca(
+            self.app_actions,
+            "ask_translation_provider",
+            lambda _app, _configurados, _modelos, lembrado: lembrado,
+        )
+        # `tk_popup` e modal: chamado de verdade, espera um clique humano.
+        self._troca(tk.Menu, "tk_popup", lambda *_a: None)
+
+    def _troca(self, alvo, atributo, valor):
+        self._desfazer.enter_context(mock.patch.object(alvo, atributo, valor))
+
+    def _destroi_janela(self):
+        # Cancelar os `after` pendentes antes de destruir, senao o Tk imprime
+        # "invalid command name" no meio da saida. Quem dirige pode ja ter
+        # fechado a janela; ai nao ha o que desfazer.
+        with contextlib.suppress(tk.TclError):
+            for after_id in self.root.tk.eval("after info").split():
+                self.root.tk.call("after", "cancel", after_id)
+            self.root.destroy()
+        self.root = None
 
     def __enter__(self):
         return self.start()
@@ -175,25 +224,31 @@ class Driver:
             time.sleep(0.02)
 
     def seed(self, traducoes=(), glossario_entradas=(), idioma="pt"):
-        """Poe traducoes no banco e regras no glossario do sandbox."""
-        from tradutor_pgn import glossario as g
+        """Poe traducoes no banco e ACRESCENTA regras ao glossario do sandbox."""
+        if not self.sandbox:
+            raise RuntimeError("seed so escreve no sandbox: aqui os dados sao os do usuario")
+        self._semeia_traducoes(traducoes, idioma)
+        self._semeia_glossario(glossario_entradas)
+
+    def _semeia_traducoes(self, traducoes, idioma):
         from tradutor_pgn.database import initialize_database, save_translation
 
-        if traducoes:
-            conn = initialize_database(self.app.output_db)
-            cur = conn.cursor()
+        with contextlib.closing(initialize_database(self.app.output_db)) as conn, conn:
             for original, traduzido in traducoes:
-                save_translation(cur, original, traduzido, idioma)
-            conn.commit()
-            conn.close()
+                save_translation(conn.cursor(), original, traduzido, idioma)
 
-        if glossario_entradas:
-            g.save_glossary_entries(
-                list(glossario_entradas),
-                os.path.join(self.dir_dados, "Substituicoes.txt"),
-                create_backup=False,
-            )
-            self.app.glossary_substitutions = g.load_interactive_substitutions()
+    def _semeia_glossario(self, entradas):
+        from tradutor_pgn import glossario
+        from tradutor_pgn.app_paths import glossary_catalog_path
+        from tradutor_pgn.glossary_catalog import GlossaryCatalog, GlossaryEntryDraft
+
+        catalogo = GlossaryCatalog(
+            glossary_catalog_path(), os.path.join(self.dir_dados, "Substituicoes.txt")
+        )
+        for original, troca, tipo in entradas:
+            revisao = catalogo.list_entries().catalog_revision
+            catalogo.add(GlossaryEntryDraft(original, troca, tipo), revisao)
+        self.app.glossary_substitutions = glossario.load_interactive_substitutions()
 
     def open_translation_editor(self):
         """Devolve a instancia de `TranslationEditor` — da para chamar metodos."""
@@ -224,13 +279,11 @@ class Driver:
 
         Sem isso, clicar em "Iniciar Traducao" faz requisicoes de verdade.
         """
-        if funcao is None:
-            def funcao(texto, *_a, **_k):
-                # Preserva o separador de lote: sem ele o worker cai no caminho
-                # individual e voce mede outra coisa (garantia B2).
-                return " ||| ".join(f"[{p.strip()}]" for p in texto.split(" ||| "))
+        self._troca(self.translation_worker, "translate_text", funcao or _traducao_falsa)
 
-        self.translation_worker.translate_text = funcao
+    def pgn_gerado(self):
+        """O PGN que a ultima traducao gerou, ou `None`."""
+        return _pgn_gerado(self.app)
 
     def escreve_pgn(self, nome, conteudo):
         """Cria um PGN dentro do sandbox e devolve o caminho."""
@@ -355,21 +408,26 @@ class Driver:
         self.pump(0.5)
 
     def shot(self, nome, alvo=None):
-        """Captura a regiao de um widget (ou a janela toda) num PNG.
+        """Captura um widget (ou a janela toda) num PNG.
 
-        `ImageGrab` fotografa a TELA, entao o alvo precisa estar visivel e por
-        cima. Uma janela `withdraw()`n sai como o que estiver atras dela.
+        Quem e fotografada e a JANELA, e nao a tela: sai certa com outro programa
+        por cima e tambem numa area de trabalho oculta
+        (`ferramentas/rodar_oculto.py`). Uma janela `withdraw()`n nao sai.
         """
         from PIL import ImageGrab
 
         alvo = alvo if alvo is not None else self.root
         alvo.update_idletasks()
         self.pump(0.3)
-        x, y = alvo.winfo_rootx(), alvo.winfo_rooty()
+        janela = alvo.winfo_toplevel()
+        # A imagem e a da area do cliente, que comeca no `rootx`/`rooty` da janela.
+        x = alvo.winfo_rootx() - janela.winfo_rootx()
+        y = alvo.winfo_rooty() - janela.winfo_rooty()
         w, h = alvo.winfo_width(), alvo.winfo_height()
         os.makedirs(CAPTURAS, exist_ok=True)
         caminho = os.path.join(CAPTURAS, nome)
-        ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(caminho)
+        imagem = ImageGrab.grab(window=janela.winfo_id())
+        imagem.crop((x, y, x + w, y + h)).save(caminho)
         print(f"  captura {caminho} ({w}x{h})")
         return caminho
 
@@ -398,16 +456,15 @@ class _ProgressoMudo:
 
 
 class HeadlessApp:
-    """O minimo que `run_translation` exige. Nove atributos, nenhum widget."""
+    """O minimo que `run_translation` exige; nenhum atributo e widget."""
 
     def __init__(self, output_db, verboso=True):
-        import threading
-
         self.output_db = output_db
         self.translation_cache = {}
         self.pause_flag = threading.Event()
         self.cancel_flag = threading.Event()
         self.is_processing = True
+        self.last_run = None
         self.root = _RaizImediata()
         self.progress = _ProgressoMudo()
         self.logs = []
@@ -442,50 +499,32 @@ def run_worker(pgn, idioma="pt", traduzir=None, online=False, verboso=True,
     O diretorio devolvido NAO e apagado: e onde estao o PGN gerado, o banco e o
     log para voce inspecionar.
     """
-    if PROJETO not in sys.path:
-        sys.path.insert(0, PROJETO)
-
     dados = tempfile.mkdtemp(prefix="pgn-worker-")
-    argv0 = sys.argv[0]
-    sys.argv[0] = os.path.join(dados, "PGN_Tradutor_Pro.py")
-
-    from tradutor_pgn import translation_worker
-
     origem = os.path.join(dados, "entrada.pgn")
     with open(origem, "w", encoding="utf-8") as f:
         f.write(pgn)
-
     app = HeadlessApp(os.path.join(dados, "traducoes.db"), verboso=verboso)
 
-    if traduzir is None and not online:
-        def traduzir(texto, *_a, **_k):
-            # Mantem o separador de lote intacto: o worker precisa reencontra-lo
-            # para realinhar as partes (garantia B2).
-            return " ||| ".join(f"[{p.strip()}]" for p in texto.split(" ||| "))
+    with contextlib.ExitStack() as trocas:
+        trocas.enter_context(_dados_em(dados))
+        from tradutor_pgn import translation_worker
 
-    anteriores = (
-        translation_worker.translate_text,
-        translation_worker.messagebox,
-    )
-    try:
-        if traduzir is not None:
-            translation_worker.translate_text = traduzir
         # O worker termina chamando `messagebox` pela fila do Tk. Com a raiz
         # imediata isso abre um dialogo modal DE VERDADE e trava o processo.
-        translation_worker.messagebox = _SemDialogos
+        trocas.enter_context(
+            mock.patch.object(translation_worker, "messagebox", _SemDialogos)
+        )
+        if traduzir is not None or not online:
+            trocas.enter_context(
+                mock.patch.object(
+                    translation_worker, "translate_text", traduzir or _traducao_falsa
+                )
+            )
         translation_worker.run_translation(
             app, origem, idioma, False, source_language=idioma_origem
         )
-    finally:
-        translation_worker.translate_text, translation_worker.messagebox = anteriores
-        sys.argv[0] = argv0
 
-    gerados = [
-        os.path.join(dados, n)
-        for n in os.listdir(dados)
-        if n.endswith(".pgn") and n != "entrada.pgn"
-    ]
-    return app, (gerados[0] if gerados else None), dados
+    return app, _pgn_gerado(app), dados
 
 
 def smoke():
@@ -500,69 +539,74 @@ def smoke():
             glossario_entradas=[("bishop", "bispo", "suggestion")],
         )
         d.shot("00-janela-principal.png")
-
-        # O fluxo principal do app, pelo botao: "Iniciar Traducao" -> thread ->
-        # worker -> PGN gerado -> botoes de volta ao estado inicial.
-        d.fake_network()
-        pgn = d.escreve_pgn(
-            "partida.pgn",
-            '[Event "Smoke"]\n\n1. e4 {The bishop eyes the diagonal.} e5 {Careful.} *\n',
-        )
-        d.start_translation(pgn)
-        durante = d.app.start_button.cget("state")
-        terminou = d.wait_translation(90)
-        gerado = os.path.join(d.dir_dados, "partida-BR.pgn")
-        print(f"traducao    | terminou={terminou} | PGN gerado={os.path.exists(gerado)} "
-              f"| botao: {durante} -> {d.app.start_button.cget('state')}")
-        d.shot("01-apos-traducao.png")
-
-        assert terminou, "a traducao nao terminou no tempo"
-        assert os.path.exists(gerado), "nenhum PGN de saida foi gerado"
-        assert durante == "disabled", "o botao Iniciar nao foi desabilitado durante"
-        assert d.app.start_button.cget("state") == "normal", "os botoes nao voltaram"
-
-        editor = d.open_translation_editor()
-        editor.select_index(0)
-        d.pump()
-        print(f"editor      | {editor.state.total_rows} traducoes; "
-              f"carregada: {editor.draft_text()[:40]!r}")
-        d.shot("02-editor-traducoes.png", editor.win)
-
-        # Um fluxo de usuario de ponta a ponta: marcar em negrito com Ctrl+B.
-        texto = editor.draft_text()
-        editor.trans_text.tag_add("sel", "1.0", f"1.0+{texto.index(' e ') if ' e ' in texto else 8}c")
-        d.key(editor.trans_text, "<Control-b>")
-        marcas = len(editor.trans_text.tag_ranges("bold")) // 2
-        print(f"Ctrl+B      | {marcas} trecho(s) em negrito")
-        d.shot("03-negrito-selecao.png", editor.trans_text)
-
-        glossario = d.open_glossary_editor()
-        d.shot("04-editor-glossario.png", glossario.win)
-        print(f"glossario   | {len(glossario.state.entries)} entradas carregadas")
-
-        # Fluxo do editor de glossario: selecionar a regra que PERDE um conflito
-        # e ler o aviso que diz qual esta valendo (garantia S9).
-        d.seed(glossario_entradas=[
-            ("rook", "torre", "suggestion"),
-            ("rook", "torre alta", "suggestion"),   # perde para a de cima
-            ("queen", "dama", "suggestion"),
-        ])
-        glossario.reload_all()
-        d.pump()
-        d.button_containing(glossario.win, "torre alta").invoke()
-        d.pump()
-
-        # O aviso e lido do WIDGET, de proposito: o que importa aqui e que a
-        # frase chegou a tela, e nao que o metodo saberia monta-la.
-        avisos = d.label_starting(glossario.win, "Conflito em")
-        print(f"conflito    | {avisos[0] if avisos else 'NENHUM AVISO'}")
-        d.shot("05-glossario-conflito.png", glossario.win)
-
-        assert marcas == 1, "o Ctrl+B nao marcou o trecho"
-        assert avisos, "o aviso de conflito (S9) nao apareceu na tela"
-        assert "vence a regra" in avisos[0], "o aviso nao diz qual regra vence"
-        assert glossario.state.selected_index is not None, "nenhuma regra selecionada"
+        _smoke_traducao(d)
+        _smoke_editor(d)
+        _smoke_glossario(d)
         print("\nOK")
+
+
+def _smoke_traducao(d):
+    """O fluxo principal, pelo botao: "Iniciar Traducao" -> thread -> worker ->
+    PGN gerado -> botoes de volta ao estado inicial."""
+    d.fake_network()
+    pgn = d.escreve_pgn(
+        "partida.pgn",
+        '[Event "Smoke"]\n\n1. e4 {The bishop eyes the diagonal.} e5 {Careful.} *\n',
+    )
+    d.start_translation(pgn)
+    durante = d.app.start_button.cget("state")
+    terminou = d.wait_translation(90)
+    gerado = d.pgn_gerado()
+    print(f"traducao    | terminou={terminou} | PGN gerado={gerado} "
+          f"| botao: {durante} -> {d.app.start_button.cget('state')}")
+    d.shot("01-apos-traducao.png")
+
+    assert terminou, "a traducao nao terminou no tempo"
+    assert gerado and os.path.exists(gerado), "nenhum PGN de saida foi gerado"
+    assert durante == "disabled", "o botao Iniciar nao foi desabilitado durante"
+    assert d.app.start_button.cget("state") == "normal", "os botoes nao voltaram"
+
+
+def _smoke_editor(d):
+    """Um fluxo de usuario de ponta a ponta: marcar em negrito com Ctrl+B."""
+    editor = d.open_translation_editor()
+    editor.select_index(0)
+    d.pump()
+    print(f"editor      | {editor.state.total_rows} traducoes; "
+          f"carregada: {editor.draft_text()[:40]!r}")
+    d.shot("02-editor-traducoes.png", editor.win)
+
+    editor.trans_text.tag_add("sel", "1.0", "1.0+8c")
+    d.key(editor.trans_text, "<Control-b>")
+    marcas = len(editor.trans_text.tag_ranges("bold")) // 2
+    print(f"Ctrl+B      | {marcas} trecho(s) em negrito")
+    d.shot("03-negrito-selecao.png", editor.trans_text)
+    assert marcas == 1, "o Ctrl+B nao marcou o trecho"
+
+
+def _smoke_glossario(d):
+    """Selecionar a regra que PERDE um conflito e ler o aviso que diz qual esta
+    valendo (garantia S9)."""
+    d.seed(glossario_entradas=[
+        ("rook", "torre", "suggestion"),
+        ("rook", "torre alta", "suggestion"),   # perde para a de cima
+        ("queen", "dama", "suggestion"),
+    ])
+    glossario = d.open_glossary_editor()
+    d.shot("04-editor-glossario.png", glossario.win)
+    print(f"glossario   | {len(glossario.state.entries)} entradas carregadas")
+    d.button_containing(glossario.win, "torre alta").invoke()
+    d.pump()
+
+    # O aviso e lido do WIDGET, de proposito: o que importa aqui e que a frase
+    # chegou a tela, e nao que o metodo saberia monta-la.
+    avisos = d.label_starting(glossario.win, "Conflito em")
+    print(f"conflito    | {avisos[0] if avisos else 'NENHUM AVISO'}")
+    d.shot("05-glossario-conflito.png", glossario.win)
+
+    assert avisos, "o aviso de conflito (S9) nao apareceu na tela"
+    assert "vence a regra" in avisos[0], "o aviso nao diz qual regra vence"
+    assert glossario.state.selected_index is not None, "nenhuma regra selecionada"
 
 
 def smoke_worker(online=False):
@@ -585,8 +629,6 @@ def smoke_worker(online=False):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--real", action="store_true",
-                   help="usa os dados reais do projeto (APAGA backups pela retencao S8)")
     p.add_argument("--worker", action="store_true",
                    help="roda o worker de traducao em vez da interface (sem janela)")
     p.add_argument("--online", action="store_true",
@@ -596,7 +638,4 @@ if __name__ == "__main__":
     if args.worker:
         smoke_worker(online=args.online)
     else:
-        if args.real:
-            print("ATENCAO: rodando sobre os dados reais; a limpeza de arranque poda backups/.")
-            Driver.__init__.__defaults__ = (False, True)
         smoke()
